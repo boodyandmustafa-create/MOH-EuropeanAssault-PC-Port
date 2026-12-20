@@ -2651,7 +2651,8 @@ static void rs_levelpatch(const WCHAR *rel, WCHAR *host, DWORD host_size)
     WCHAR nrel[MAX_PATH], lvl[40], file[MAX_PATH], full[MAX_PATH];
     size_t rl, j, e, s, k;
     const char *on = getenv("RECOMP_LEVELPATCH");
-    if (!on || *on != '1')
+    extern int netplay_player;
+    if (!netplay_player && (!on || *on != '1'))
         return;
     wcsncpy_s(nrel, MAX_PATH, rel, _TRUNCATE);
     for (j = 0; nrel[j]; j++)
@@ -2668,7 +2669,11 @@ static void rs_levelpatch(const WCHAR *rel, WCHAR *host, DWORD host_size)
     for (k = 0; k < e - s; k++)
         lvl[k] = nrel[s + k];
     lvl[k] = 0;
-    swprintf_s(file, MAX_PATH, L"mods\\levelpatch\\%s_level_a.str", lvl);
+    if (netplay_player && !wcsncmp(lvl,L"2_",2))
+        swprintf_s(file, MAX_PATH, L"lan_hd\\%ls_level_a.str", lvl);
+    else if (on && *on == '1')
+        swprintf_s(file, MAX_PATH, L"mods\\levelpatch\\%s_level_a.str", lvl);
+    else return;
     if (!GetFullPathNameW(file, MAX_PATH, full, NULL) || GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES)
         return;
     wcscpy_s(host, host_size, full);
@@ -2706,6 +2711,12 @@ static void rs_path_rewrite(const WCHAR *rel, WCHAR *host, DWORD host_size)
         GetFileAttributesW(frontend) != INVALID_FILE_ATTRIBUTES) {
         GetFullPathNameW(frontend,host_size,host,NULL);
         fprintf(stderr,"[LAN] Native title menu loaded\n");
+        return;
+    }
+    if (netplay_player && leaf && !_wcsicmp(leaf,L"\\hudMP.xml") &&
+        GetFileAttributesW(L"lan_hd\\hudMP.xml") != INVALID_FILE_ATTRIBUTES) {
+        GetFullPathNameW(L"lan_hd\\hudMP.xml",host_size,host,NULL);
+        fprintf(stderr,"[LAN] campaign HUD\n");
         return;
     }
     hudhide_rewrite(rel, host, host_size);

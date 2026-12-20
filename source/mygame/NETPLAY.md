@@ -35,8 +35,17 @@ The supplied test folders use the USA image. On a fresh checkout run the followi
 ```powershell
 python source/mygame/tools/generate_netplay.py C:\path\to\DEFAULT.XBE
 python source/mygame/tools/lan_menu.py C:\path\to\DATA\SHARED\UI\FE\mohfe.viv lan_menu.viv
+python source/mygame/tools/lan_hd.py C:\path\to\DATA lan_hd
 cmake -S source/mygame -B source/mygame/build -G "Visual Studio 17 2022" -A x64 -DRECOMP_REGS_CACHE=OFF
 cmake --build source/mygame/build --config Release --target your_game_recomp
 ```
 
 Copy build\Release\your_game_recomp.exe as MOHEuropeanAssault.exe into both play folders. Put the generated lan_menu.viv, lan_host.viv and lan_join.viv alongside each executable. Copy the generated lan_host and lan_join directories there too. Their individual screen files provide role-specific controls after connecting with the original menu already loaded. The menu patch checks the USA source archive and leaves it untouched. Without the generated archive the game keeps its original menu. The public repository omits the original generated code and some release-specific edits. Keep generated files and disc data private.
+
+### LAN graphics
+
+Put the generated lan_hd folder next to each executable. Only connected LAN games use these files. The generator reads the USA campaign and multiplayer level streams and writes separate copies of the multiplayer levels with matching campaign models and textures. It preserves the multiplayer resource IDs, score, objective markers and gameplay data. The HUD uses campaign artwork for the compass, health ring, ammunition and grenades. Unmatched weapons and skins keep their multiplayer assets.
+
+Run `python source/mygame/tests/test_lan_hd.py C:\path\to\DATA lan_hd` to verify the generated HUD bindings and the resource tables for all 15 maps. The first-person arm rig is shared across LAN characters.
+
+To use the original graphics, move lan_hd out of the play folder before launching. Keep generated levels and HUD files private.
