@@ -1,0 +1,342 @@
+"""Build the USA front-end menu from the user's original EA BIG archive."""
+from pathlib import Path
+import hashlib
+import struct
+import sys
+
+def words(*values):
+    return struct.pack("<%dI" % len(values), *values)
+
+def read(buf, offset):
+    return struct.unpack_from("<I", buf, offset)[0]
+
+def put(buf, offset, *values):
+    struct.pack_into("<%dI" % len(values), buf, offset, *values)
+
+def add(buf, data, alignment=4):
+    buf.extend(bytes(-len(buf) % alignment))
+    offset = len(buf)
+    buf.extend(data)
+    return offset
+
+def files(big):
+    pos = 16
+    for _ in range(int.from_bytes(big[8:12], "big")):
+        start, size = struct.unpack_from(">II", big, pos)
+        end = big.index(0, pos+8)
+        yield big[pos+8:end].decode(), pos, big[start:start+size]
+        pos = end+1
+
+def menu(apt, const):
+    # APT v6. File-relative offsets are fixed up by the player at load time.
+    a = bytearray(apt)
+    count = read(const,24)
+    constants = [struct.unpack_from("<II",const,32+8*i) for i in range(count)]
+    strings = bytearray(const[32+8*count:])
+    def text(value):
+        return 1, 32+8*count+add(strings,value.encode()+b'\0')
+    def new(entry):
+        constants.append(entry)
+        return len(constants)-1
+    def string(value):
+        return add(a,value.encode()+b'\0')
+
+    # Copy the original Multiplayer clip, including its on-load parameter
+    # assignments. Each copy needs its own action, pool and event record.
+    def button(name, up, down, depth, label=None, callback=None):
+        pool = list(range(0x9c0,0x9ca))
+        for i,value in [(1,label or name),(3,up),(4,down),(7,'_level0.mcFG.'+(callback or name)+'LAN')]:
+            pool[i] = new(text(value))
+        action = bytearray(a[0x236a8:0x23748])
+        put(action,8,add(a,words(*pool)))
+        for i in range(12,len(action)-3,4):
+            v = read(action,i)
+            if 0x24ae0 <= v < 0x24b30:
+                put(action,i,add(a,a[v:v+4*read(action,i-4)]))
+        event = add(a,words(512,0,add(a,action)))
+        clip = bytearray(a[0x9db8:0x9df8])
+        put(clip,8,depth)
+        put(clip,52,string(name),0xffffffff,add(a,words(1,event)))
+        return add(a,clip)
+
+    host = button('Host','btnMultiplayer','Join',41)
+    join = button('Join','Host','ServiceRecord',40)
+    constants[0x9c4] = text('Host')
+    constants[0x9a5] = text('Join')
+    for row,offset in enumerate([0x9df8,0x9db8,host,join,0x9d78,0x9d38,0x9cf8]):
+        struct.pack_into('<f',a,offset+36,198.0+29.5*row)
+    # Intro and exit frame display lists.
+    for frame,extra in [(0x3124,[host,join]),(0x328c,[add(a,words(4,41)),add(a,words(4,40))])]:
+        n,start = struct.unpack_from('<II',a,frame)
+        put(a,frame,n+2,add(a,a[start:start+n*4]+words(*extra)))
+
+    # Register the additional controls with the original focus manager.
+    code = bytearray(a[0x237e8:0x238ac])
+    pool = list(range(0xa1f,0xa2c))+[new(text('Host')),new(text('Join'))]
+    put(code,4,len(pool),add(a,words(*pool)))
+    # Insert at the end of the array. Directional focus follows neighbors_param.
+    for index in (5,6):
+        block = bytearray(code[0x78:0x90])
+        put(block,8,add(a,words(0xa3a)))
+        put(block,20,add(a,words(new((7,index)),new((8,index+8)))))
+        code[0x90:0x90] = block
+    put(a,0x21560,add(a,code))
+
+    # Extend the title timeline. A lobby has an entry frame, native focus
+    # controller, then two frames refreshing the readouts until selection.
+    frames = bytearray(a[0x2cc4:0x2cc4+445*8])
+    def frame(*records):
+        frames.extend(words(len(records),add(a,words(*records))))
+    def script(data):
+        return add(a,words(1,add(a,data)))
+    def place(depth,character,name,x,y,scale=1.0):
+        clip = bytearray(a[0x9cb8:0x9cf8])
+        put(clip,4,0x3e,depth,character)
+        struct.pack_into('<6f',clip,16,scale,0,0,scale,x,y)
+        put(clip,40,0xffffffff,0,0,string(name),0xffffffff,0)
+        return add(a,clip)
+    def update():
+        # field.text = extern.LAN... through the same accessor as extern.sku
+        code = bytearray()
+        def op(opcode,*args):
+            code.append(opcode)
+            code.extend(bytes(-len(code)%4)+words(*args))
+        def push(*items):
+            op(0x96,len(items),add(a,words(*(new((8,i)) for i in items))))
+        pool = ['text','extern']
+        fields = ['Heading','Address','Status','Help']
+        for field in fields:
+            pool += ['read'+field,'LAN'+field]
+        pool += ['LANReady', 'MP_SplitScreen']
+        op(0x88,len(pool),add(a,words(*(new(text(v)) for v in pool))))
+        for i in range(len(fields)):
+            push(2+i*2)
+            code.append(0x1c)
+            push(0,1)
+            code.append(0x1c)
+            push(3+i*2)
+            code.extend([0x4e,0x4f])
+        # Start Multiplayer once, using the current profile and title instance.
+        push(1)
+        code.append(0x1c)
+        push(10)
+        code.extend([0x4e,0x12])
+        op(0x9d,14)
+        op(0x96,2,add(a,words(0xa45,new((8,11)))))
+        code.extend([0x3d,0x17])
+        return code
+
+    def focus():
+        # Clone the title's active__mainmenu controller with two controls.
+        clip = bytearray(a[0xa550:0xa590])
+        events = bytearray(a[0x21558:0x2157c])
+        code = bytearray(a[0x237e8:0x23830]+a[0x23878:0x238ac])
+        pool = list(range(0xa1f,0xa2c))
+        pool[1:3] = [new(text('lanStart')),new(text('lanBack'))]
+        put(code,8,add(a,words(*pool)))
+        for off in range(12,len(code)-3,4):
+            ptr = read(code,off)
+            if 0x24bdc<=ptr<0x24c40:
+                put(code,off,add(a,a[ptr:ptr+4*read(code,off-4)]))
+        put(events,8,add(a,code))
+        for off,first,last in [(20,0x238ac,0x238c8),(32,0x238c8,0x23908)]:
+            event = bytearray(a[first:last])
+            for j in range(8,len(event)-3,4):
+                ptr = read(event,j)
+                if 0x24c40<=ptr<0x24c8c:
+                    put(event,j,add(a,a[ptr:ptr+4*read(event,j-4)]))
+            put(events,off,add(a,event))
+        put(clip,52,string('lanControl'),0xffffffff,add(a,words(3,add(a,events))))
+        return add(a,clip)
+
+    for role in ['Host','Join']:
+        first = len(frames)//8
+        start = button('lanStart','lanBack','lanBack',45,role+' Game','Start'+role)
+        back = button('lanBack','lanStart','lanStart',42,'Back','Back')
+        struct.pack_into('<f',a,start+36,316)
+        struct.pack_into('<f',a,back+36,354)
+        labels = [place(25+i,205,'read'+key,215,y) for i,(key,y) in enumerate(
+                  [('Heading',156),('Address',204),('Status',242),('Help',265)])]
+        # Reuse the dimmer and rules from the game's main menu header.
+        def decoration(offset,depth,dy):
+            rec = bytearray(a[offset:offset+64])
+            put(rec,8,depth)
+            struct.pack_into('<ff',rec,32,427.0,210.55+dy)
+            return add(a,rec)
+        backdrop = bytearray(a[0x8bc0:0x8c00])
+        put(backdrop,52,string('lanMap'))
+        logo = bytearray(a[0x8c80:0x8cc0])
+        put(logo,4,0x3e)
+        put(logo,40,0x59ffffff)
+        put(logo,52,string('lanLogo'))
+        frame(add(a,backdrop),add(a,logo),add(a,a[0x8c00:0x8c40]),decoration(0x19ed8,22,38.75),decoration(0x19f18,23,-31.5),
+              decoration(0x19f18,24,197.5))
+        frame(start,back,*labels)
+        frame(focus())
+        frame(script(update()+bytes([0])))
+        frame(script(words(0x81,first+2)+bytes([6,0])))
+        frame(*(add(a,words(4,depth)) for depth in (1,8,22,23,24,25,26,27,28,42,45,48,57)))
+    put(a,0x91c,len(frames)//8,add(a,frames))
+
+    callbacks = [('Host',445),('Join',451),('StartHost',445),('StartJoin',451),('Back',139)]
+    pool = list(range(210))+[new(text(name+'LAN')) for name,_ in callbacks]
+    init = bytearray(words(0x88,len(pool),add(a,words(*pool))))
+    for index,(name,target) in enumerate(callbacks):
+        init += bytes([0x96])
+        init += bytes(-len(init)%4)+words(1,add(a,words(new((8,210+index)))))
+        body = words(0x83,string('FSCommand:LAN'+name),string(''))
+        if target is not None:
+            body += words(0x81,target)+bytes([6])
+        init += words(0x9b,string(''),0,string(''),len(body),0x98765432,0x12345678)
+        init += body+bytes([0x1d])
+    init += bytes([0x96]) + bytes(-(len(init)+1)%4) + a[0x19fb0:0x1cbcc]
+    put(a,0x8ba4,add(a,init))
+
+
+    header = bytearray(const[:32])
+    put(header,24,len(constants))
+    shift = 8*(len(constants)-count)
+    table = b''.join(words(k,v+shift if k==1 else v) for k,v in constants)
+    return a,header+table+strings
+
+def connected_menu(apt, const):
+    # Invoke the game's Multiplayer action once when the synchronized
+    # profile reaches active__mainmenu. Back still leads to the normal menu.
+    a = bytearray(apt)
+    c = bytearray(const)
+    # Use the original pool entries for extern and MP_SplitScreen. The
+    # unused trace message at index 0x9fc provides a spare string slot.
+    pos = read(c,32+8*0x9fc+4)
+    assert c[pos:pos+3]==b'@@@'
+    c[pos:pos+10]=b'LANResume\0'
+    pool = [14,0x9fc,31]
+    # Use the existing pool-reference constants and numeric zero.
+    def ref(n):
+        return next(i for i in range(read(c,24)) if c[32+i*8:40+i*8]==words(8,n))
+    def push(*indexes):
+        return words(0x96,len(indexes),add(a,words(*indexes)))
+    code = words(0x88,3,add(a,words(*pool)))
+    code += push(ref(0))+bytes([0x1c,0x96,0,0])+words(1,add(a,words(ref(1))))
+    # Skip the call for a false (zero) return on subsequent visits.
+    code += bytes([0x4e,0x12,0x9d,0])+words(14)
+    code += push(0xa45,ref(2))+bytes([0x3d,0x17,0])
+    action = add(a,words(1,add(a,code)))
+    put(a,0x3174,5,add(a,a[0x7624:0x7634]+words(action)))
+    return a,c
+
+
+
+def private_screen(apt, const, screen, seat):
+    # Preserve both player objects and their callbacks. Only display transforms
+    # differ between peers, so the game still processes the same lobby state.
+    a = bytearray(apt)
+    root = read(const,20)
+    frames = read(a,root+12)
+    chars = read(a,root+24)
+    waiting = screen.startswith('mp_creategame')
+    setup = screen == 'mp_4photseat'
+    if waiting:
+        # Don't publish host key prompts to the shared help bar.
+        const = const.replace(b'mcHelp\0', b'noHelp\0')
+    for frame in range(read(a,root+8)):
+        count,records = struct.unpack_from('<II',a,frames+8*frame)
+        for j in range(count):
+            p = read(a,records+j*4)
+            if read(a,p)!=3 or not read(a,p+4)&2:
+                continue
+            ptr = read(a,p+52)
+            name = a[ptr:a.index(0,ptr)].decode() if ptr else ''
+            sx,b,c,sy,x,y = struct.unpack_from('<6f',a,p+16)
+            if waiting:
+                if frame==0 and 430<x<470 and y<60:
+                    label = read(a,chars+4*read(a,p+12))
+                    assert read(a,label)==2
+                    put(a,label+52,add(a,b'Waiting for Host\0'))
+                    # Reuse the screen's own typeface and animation for status.
+                    message = b'Host is choosing the game mode'
+                    if 'options' in screen:
+                        message = b'Host is setting match rules'
+                    elif screen.endswith(('deathmatch','custom')):
+                        message = b'Host is choosing the map'
+                    elif screen.endswith('objective'):
+                        message = b'Host is choosing an objective'
+                    status = bytearray(a[label:label+60])
+                    put(status,52,add(a,message+b'\0'),add(a,bytes(4)))
+                    struct.pack_into('<4f',status,8,-300,-2,300,30)
+                    put(status,28,2)
+                    n = read(a,root+20)
+                    table = a[chars:chars+n*4]+words(add(a,status))
+                    put(a,root+20,n+1,add(a,table))
+                    y_status = 425 if b'imgMap\0' in a else 220
+                    item = words(3,14,160,n)+struct.pack('<6f',1,0,0,1,427,y_status)
+                    item += words(0xffffffff,0,0,0,0xffffffff,0)
+                    entries = a[records:records+count*4]+words(add(a,item))
+                    put(a,frames,count+1,add(a,entries))
+                elif name!='imgMap' and not (frame==0 and not name and
+                                             (round(x),round(y)) in ((286,55),(427,408))):
+                    struct.pack_into('<f',a,p+32,-3000)
+                continue
+            if name.startswith(('ui_', 'spn', 'txtPlayer', 'mcActionBtn', 'mcBackBtn', 'mcMask')):
+                if name.endswith(str(seat)):
+                    scale = 1.6
+                    if name.startswith(('mcActionBtn','mcBackBtn')):
+                        x = 314 if name.startswith('mcAction') else 457
+                        struct.pack_into('<6f',a,p+16,sx*1.25,b,c,sy*1.25,x,422)
+                        continue
+                    cx = (291 if setup else 290)+272*seat
+                    cy = 173 if setup else 170
+                    struct.pack_into('<6f',a,p+16,sx*scale,b*scale,c*scale,sy*scale,
+                                     427+(x-cx)*scale,240+(y-cy)*scale)
+                    continue
+            elif name or x or y:
+                continue
+            # Hide the shared four-way dividers and unused player panels.
+            struct.pack_into('<f',a,p+32,-3000)
+    return a,const
+
+def replace_screen(outer, pos, archive, edit):
+    parts = list(files(archive))
+    apt,const = edit(parts[0][2],parts[1][2])
+    if parts[0][0].lower() == 'title.apt':
+        # Change only the button caption, preserving its focus ID and action.
+        caption = read(const,32+8*0x9c1+4)
+        old = b'$SP_Multiplayer\0'
+        if const[caption:caption+len(old)] != old:
+            raise ValueError("Unexpected local multiplayer caption")
+        const = bytearray(const)
+        const[caption:caption+len(old)] = b'Splitscreen'.ljust(len(old),b'\0')
+    inner = bytearray(archive[:int.from_bytes(archive[16:20],'big')])
+    for i,(_,entry,old) in enumerate(parts):
+        data = apt if i==0 else const if i==1 else old
+        struct.pack_into('>II',inner,entry,add(inner,data,128),len(data))
+    put(inner,4,len(inner))
+    struct.pack_into('>II',outer,pos,add(outer,inner,16),len(inner))
+
+def build(source, target, seat=None):
+    raw = source.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != '98b2a0afbec592c8efd3d1852cf9ff331152e832baa20fb8ebb6633af3a28fe0':
+        raise ValueError("Expected the unmodified USA mohfe.viv")
+    if source.resolve()==target.resolve():
+        raise ValueError("Output must be separate from the game data")
+    # The nested BIG uses little endian total length and 128-byte alignment.
+    outer = bytearray(raw)
+    for name,pos,archive in files(raw):
+        screen = name.lower().removeprefix('scrns\\').removesuffix('.big')
+        if screen=='title':
+            replace_screen(outer,pos,archive,menu if seat is None else connected_menu)
+        elif seat is not None and (screen in ('mp_4photseat','mp_offlinemain_lobby')
+                                   or (seat==1 and screen.startswith('mp_creategame'))):
+            replace_screen(outer,pos,archive,lambda a,c: private_screen(a,c,screen,seat))
+            directory = target.with_suffix('')
+            directory.mkdir(parents=True,exist_ok=True)
+            start,size = struct.unpack_from('>II',outer,pos)
+            (directory / (screen+'.big')).write_bytes(outer[start:start+size])
+    struct.pack_into('>I',outer,4,len(outer))
+    target.parent.mkdir(parents=True,exist_ok=True)
+    target.write_bytes(outer)
+
+if __name__ == '__main__':
+    source,target = map(Path,sys.argv[1:])
+    build(source,target)
+    build(source,target.with_name('lan_host.viv'),0)
+    build(source,target.with_name('lan_join.viv'),1)

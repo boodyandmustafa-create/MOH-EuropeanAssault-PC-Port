@@ -776,6 +776,22 @@ void sub_0018B480_enter(void)
     draw_poll();
     h = guest_f(g_esp + 4);
     v = guest_f(g_esp + 8);
+    {
+        /* The two-player camera is 32:9 inside a 16:9 framebuffer.
+         * Give the local view a 90-degree horizontal field at normal zoom
+         * and expand vertically, preserving the game's zoom multiplier. */
+        extern int netplay_view;
+        if (netplay_view && h > 0.01f && h < 1.45f && v > 0.01f && v < 1.45f) {
+            float ratio = tanf(h) / tanf(v);
+            if (ratio > 3.45f && ratio < 3.65f) {
+                float horizontal = tanf(h) * 0.75f;
+                if (s_wp_in_pass) nv2a_gpu_weapon_view(horizontal, horizontal * (9.0f / 16.0f));
+                guest_set_f(g_esp + 4, atanf(horizontal));
+                guest_set_f(g_esp + 8, atanf(horizontal * (9.0f / 16.0f)));
+                return;
+            }
+        }
+    }
     if (s_wp_in_pass && h > 0.01f && h < 1.45f && v > 0.01f && v < 1.45f)
         nv2a_gpu_weapon_view(tanf(h), tanf(v));  /* the weapon lighting needs the weapon pass's own view cone (widened below when it is) */
     if (s_fov_mode != 2)

@@ -103,7 +103,7 @@ typedef struct {
     int fog_enable;
     uint32_t fog_mode;
     float fog_param[2];
-    float hud_k;                /* ultrawide HUD batch: x around the picture's centre times this (0 = off) */
+    float hud_k;                /* HUD scale: positive for ultrawide X, negative for netplay Y, 0 = off */
     float hud_shift;            /* ... and moved by this fraction of the picture width (edge anchoring, per batch) */
     int weapon;                 /* a first-person weapon draw (inside the stream markers of the weapon pass): lit by nv2a_gpu_weapon_* */
 } Nv2aGpuProgram;

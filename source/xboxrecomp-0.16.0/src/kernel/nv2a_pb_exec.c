@@ -3942,10 +3942,11 @@ static float hud_batch_k(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, float
     if ((pg->nins != 9 && pg->nins != 3) || !pg->prog || !s_vin_n)
         return 0.0f;
     k = recomp_wide_hud_k();
-    if (k <= 0.0f)
+    if (k == 0.0f)
         return 0.0f;
+    float height = s_gpu.clip_h / (s_gpu.aa_sy > 1.0f ? s_gpu.aa_sy : 1.0f);
     if (s_gpu.clip_w / (s_gpu.aa_sx > 1.0f ? s_gpu.aa_sx : 1.0f) != 640.0f
-        || s_gpu.clip_h / (s_gpu.aa_sy > 1.0f ? s_gpu.aa_sy : 1.0f) != 480.0f)
+        || (k < 0 ? (height != 239 && height != 240) : height != 480))
         return 0.0f;
     for (j = 0; j < pg->nins * 4u; j++)
         h = (h ^ ((const uint32_t *)pg->prog)[j]) * 0x100000001B3ull;
@@ -3960,6 +3961,27 @@ static float hud_batch_k(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, float
         }
     } else if (ph != 0xb4ff95b4u) {
         return 0.0f;
+    }
+    if (k < 0.0f) {
+        /* Each HUD lives in a 640x240 half. Anchor the batch to its
+         * nearest edge or centre and leave full-height fades alone. */
+        float lo = 1e30f, hi = -1e30f;
+        for (j = 0; j < s_vin_n; ++j) {
+            float y = s_vin[(size_t)j * s_vin_nused + s_vin_slot[0]][1];
+            if (y < lo) lo = y;
+            if (y > hi) hi = y;
+        }
+        if (hi - lo > 115.0f) return 0.0f;
+        /* Sprite vertices are viewport-local, text is framebuffer-relative.
+         * P.y in the shader is absolute for both. Keep all radar pieces
+         * anchored to the bottom, including the separate health arc. */
+        float base = s_gpu.clip_y ? 240.0f : 0.0f;
+        float mid = (lo + hi) * 0.5f - (ph == 0xb4ff95b4u ? base : 0.0f);
+        /* The game offsets the upper HUD down 18 units and the lower
+         * HUD up 18. A 36-unit anchor shift cancels that at 2/3 scale. */
+        float inset = base ? 36.0f : -36.0f;
+        *shift = base + (mid < 90 ? inset : mid > 143 ? 240 + inset : 120);
+        return k;
     }
     {   /* the whole batch moves as one piece (text and icons keep their own proportions): to the left edge, the right edge, or stays
          * in the middle, by where the batch's centre is */

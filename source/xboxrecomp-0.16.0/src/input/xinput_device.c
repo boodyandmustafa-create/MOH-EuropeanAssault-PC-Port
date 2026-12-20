@@ -103,9 +103,29 @@ void (*g_xbox_input_filter)(XBOX_INPUT_STATE *pState);
 volatile long g_input_block;                 /* the settings overlay owns the input */
 volatile unsigned long g_input_inject_b_until;
 
+DWORD (*xbox_network_input)(DWORD, XBOX_INPUT_STATE *);
+DWORD xbox_InputPollLocal(DWORD dwPort, XBOX_INPUT_STATE *pState);
+
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
+    if (xbox_network_input) return xbox_network_input(dwPort, pState);
+    return xbox_InputPollLocal(dwPort, pState);
+}
+
+DWORD xbox_InputPollLocal(DWORD dwPort, XBOX_INPUT_STATE *pState)
+{
     DWORD r = input_get_state(dwPort, pState);
+    if (xbox_network_input) {
+        /* Drain taps even in the background, but only send focused input. */
+        DWORD pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        if (pid != GetCurrentProcessId()) {
+            /* Raw input queues taps even when mkb_merge skips an unfocused
+             * window. Never replay the other player's presses on Alt+Tab. */
+            mkb_release_all();
+            return ERROR_DEVICE_NOT_CONNECTED;
+        }
+    }
     if (dwPort == 0)
         mkb_icons_poll();
     if (dwPort == 0 && pState && r == ERROR_SUCCESS) {
@@ -266,6 +286,7 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
 BOOL xbox_InputIsConnected(DWORD dwPort)
 {
     if (dwPort >= XBOX_MAX_CONTROLLERS) return FALSE;
+    if (xbox_network_input) return dwPort < 2;
     return g_controller_connected[dwPort];
 }
 
@@ -274,6 +295,11 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
     XINPUT_CAPABILITIES xi_caps;
     DWORD result;
 
+    if (xbox_network_input && pCaps && dwPort < 2) {
+        memset(pCaps, 0, sizeof *pCaps);
+        pCaps->Type = pCaps->SubType = 1;
+        return ERROR_SUCCESS;
+    }
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
         return ERROR_DEVICE_NOT_CONNECTED;
 

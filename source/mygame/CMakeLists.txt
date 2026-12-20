@@ -90,6 +90,8 @@ endif()
 # Core game sources
 set(GAME_SOURCES
     src/main.c
+    src/netplay.c
+    src/net_menu.c
     src/recomp_manual.c
     src/game_patches.c
     src/recomp_settings.c
@@ -122,6 +124,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 
 # Windows SDK libraries needed at link time
 target_link_libraries(${PROJECT_NAME} PRIVATE
+    ws2_32
     d3d11
     dxgi
     dxguid

@@ -966,6 +966,7 @@ static const char k_hlsl_prog[] =
 "  // ultrawide HUD: df.w = k > 0 squeezes the batch's x by k around the centre, hud.x moves the whole batch (the CPU chose its\n"
 "  // edge from where the batch is). Vertices on the very edge (a full-screen quad) stay, so fades and tints still cover it all\n"
 "  if (df.w > 0 && P.x > 0.5 && P.x < 639.5) P.x = (0.5 + (P.x / 640.0 - 0.5) * df.w + hud.x) * 640.0;\n"
+"  if (df.w < 0) P.y = hud.x + (P.y - hud.x) * (-df.w);\n"
 "  P.x *= df.x; P.y *= df.y;\n"
 "  VOP v;\n"
 "  float w = P.w;\n"
@@ -1243,6 +1244,7 @@ int nv2a_gpu_program_ok(void)
  * (recomp_wide_frame); menus, the pause screen and anything else stay 16:9. RECOMP_ASPECT = "21:9", "2.37", or "auto"
  * (the window's shape, from what the presenters report; before the first frame the monitor's). Shapes at or under 16:9 mean
  * off (a taller window never narrows the view); the widest is 32:9. */
+volatile LONG g_netplay_view;
 static float s_wide_fixed = -1.0f;                  /* -1 not read, 0 none, > 0 fixed */
 static int s_wide_auto;
 static volatile float s_client_asp;                 /* the window's client shape, as the presenters last saw it */
@@ -1309,6 +1311,7 @@ float recomp_present_aspect(float dflt)
  * HUD alone (no gameplay picture now, or the picture is not wider than 16:9). */
 float recomp_wide_hud_k(void)
 {
+    if (g_netplay_view) return -2.0f / 3.0f;
     float a = recomp_present_aspect(0.0f);
     return a > 16.0f / 9.0f + 0.01f ? (16.0f / 9.0f) / a : 0.0f;
 }
@@ -3218,7 +3221,7 @@ static const char k_blit_hlsl[] =
     "{\n"
     "    float2 q = float2((id << 1) & 2, id & 2);\n"
     "    p = float4(q * float2(2, -2) + float2(-1, 1), 0, 1);\n"
-    "    uv = q * uvmax.xy;\n"
+    "    uv = q * uvmax.xy + uvmax.zw;\n"
     "}\n"
     "float4 ps(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target\n"
     "{\n"
@@ -3235,7 +3238,7 @@ static const char k_blit_hlsl[] =
     "{\n"
     "    uint tw, th; t.GetDimensions(tw, th);\n"
     "    float2 px = 1.0 / float2(tw, th);\n"
-    "    float2 lo = px * 0.5, hi = uvmax.xy - px * 0.5;\n"
+    "    float2 lo = uvmax.zw + px * 0.5, hi = uvmax.zw + uvmax.xy - px * 0.5;\n"
     "    float3 cM = t.SampleLevel(s, clamp(uv, lo, hi), 0).rgb;\n"
     "    float3 cNW = t.SampleLevel(s, clamp(uv + float2(-1, -1) * px, lo, hi), 0).rgb;\n"
     "    float3 cNE = t.SampleLevel(s, clamp(uv + float2( 1, -1) * px, lo, hi), 0).rgb;\n"
@@ -4252,6 +4255,15 @@ int nv2a_gpu_present(uint32_t va, uint32_t logical_w, uint32_t logical_h,
         if (uv[0] > 1.0f) uv[0] = 1.0f;
         if (uv[1] > 1.0f) uv[1] = 1.0f;
         wpn_env_capture(s->srv, uv);
+        /* Restrict sampling to this peer's half only on the final pass.
+         * Skip the centre divider and keep FXAA taps inside the view. */
+        LONG view = InterlockedCompareExchange(&g_netplay_view, 0, 0);
+        if (view) {
+            float half = uv[1] * 0.5f;
+            float edge = uv[1] * (2.0f / (float)logical_h);
+            uv[1] = half - edge;
+            if (view == 2) uv[3] = half + edge;
+        }
         ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_blit_cb,
                                               0, NULL, uv, 0, 0);
         ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_sc_rtv, NULL);

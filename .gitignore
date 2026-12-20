@@ -1,0 +1,5 @@
+local/
+**/__pycache__/
+source/mygame/build/
+source/mygame/src/recomp/gen/*
+source/xboxrecomp-0.16.0/tools/*/output/

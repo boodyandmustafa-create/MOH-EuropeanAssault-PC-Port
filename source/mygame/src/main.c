@@ -1322,6 +1322,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     diag_run_marker(); /* before rs_startup rotates the log: a run that did not end cleanly keeps its log */
     rs_startup();      /* recomp_settings.ini -> the environment (frame rate, resolution, fullscreen, Super Accuracy) */
+    { extern void netplay_start(void); netplay_start(); }
     rs_install();      /* the Credits item of Options opens the Recomp Settings screen */
     diag_sysinfo();    /* hardware, driver and injected-DLL lines at the top of play_log.txt */
 #ifndef RECOMP_PGI
@@ -1373,6 +1374,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * otherwise; plug in four when the split-screen option is on. */
     { const char *sp = getenv("RECOMP_SPLIT_PADS");
       if (sp && *sp && *sp != '0' && !getenv("RECOMP_USB_PADS")) _putenv("RECOMP_USB_PADS=4"); }
+    /* Reserve the second USB port before the user opens Host or Join. */
+    if (!getenv("RECOMP_USB_PADS") && GetFileAttributesA("lan_menu.viv") != INVALID_FILE_ATTRIBUTES)
+        _putenv("RECOMP_USB_PADS=2");
     /* The movies play again; Recomp Settings > Cutscenes lets a button skip them
      * (recomp_manual.c, game_movie_skip_pressed) or hides them (the ini's
      * cutscenes=off, or RECOMP_SKIP_MOVIES=1 when the ini has no choice). */

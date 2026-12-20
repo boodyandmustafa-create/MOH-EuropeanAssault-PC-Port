@@ -2525,6 +2525,8 @@ static void rs_open_hook(const char *path)
     for (i = 0; p[i] && p[i] != '.' && i < sizeof name - 1; i++)
         name[i] = p[i];
     name[i] = 0;
+    extern void netplay_screen(const char *);
+    netplay_screen(name);
     /* The Credits item loads the producers' plaque (BGplaque) and then credits; after a return from
      * the overlay Options may not be loaded again at all. So credits opens the overlay unless the
      * end-of-game flow (gameComplete) asked for it. */
@@ -2685,6 +2687,27 @@ static void rs_path_rewrite(const WCHAR *rel, WCHAR *host, DWORD host_size)
     DWORD got = 0, wrote = 0;
     ULARGE_INTEGER sz;
 
+    extern int netplay_player;
+    /* The front-end archive was indexed before a role was chosen. Use
+     * the game's loose screen lookup for the connected menu variants. */
+    const WCHAR *leaf = wcsrchr(rel,L'\\');
+    if (netplay_player && leaf && !_wcsnicmp(leaf+1,L"MP_",3) &&
+        (leaf-rel==5 || (leaf-rel>5 && leaf[-6]==L'\\')) &&
+        !_wcsnicmp(leaf-5,L"scrns",5) &&
+        _snwprintf_s(base,MAX_PATH,_TRUNCATE,L"lan_%ls%ls",
+                     netplay_player==1 ? L"host" : L"join",leaf)>0 &&
+        GetFileAttributesW(base)!=INVALID_FILE_ATTRIBUTES) {
+        GetFullPathNameW(base,host_size,host,NULL);
+        fprintf(stderr,"[LAN] screen %ls\n",base);
+        return;
+    }
+    const WCHAR *frontend = netplay_player == 1 ? L"lan_host.viv" : netplay_player == 2 ? L"lan_join.viv" : L"lan_menu.viv";
+    if (rl >= 9 && !_wcsicmp(rel+rl-9,L"mohfe.viv") &&
+        GetFileAttributesW(frontend) != INVALID_FILE_ATTRIBUTES) {
+        GetFullPathNameW(frontend,host_size,host,NULL);
+        fprintf(stderr,"[LAN] Native title menu loaded\n");
+        return;
+    }
     hudhide_rewrite(rel, host, host_size);
     rs_levelpatch(rel, host, host_size);
     if (!s_enabled)
@@ -2807,6 +2830,9 @@ static DWORD WINAPI rs_hotkey_thread(LPVOID unused)
 
 void rs_install(void)
 {
+    extern int (*g_net_address_key)(unsigned);
+    extern int net_address_key(unsigned);
+    g_net_address_key = net_address_key;
     if (s_enabled) {
         g_xbox_open_hook = rs_open_hook;
         g_xbox_path_rewrite = rs_path_rewrite;

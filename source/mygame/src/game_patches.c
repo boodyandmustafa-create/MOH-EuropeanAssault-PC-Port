@@ -181,6 +181,9 @@ void game_vblank_callback(void)
 
 /* RECOMP_FPS=N (61..1000): the frame limiter below paces the game on a host
  * clock ticking N times a second instead of the 60 Hz vblank. 0 = off. */
+extern int netplay_active;
+extern void netplay_frame(void);
+
 static int patch_fps(void)
 {
     static int n = -1;
@@ -227,7 +230,16 @@ volatile uint32_t g_game_frames;
 void game_patch_000137C0(void)
 {
     static uint64_t last_tick;
-    int fps = patch_fps();
+    extern void net_menu_frame(void);
+    net_menu_frame();
+    int fps = netplay_active ? 60 : patch_fps();
+    if (netplay_active) {
+        extern int netplay_view;
+        extern int recomp_menu_up(void);
+        extern volatile LONG g_netplay_view;
+        netplay_frame();
+        InterlockedExchange(&g_netplay_view, recomp_menu_up() ? 0 : netplay_view);
+    }
     g_game_frames++;
     {
         extern void game_sampler_note_thread(void);
@@ -321,7 +333,7 @@ loc_00013807: ;
 loc_0001380D: ;
     if (fps) {                         /* PATCH: the step in host ticks */
         uint64_t now = patch_tick(fps);
-        eax = last_tick && now > last_tick ? (uint32_t)(now - last_tick) : 1u;
+        eax = !netplay_active && last_tick && now > last_tick ? (uint32_t)(now - last_tick) : 1u;
         last_tick = now;
         MEM32(0x38DC6C) = MEM32(0x38DC8C);
         POP32(esp, esi);
@@ -1940,6 +1952,16 @@ static int look_is_p1(uint32_t self)
 static void aim_inject_yaw(void)
 {
     float dyaw, dpitch, k;
+    if (netplay_active) {
+        extern void netplay_track(volatile float *, volatile float *, volatile float *);
+        extern void netplay_stats(volatile float *, volatile float *, volatile uint32_t *, uint32_t);
+        netplay_track(&MEMF(ecx + 0x90), &MEMF(ecx + 0x108), &MEMF(ecx + 0x110));
+        uint32_t sol = MEM32(ecx + 0x1CC);
+        uint32_t gun = sol >= 0x80000000u && sol < 0x83ffe000u ? MEM32(sol + 0x1128) : 0;
+        int armed = gun >= 0x80000000u && gun < 0x83fffe00u;
+        netplay_stats(&MEMF(ecx + 0x3B0), &MEMF(ecx + 0x3B4),
+                      armed ? &MEM32(gun + 0x1CC) : NULL, armed ? MEM32(gun) : 0);
+    }
     aim_log(ecx);
     s_aim_pitch = 0.0f;
     if (!look_is_p1(ecx))               /* the mouse is player 1's alone */

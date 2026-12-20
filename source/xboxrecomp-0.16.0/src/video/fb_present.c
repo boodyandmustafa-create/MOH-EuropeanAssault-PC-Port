@@ -298,6 +298,7 @@ volatile LONG g_audio_mark;             /* F8: marker for the RECOMP_APU_3D log 
 volatile LONG g_screenshot_request;     /* F12: save the next presented picture as screenshots\*.png (nv2a_gpu.c) */
 
 /* F8 / F9 below are developer keys: RECOMP_DEV_KEYS=1 only. */
+int (*g_net_address_key)(unsigned);
 static int fb_dev_keys(void)
 {
     static int v = -1;
@@ -365,7 +366,10 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return 0;
 
-    case WM_KEYDOWN:
+    case WM_KEYDOWN: {
+        extern int (*g_net_address_key)(unsigned);
+        if (g_net_address_key && g_net_address_key((unsigned)w)) return 0;
+    }
     case WM_SYSKEYDOWN:
         xbox_InputKeySet((int)w, 1);
         /* A Shift, Ctrl or Alt is also its side's key, for bindings to

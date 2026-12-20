@@ -650,6 +650,7 @@ int mkb_native_aim_take(float *yaw, float *pitch)
     double k;
 
     *yaw = *pitch = 0.0f;
+    if (getenv("MOHEA_NET")) return 0; /* send mouse motion through the synchronized right stick */
     if (!mkb_enabled() || !s_thread_up || !s_active || !game_is_foreground())
         return 0;
     InterlockedExchange(&s_native_tick, (LONG)GetTickCount());
