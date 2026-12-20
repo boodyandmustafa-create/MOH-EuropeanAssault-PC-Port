@@ -7,6 +7,10 @@ DWORD (*xbox_network_input)(DWORD, XBOX_INPUT_STATE *);
 extern int netplay_view;
 void netplay_start(void);
 void netplay_frame(void);
+int netplay_take_death(unsigned,volatile float *);
+float netplay_damage(unsigned,float,float);
+void netplay_grenade(uint32_t,volatile float *,volatile float *);
+void netplay_order(volatile float *,volatile float *);
 void netplay_track(volatile float *, volatile float *, volatile float *);
 void netplay_stats(volatile float *, volatile float *, volatile uint32_t *, uint32_t);
 static unsigned player, frame;
@@ -14,10 +18,15 @@ static unsigned player, frame;
 static XBOX_GAMEPAD sample(unsigned p)
 {
     XBOX_GAMEPAD pad = {0};
+    if (getenv("TEST_LOBBY")) {
+        if (frame==50 || (p && frame==70) || (!p && frame==80)) pad.bAnalogButtons[0]=255;
+        if (p && frame==60) pad.bAnalogButtons[1]=255;
+        return pad;
+    }
     pad.wButtons = (frame+p) & 31;
-    pad.sThumbLX = (SHORT)(p ? -13*(int)frame : 21*(int)frame);
+    pad.sThumbLX = (SHORT)(p ? (-12-(int)p)*(int)frame : 21*(int)frame);
     pad.sThumbRY = (SHORT)(frame*7);
-    pad.bAnalogButtons[p+6] = (BYTE)frame;
+    pad.bAnalogButtons[(p%2)+6] = (BYTE)frame;
     return pad;
 }
 
@@ -35,24 +44,109 @@ int main(void)
     XBOX_INPUT_STATE result;
     player = strcmp(getenv("MOHEA_NET"), "host") != 0;
     netplay_start();
+    if (getenv("TEST_PARTY")) {
+        extern int netplay_seats,netplay_player;
+        player=netplay_player-1;
+        if (netplay_seats!=4 || player>=4) return 20;
+        netplay_screen("mp_rounddescription");
+        for (frame=1;frame<=180;frame++) {
+            float hp[4]={100,100,100,100},max=100,xyz[4][5]={{0}};
+            for (int i=0;i<4;i++) {
+                xyz[i][0]=i+player;
+                netplay_track(xyz[i],xyz[i]+3,xyz[i]+4);
+                netplay_stats(&hp[i],&max,NULL,0);
+            }
+            netplay_frame();
+            if (frame>=2 && netplay_view!=player+1) return 21;
+            int migrated=getenv("TEST_MIGRATE") && frame>80;
+            if (frame>=2 && xyz[3][0]!=3+migrated) return 22;
+            if (getenv("TEST_MIGRATE") && !player && frame==80) return 0;
+            for (unsigned i=0;i<4;i++) {
+                XBOX_GAMEPAD expected=sample(i);
+                if (migrated && !i) expected.sThumbLX=0;
+                if (!xbox_network_input || xbox_network_input(i,&result) ||
+                    expected.sThumbLX!=result.Gamepad.sThumbLX) return 23;
+            }
+        }
+        printf("Seat %u passed 180 frames\n",player+1);
+        return 0;
+    }
     if (netplay_view || strcmp(getenv("RECOMP_FULLSCREEN"),"1")) return 1;
     if (!xbox_network_input || xbox_network_input(2, &result) == ERROR_SUCCESS) return 1;
+    if (getenv("TEST_LOBBY")) {
+        extern const char *netplay_label(const char *);
+        netplay_screen("mp_offlinemain_lobby");
+        for (frame=1;frame<=290;frame++) {
+            netplay_frame();
+            if (!xbox_network_input) return 6;
+            if (frame==51 && !strstr(netplay_label("LANPeer"),player ? "Waiting" : "Both ready")) return 7;
+            for (unsigned i=0;i<2;i++) {
+                if (xbox_network_input(i,&result)) return 8;
+                int confirm=i ? frame>=259 && frame<266 : frame>=277 && frame<284;
+                if (!!result.Gamepad.bAnalogButtons[0]!=confirm || result.Gamepad.bAnalogButtons[1]) return 9;
+            }
+        }
+        puts("Ready, cancel and host confirmation passed");
+        return 0;
+    }
+    if (getenv("TEST_ASYNC")) {
+        netplay_screen("mp_rounddescription");
+        DWORD start=GetTickCount();
+        unsigned frames=0, corrections=0, flights=0, deaths=0;
+        do {
+            float a[5]={1}, b[5]={2}, hp=player ? 90 : 70, max=100;
+            float hp2=100;
+            DWORD elapsed=GetTickCount()-start;
+            if (!player && elapsed>=400 && elapsed<1000) hp2=0;
+            uint32_t ammo=12+player;
+            netplay_track(a,a+3,a+4);
+            netplay_stats(&hp,&max,&ammo,1);
+            netplay_track(b,b+3,b+4);
+            netplay_stats(&hp2,&max,&ammo,1);
+            float pos[3]={1+player,2,3},life=120+player;
+            netplay_grenade(123,pos,&life);
+            if (player && life==120 && pos[0]==1) flights++;
+            netplay_frame();
+            deaths+=netplay_take_death(1,&hp2);
+            if (netplay_take_death(1,&hp2) || netplay_take_death(0,&hp)) return 11;
+            if (!xbox_network_input || (++frames>=2 && netplay_view!=player+1)) return 3;
+            if (player && hp==70 && ammo==12 && netplay_damage(0,70,0)==70) corrections++;
+            if (netplay_damage(0,0,100)!=100 || (!player && netplay_damage(0,70,0)!=0)) return 10;
+            Sleep(player ? 45 : 1);
+        } while (GetTickCount()-start<1600);
+        if (deaths!=player) return 12;
+        printf("Async %u: %u updates\n",player,frames);
+        if ((!player && frames<50) || (player && (corrections<5 || flights<5))) return 4;
+        netplay_screen("mp_stats");
+        for (int i=0;i<5;i++) netplay_frame();
+        if (netplay_view || !xbox_network_input) return 5;
+        if (player) return 0;
+        netplay_frame();
+        return xbox_network_input!=NULL;
+    }
     for (frame=1; frame<=1200; ++frame) {
         float a[5] = {frame+player,2,3,4,5}, b[5] = {6,7,8,9,10+player};
         float hp = 70+player, maximum=frame%2 ? 100 : 0;
         uint32_t ammo = 0x200060+player;
-        netplay_track(a, a+3, a+4);
-        netplay_stats(&hp,&maximum,&ammo,1);
-        if (!player || !getenv("TEST_DESYNC")) {
+        /* Deliberately reverse the client's update order. */
+        if (player && !getenv("TEST_DESYNC")) {
             netplay_track(b,b+3,b+4);
             netplay_stats(&hp,&maximum,NULL,0);
         }
+        netplay_track(a, a+3, a+4);
+        netplay_stats(&hp,&maximum,&ammo,1+(player && frame%7==0));
+        if (!player) {
+            netplay_track(b,b+3,b+4);
+            netplay_stats(&hp,&maximum,NULL,0);
+        }
+        netplay_order(a,b);
         /* Client transitions deliberately lag behind the host. */
         if (frame == 100+player) netplay_screen("mp_creategamedeathmatch");
         if (frame == 200+player) netplay_screen("mp_offlinemain_lobby");
         netplay_frame();
-        if (!getenv("TEST_DESYNC") && netplay_view != (frame == 1 ? 0 : (int)player + 1)) return 1;
-        if (!getenv("TEST_DESYNC") && (a[0] != frame || b[4] != 10 || hp != 70 || ammo != 0x200060)) return 1;
+        if (!xbox_network_input) return getenv("TEST_DESYNC") ? 2 : 1;
+        if (!getenv("TEST_DESYNC") && netplay_view != 0) return 1;
+        if (!getenv("TEST_DESYNC") && (a[0] != frame || b[4] != 10 || hp != 70 || ammo != 0x200060+(player && frame%7==0))) return 1;
         for (unsigned p=0; p<2; ++p) {
             XBOX_GAMEPAD expected = sample(p);
             for (unsigned age=1; age<=2 && age<frame; ++age)

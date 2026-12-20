@@ -730,6 +730,8 @@ void rs_startup(void)
 static int s_page;                   /* 0 the settings, 1 the controls */
 static int s_csel, s_ctop, s_ccol;   /* controls page: row, first visible row, 0 keyboard / 1 gamepad */
 static HWND s_hwnd;
+extern int netplay_active, netplay_player;
+extern int netplay_key(unsigned vk);
 static HWND s_catch;                 /* window mode: a near-invisible window under the panel that closes it on a click outside */
 
 /* ---- the rows --------------------------------------------------------------- */
@@ -1248,7 +1250,10 @@ static void rs_restart_game(void)
 static void a_apply(int d)
 {
     (void)d;
-    if (p_any())
+    if (netplay_active) {
+        netplay_key(VK_F10);
+        PostMessage(s_hwnd,WM_CLOSE,0,0);
+    } else if (p_any())
         rs_restart_game();
 }
 
@@ -1855,8 +1860,15 @@ static void rs_paint(HWND hw)
         DeleteObject(br);
         tx.left = W / 12; tx.right = W; tx.top = bar.top; tx.bottom = bar.bottom;
         SelectObject(mem, fbig);
-        rs_text(mem, s_cat < 0 ? "RECOMP SETTINGS" : k_cat_def[s_cat].name, &tx, DT_LEFT | DT_VCENTER, RGB(240, 232, 215));
-        rs_paint_restart(mem, W, H, fsmall);
+        rs_text(mem, s_cat < 0 ? (netplay_active ? "LAN MATCH" : "RECOMP SETTINGS") : k_cat_def[s_cat].name, &tx, DT_LEFT | DT_VCENTER, RGB(240, 232, 215));
+        if (netplay_active && s_cat<0) {
+            RECT info={ W/12,bar.bottom,W,H*27/100 };
+            SelectObject(mem,fsmall);
+            rs_text(mem,netplay_player==1 ?
+                "Esc   Resume      Tab   Deaths and ping      F7   Vote      F8   Rematch      F9   Change map" :
+                "Esc   Resume      Tab   Deaths and ping      F7   Vote rematch",
+                &info,DT_LEFT|DT_VCENTER,RGB(225,210,180));
+        } else rs_paint_restart(mem, W, H, fsmall);
         if (s_win_mode) {                          /* how the window is handled */
             RECT hn = bar;
             hn.top = bar.bottom - H / 22; hn.right = W - W / 40;
@@ -1874,8 +1886,9 @@ static void rs_paint(HWND hw)
         RECT lab, val, tag;
         const RsRow *R = s_cat < 0 ? &k_rows[s_apply_row] : rs_rowp(i);   /* the last entry of the list is Apply and restart */
         int is_cat = s_cat < 0 && i < RS_NCAT;
-        int pend = !is_cat && R->pending && R->pending();
-        int off = !is_cat && R->enabled && !R->enabled();        /* greyed out: shown, not changeable */
+        int leave = netplay_active && !is_cat && R->adj==a_apply;
+        int pend = !leave && !is_cat && R->pending && R->pending();
+        int off = !leave && !is_cat && R->enabled && !R->enabled();        /* greyed out: shown, not changeable */
         s_row_rc[i] = row;
         if (i == s_sel) {
             RECT stripe = { row.left, row.top, row.left + 6, row.bottom };
@@ -1918,9 +1931,10 @@ static void rs_paint(HWND hw)
             SelectObject(mem, fnorm);
             continue;
         }
-        rs_text(mem, R->name, &lab, DT_LEFT | DT_VCENTER,
+        rs_text(mem, leave ? "Leave server" : R->name, &lab, DT_LEFT | DT_VCENTER,
                 off ? RGB(105, 103, 96) : i == s_sel ? RGB(255, 245, 225) : RGB(205, 200, 188));
-        R->text(buf, sizeof buf);
+        if (leave) strcpy_s(buf,sizeof buf,"Press A / Enter");
+        else R->text(buf, sizeof buf);
         rs_text(mem, buf, &val, DT_CENTER | DT_VCENTER,
                 off ? RGB(105, 103, 96) : i == s_sel ? RGB(255, 245, 225) : RGB(225, 220, 205));
         if (i == s_sel && !off && R->adj != a_apply) {
@@ -1929,7 +1943,7 @@ static void rs_paint(HWND hw)
             rs_text(mem, s_rtl ? "<" : ">", &r, DT_RIGHT | DT_VCENTER, RGB(230, 90, 70));
         }
         SelectObject(mem, fsmall);
-        rs_text(mem, off && R->off ? R->off : pend && R->adj != a_apply ? (R->adj == a_ramount ? "next level load" : "restart to apply") : R->tag, &tag, DT_LEFT | DT_VCENTER,
+        rs_text(mem, leave ? "Disconnect" : off && R->off ? R->off : pend && R->adj != a_apply ? (R->adj == a_ramount ? "next level load" : "restart to apply") : R->tag, &tag, DT_LEFT | DT_VCENTER,
                 pend && !off ? RGB(230, 175, 60) : RGB(120, 118, 108));
     }
 
@@ -2696,26 +2710,39 @@ static void rs_path_rewrite(const WCHAR *rel, WCHAR *host, DWORD host_size)
     /* The front-end archive was indexed before a role was chosen. Use
      * the game's loose screen lookup for the connected menu variants. */
     const WCHAR *leaf = wcsrchr(rel,L'\\');
+    extern int netplay_leaving, netplay_transition;
+    const WCHAR *exit_movie=netplay_transition==1 ? L"lan_host\\rematch.big" : L"lan_host\\leave.big";
+    if ((netplay_leaving || netplay_transition) && leaf && !_wcsicmp(leaf,L"\\mp_pause.big") &&
+        GetFileAttributesW(exit_movie)!=INVALID_FILE_ATTRIBUTES) {
+        GetFullPathNameW(exit_movie,host_size,host,NULL);
+        if (netplay_leaving) netplay_leaving=2;
+        netplay_transition=0;
+        fprintf(stderr,"[LAN] returning from match\n");
+        return;
+    }
+    const WCHAR *role=netplay_player==1 ? L"host" : netplay_player==3 ? L"third" : netplay_player==4 ? L"fourth" : L"join";
     if (netplay_player && leaf && !_wcsnicmp(leaf+1,L"MP_",3) &&
         (leaf-rel==5 || (leaf-rel>5 && leaf[-6]==L'\\')) &&
         !_wcsnicmp(leaf-5,L"scrns",5) &&
         _snwprintf_s(base,MAX_PATH,_TRUNCATE,L"lan_%ls%ls",
-                     netplay_player==1 ? L"host" : L"join",leaf)>0 &&
+                     role,leaf)>0 &&
         GetFileAttributesW(base)!=INVALID_FILE_ATTRIBUTES) {
         GetFullPathNameW(base,host_size,host,NULL);
         fprintf(stderr,"[LAN] screen %ls\n",base);
         return;
     }
-    const WCHAR *frontend = netplay_player == 1 ? L"lan_host.viv" : netplay_player == 2 ? L"lan_join.viv" : L"lan_menu.viv";
+    const WCHAR *frontend = netplay_player==3 ? L"lan_third.viv" : netplay_player==4 ? L"lan_fourth.viv" : netplay_player == 1 ? L"lan_host.viv" : netplay_player == 2 ? L"lan_join.viv" : L"lan_menu.viv";
     if (rl >= 9 && !_wcsicmp(rel+rl-9,L"mohfe.viv") &&
         GetFileAttributesW(frontend) != INVALID_FILE_ATTRIBUTES) {
         GetFullPathNameW(frontend,host_size,host,NULL);
         fprintf(stderr,"[LAN] Native title menu loaded\n");
         return;
     }
+    extern int netplay_seats;
+    const wchar_t *hud_file = netplay_seats==4 ? L"lan_hd\\hudMP4.xml" : L"lan_hd\\hudMP.xml";
     if (netplay_player && leaf && !_wcsicmp(leaf,L"\\hudMP.xml") &&
-        GetFileAttributesW(L"lan_hd\\hudMP.xml") != INVALID_FILE_ATTRIBUTES) {
-        GetFullPathNameW(L"lan_hd\\hudMP.xml",host_size,host,NULL);
+        GetFileAttributesW(hud_file) != INVALID_FILE_ATTRIBUTES) {
+        GetFullPathNameW(hud_file,host_size,host,NULL);
         fprintf(stderr,"[LAN] campaign HUD\n");
         return;
     }
@@ -2828,7 +2855,7 @@ static DWORD WINAPI rs_hotkey_thread(LPVOID unused)
         if ((f1 && !prev_f1) || (menu && y && !prev_y))
             rs_open(0, f1, f1 ? (menu ? "F1 in a menu" : "F1 in play") : "Y on a pause screen");
         f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;                     /* replaced textures On/Off, same as the settings row */
-        if (f9 && !prev_f9) {
+        if (f9 && !prev_f9 && !netplay_active) {
             texdec_texmod_set(!texdec_texmod_get());
             recomp_osd_show(texdec_texmod_get() ? "Replaced textures: On  (F9)" : "Replaced textures: Off  (F9)");
             rs_save();
@@ -2839,8 +2866,18 @@ static DWORD WINAPI rs_hotkey_thread(LPVOID unused)
     }
 }
 
+static void rs_lan_pause(void)
+{
+    if (!s_open && GetTickCount()-s_closed_tick>400)
+        rs_open(0,1,"LAN pause");
+}
+
 void rs_install(void)
 {
+    extern void (*netplay_pause)(void);
+    extern void (*netplay_notice)(const char *);
+    netplay_pause=rs_lan_pause;
+    netplay_notice=recomp_osd_show;
     extern int (*g_net_address_key)(unsigned);
     extern int net_address_key(unsigned);
     g_net_address_key = net_address_key;

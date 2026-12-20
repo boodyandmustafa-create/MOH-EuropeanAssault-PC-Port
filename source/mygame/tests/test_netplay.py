@@ -3,19 +3,20 @@ import os, subprocess, tempfile, time
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "peer.exe"
-    subprocess.run(["gcc", "-std=c11", "-I", root.parent/"xboxrecomp-0.16.0/src",
-                    root/"src/netplay.c", root/"tests/netplay_test.c", "-lws2_32", "-o", exe], check=True)
-    def launch(mode):
-        return subprocess.Popen([exe], env=dict(os.environ, MOHEA_NET=mode, MOHEA_WINDOWED="0"))
-    for expected in (0, 2):
-        if expected:
-            os.environ["TEST_DESYNC"] = "1"
-        else:
-            os.environ.pop("TEST_DESYNC", None)
-        host = launch("host")
+    subprocess.run(["gcc", "-std=c11", "-DLAN_TEST_LOOPBACK", "-I", root.parent/"xboxrecomp-0.16.0/src",
+                    root/"src/netplay.c", root/"tests/netplay_test.c", "-lws2_32","-lbcrypt", "-o", exe], check=True)
+    def launch(mode, test):
+        env=dict(os.environ, MOHEA_NET=mode, MOHEA_WINDOWED="0")
+        for flag in ("TEST_DESYNC", "TEST_ASYNC", "TEST_LOBBY"):
+            env.pop(flag, None)
+        if test:
+            env[test]="1"
+        return subprocess.Popen([exe], env=env)
+    for test, expected in [(None,0), ("TEST_DESYNC",2), ("TEST_ASYNC",0), ("TEST_LOBBY",0)]:
+        host = launch("host",test)
         try:
             time.sleep(.5)
-            client = launch("127.0.0.1")
+            client = launch("127.0.0.1",test)
             try:
                 codes = client.wait(15), host.wait(15)
                 if codes != (expected, expected):
@@ -26,3 +27,52 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             host.kill()
             host.wait()
+
+    browser = Path(tmp) / "browser.exe"
+    subprocess.run(["gcc", "-std=c11", "-DLAN_TEST_LOOPBACK","-DLAN_PORT=37966","-I",root/"src", root/"src/net_menu.c", root/"tests/discovery_test.c",
+                    "-lws2_32","-lbcrypt", "-o", browser], check=True)
+    os.environ.update(MOHEA_PASSWORD="LAN test", MOHEA_SERVER_NAME="TestPlayer")
+    with subprocess.Popen([browser, "host"]) as host:
+        time.sleep(.3)
+        subprocess.run([browser], timeout=12, check=True)
+        if host.wait(12):
+            raise RuntimeError("Discovery host failed")
+
+    server = Path(tmp) / "lan_server.exe"
+    subprocess.run(["gcc","-std=c11","-DLAN_TEST_LOOPBACK",root/"src/lan_server.c",
+                    "-lws2_32","-lbcrypt","-o",server],check=True)
+    config=Path(tmp)/"server.ini"
+    config.write_text("[Server]\nName=TestPlayer\nPlayers=4\nPassword=LAN test\n")
+    proc=subprocess.Popen([server,config],stdin=subprocess.PIPE)
+    clients=[]
+    try:
+        time.sleep(.4)
+        env=dict(os.environ,TEST_PARTY="1",MOHEA_NET="server:127.0.0.1")
+        denied=subprocess.run([exe],env=dict(env,MOHEA_PASSWORD="incorrect"),timeout=8)
+        if denied.returncode!=2:
+            raise RuntimeError("Incorrect password was not rejected")
+        for i in range(4):
+            clients.append(subprocess.Popen([exe],env=dict(env,MOHEA_NAME=f"Seat {i}")))
+        codes=[client.wait(15) for client in clients]
+        if any(codes):
+            raise RuntimeError(f"Four-player session failed {codes}")
+        # Disconnect the leader during gameplay. All remaining seats
+        # must observe the next player's authoritative snapshot.
+        for i in range(4):
+            clients.append(subprocess.Popen([exe],env=dict(env,TEST_MIGRATE="1")))
+        codes=[client.wait(15) for client in clients[-4:]]
+        if any(codes):
+            raise RuntimeError(f"Leader handoff failed {codes}")
+        subprocess.run(["gcc","-std=c11","-DLAN_TEST_LOOPBACK","-I",root/"src",
+                        root/"src/net_menu.c",root/"tests/discovery_test.c",
+                        "-lws2_32","-lbcrypt","-o",browser],check=True)
+        for i in range(4):
+            clients.append(subprocess.Popen([browser]))
+        codes=[client.wait(15) for client in clients[-4:]]
+        if any(codes):
+            raise RuntimeError(f"Server discovery failed {codes}")
+        proc.communicate(b"stop\n",timeout=5)
+    finally:
+        for child in clients+[proc]:
+            if child.poll() is None: child.kill()
+            child.wait()

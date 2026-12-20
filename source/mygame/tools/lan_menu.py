@@ -226,6 +226,65 @@ def connected_menu(apt, const):
 
 
 
+
+def lobby_status(a, const, root, seat):
+    """An APT sprite polls extern values even when the lobby timeline stops."""
+    chars = read(a,root+24)
+    n = read(a,root+20)
+    count=read(const,24)
+    pool=[struct.unpack_from('<II',const,32+i*8) for i in range(count)]
+    strings=bytearray(const[32+count*8:])
+    def constant(k,v):
+        pool.append((k,v))
+        return len(pool)-1
+    def text(s):
+        return constant(1,32+count*8+add(strings,s.encode()+b'\0'))
+    def place(depth,kind,x,y,name):
+        return add(a,words(3,0x36,depth,kind)+struct.pack('<6f',1,0,0,1,x,y)+
+                   words(0xffffffff,0,0,add(a,name.encode()+b'\0'),0xffffffff,0))
+    label=read(a,chars+4*49)
+    status=bytearray(a[label:label+60])
+    struct.pack_into('<4f',status,8,-300,-2,300,26)
+    put(status,28,2,0xffcccccc)
+    struct.pack_into('<f',status,36,15)
+    put(status,52,add(a,b'Connected\0'),add(a,bytes(4)))
+    field=add(a,status)
+    labels=['text','extern','peerLine','LANPeer']
+    def update():
+        code=bytearray(words(0x88,len(labels),add(a,words(*(text(k) for k in labels)))))
+        def push(*indices):
+            code.append(0x96)
+            code.extend(bytes(-len(code)%4)+words(len(indices),add(a,words(*(constant(8,i) for i in indices)))))
+        push(2)
+        code.append(0x1c)
+        push(0,1)
+        code.append(0x1c)
+        push(3)
+        code.extend([0x4e,0x4f,0])
+        return add(a,words(1,add(a,code)))
+    sprite_frames=words(1,add(a,words(place(1,n,0,0,'peerLine'))))
+    sprite_frames+=words(1,add(a,words(update())))
+    sprite_frames+=words(1,add(a,words(add(a,words(1,add(a,words(0x81,1)+bytes([6,0])))))))
+    sprite=add(a,words(5,0x09876543,3,add(a,sprite_frames),0))
+    put(a,root+20,n+2,add(a,a[chars:chars+4*n]+words(field,sprite)))
+    frame=read(a,root+12)+9*8
+    num,ptr=struct.unpack_from('<II',a,frame)
+    put(a,frame,num+1,add(a,a[ptr:ptr+4*num]+words(place(150,n+1,427,87,'lanPeer'))))
+    head=bytearray(const[:32])
+    put(head,24,len(pool))
+    shift=8*(len(pool)-count)
+    return head+b''.join(words(k,v+shift if k==1 else v) for k,v in pool)+strings
+
+def quit_screen(apt, const, restart=False):
+    """Ask the game to unload the map through its normal pause command."""
+    a=bytearray(apt)
+    frame=read(a,read(const,20)+12)
+    count,entries=struct.unpack_from('<II',a,frame)
+    command=a.index(b'FSCommand:levelRestartLevel\0' if restart else b'FSCommand:levelQuitLevel\0')
+    action=add(a,words(1,add(a,words(0x83,command,add(a,bytes(4)),0))))
+    put(a,frame,count+1,add(a,a[entries:entries+4*count]+words(action)))
+    return a,const
+
 def private_screen(apt, const, screen, seat):
     # Preserve both player objects and their callbacks. Only display transforms
     # differ between peers, so the game still processes the same lobby state.
@@ -235,6 +294,7 @@ def private_screen(apt, const, screen, seat):
     chars = read(a,root+24)
     waiting = screen.startswith('mp_creategame')
     setup = screen == 'mp_4photseat'
+    waiting |= setup
     if waiting:
         # Don't publish host key prompts to the shared help bar.
         const = const.replace(b'mcHelp\0', b'noHelp\0')
@@ -251,9 +311,9 @@ def private_screen(apt, const, screen, seat):
                 if frame==0 and 430<x<470 and y<60:
                     label = read(a,chars+4*read(a,p+12))
                     assert read(a,label)==2
-                    put(a,label+52,add(a,b'Waiting for Host\0'))
+                    put(a,label+52,add(a,b'Game Lobby\0' if setup else b'Waiting for Host\0'))
                     # Reuse the screen's own typeface and animation for status.
-                    message = b'Host is choosing the game mode'
+                    message = b'Connecting players...' if setup else b'Host is choosing the game mode'
                     if 'options' in screen:
                         message = b'Host is setting match rules'
                     elif screen.endswith(('deathmatch','custom')):
@@ -283,8 +343,8 @@ def private_screen(apt, const, screen, seat):
                         x = 314 if name.startswith('mcAction') else 457
                         struct.pack_into('<6f',a,p+16,sx*1.25,b,c,sy*1.25,x,422)
                         continue
-                    cx = (291 if setup else 290)+272*seat
-                    cy = 173 if setup else 170
+                    cx = (291 if setup else 290)+272*(seat%2)
+                    cy = (173 if setup else 170)+179*(seat//2)
                     struct.pack_into('<6f',a,p+16,sx*scale,b*scale,c*scale,sy*scale,
                                      427+(x-cx)*scale,240+(y-cy)*scale)
                     continue
@@ -292,6 +352,8 @@ def private_screen(apt, const, screen, seat):
                 continue
             # Hide the shared four-way dividers and unused player panels.
             struct.pack_into('<f',a,p+32,-3000)
+    if screen=='mp_offlinemain_lobby':
+        const=lobby_status(a,const,root,seat)
     return a,const
 
 def replace_screen(outer, pos, archive, edit):
@@ -324,8 +386,16 @@ def build(source, target, seat=None):
         screen = name.lower().removeprefix('scrns\\').removesuffix('.big')
         if screen=='title':
             replace_screen(outer,pos,archive,menu if seat is None else connected_menu)
+        elif screen=='mp_pause' and seat==0:
+            directory = target.with_suffix('')
+            directory.mkdir(parents=True,exist_ok=True)
+            for file,restart in [('leave.big',False),('rematch.big',True)]:
+                tmp=bytearray(8)
+                replace_screen(tmp,0,archive,lambda a,c: quit_screen(a,c,restart))
+                start,size=struct.unpack_from('>II',tmp)
+                (directory/file).write_bytes(tmp[start:start+size])
         elif seat is not None and (screen in ('mp_4photseat','mp_offlinemain_lobby')
-                                   or (seat==1 and screen.startswith('mp_creategame'))):
+                                   or (seat!=0 and screen.startswith('mp_creategame'))):
             replace_screen(outer,pos,archive,lambda a,c: private_screen(a,c,screen,seat))
             directory = target.with_suffix('')
             directory.mkdir(parents=True,exist_ok=True)
@@ -340,3 +410,5 @@ if __name__ == '__main__':
     build(source,target)
     build(source,target.with_name('lan_host.viv'),0)
     build(source,target.with_name('lan_join.viv'),1)
+    build(source,target.with_name('lan_third.viv'),2)
+    build(source,target.with_name('lan_fourth.viv'),3)

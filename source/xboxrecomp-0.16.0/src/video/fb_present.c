@@ -371,6 +371,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (g_net_address_key && g_net_address_key((unsigned)w)) return 0;
     }
     case WM_SYSKEYDOWN:
+        if (m==WM_SYSKEYDOWN && w==VK_F10 && g_net_address_key && g_net_address_key(VK_F10)) return 0;
         xbox_InputKeySet((int)w, 1);
         /* A Shift, Ctrl or Alt is also its side's key, for bindings to
          * "lshift" and the like; wParam stays the either-side one. */

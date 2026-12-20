@@ -2313,7 +2313,7 @@ static void bind_check(void)
         fprintf(stderr, "[CHECK-BIND] %u draws checked, %u differ\n", checks, bad);
 }
 
-static void set_target(GpuSurf *s, GpuDepth *z)
+static void set_target(GpuSurf *s, GpuDepth *z, int camera)
 {
     ID3D11DepthStencilView *dsv = z ? z->dsv : NULL;
     if (!s_bind.target || s_bind.rtv != s->rtv || s_bind.dsv != dsv) {
@@ -2323,19 +2323,21 @@ static void set_target(GpuSurf *s, GpuDepth *z)
         s_bind.dsv = dsv;
         s_bind.srvs = 0;
     }
-    if (!s_bind.vp || s_bind.vp_w != SC_W(s->d.width)
-        || s_bind.vp_h != SC_H(s->d.height)) {
+    static int last_camera;
+    if (camera != last_camera || !s_bind.vp || s_bind.vp_w != SC_W(s->d.width)*(camera>=5 ? 2 : 1)
+        || s_bind.vp_h != SC_H(s->d.height)*(camera ? 2 : 1)) {
         D3D11_VIEWPORT vp;
-        vp.TopLeftX = 0;
-        vp.TopLeftY = 0;
-        vp.Width = (float)SC_W(s->d.width);
-        vp.Height = (float)SC_H(s->d.height);
+        vp.TopLeftX = camera==6 || camera==8 ? -(float)SC_W(s->d.width) : 0;
+        last_camera = camera;
+        vp.TopLeftY = camera==2 || camera>=7 ? -(float)SC_H(s->d.height) : 0;
+        vp.Width = (float)SC_W(s->d.width) * (camera>=5 ? 2 : 1);
+        vp.Height = (float)SC_H(s->d.height) * (camera ? 2 : 1);
         vp.MinDepth = 0;
         vp.MaxDepth = 1;
         ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
         s_bind.vp = 1;
-        s_bind.vp_w = SC_W(s->d.width);
-        s_bind.vp_h = SC_H(s->d.height);
+        s_bind.vp_w = (UINT)vp.Width;
+        s_bind.vp_h = (UINT)vp.Height;
     }
 }
 
@@ -2522,17 +2524,52 @@ static void draw_common(const Nv2aGpuState *st, const Nv2aGpuVertex *v,
         bytes = nverts * pg->nused * 16u;
     if (s_on <= 0 || !nverts || bytes > (pg ? GPU_VIN_BYTES : s_vb_bytes))
         return;
+    /* Viewport transform before rasterization. The guest still updates both
+     * players, but only the local world, weapon and HUD reach the GPU. */
+    int camera = 0;
+    LONG local = g_netplay_view;
+    /* Skip the final full-frame split dividers. */
+    if (local && st->clip_w==640 && st->clip_h==480 && nverts>=2 && nverts<=6 &&
+        (!pg || pg->slot[0]<pg->nused)) {
+        float left=640,right=0,top=480,bottom=0;
+        for (unsigned i=0;i<nverts;i++) {
+            const float *pos=pg ? pg->vin[i*pg->nused+pg->slot[0]] : v[i].pos;
+            if (pos[0]<left) left=pos[0];
+            if (pos[0]>right) right=pos[0];
+            if (pos[1]<top) top=pos[1];
+            if (pos[1]>bottom) bottom=pos[1];
+        }
+        if (local>=5 && bottom-top>=475 && left>=318 && right<=322) return;
+        if (right-left>=635 && top>=238 && bottom<=242) return;
+    }
+    Nv2aGpuState expanded;
+    if (local>=5 && st->clip_w>=318 && st->clip_w<=322 && st->clip_h>=236 && st->clip_h<=242) {
+        camera=5+(st->clip_x>160)+2*(st->clip_y>120);
+        if (camera!=local) return;
+        expanded=*st;
+        expanded.color.width=640;
+        expanded.color.height=480;
+        st=&expanded;
+    } else if (local && local<=2 && st->clip_w==640 && st->clip_h>=236 && st->clip_h<=242) {
+        camera = st->clip_y>120 ? 2 : 1;
+        if (camera != local) return;
+        if (st->color.height<480) {
+            expanded=*st;
+            expanded.color.height=480;
+            st=&expanded;
+        }
+    }
     s = surf_get(&st->color);
     if (!s)
         return;
     z = depth_get(st->zeta_va, s->d.width, s->d.height);
-    set_target(s, z);
+    set_target(s, z, camera);
     {
         D3D11_RECT r;
-        r.left = SC_X(st->clip_x);
-        r.top = SC_Y(st->clip_y);
-        r.right = SC_X(st->clip_x + st->clip_w);
-        r.bottom = SC_Y(st->clip_y + st->clip_h);
+        r.left = camera>=5 ? 0 : SC_X(st->clip_x);
+        r.top = camera ? 0 : SC_Y(st->clip_y);
+        r.right = camera>=5 ? SC_W(s->d.width) : SC_X(st->clip_x + st->clip_w);
+        r.bottom = camera ? SC_H(s->d.height) : SC_Y(st->clip_y + st->clip_h);
         if (!s_bind.sc || memcmp(&r, &s_bind.rect, sizeof r)) {
             ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &r);
             s_bind.sc = 1;
@@ -3128,6 +3165,21 @@ void nv2a_gpu_clear(const Nv2aGpuSurface *d, uint32_t zeta_va, uint32_t flags,
     GpuSurf *s;
     if (s_on <= 0)
         return;
+    if (g_netplay_view>=5 && h>=478 && x>=318 && x+w<=322) return;
+    if (g_netplay_view && w>=638 && y>=238 && y+h<=242) return;
+    Nv2aGpuSurface full;
+    if (g_netplay_view>=5 && w>=318 && w<=322 && h>=236 && h<=242) {
+        if (5+(x>160)+2*(y>120)!=g_netplay_view) return;
+        full=*d; full.width=w=640; full.height=h=480;
+        d=&full; x=y=0;
+    } else if (g_netplay_view && g_netplay_view<=2 && w==640 && h>=236 && h<=242) {
+        if ((y>120 ? 2 : 1)!=g_netplay_view) return;
+        full=*d;
+        full.height=480;
+        d=&full;
+        h=480;
+        y=0;
+    }
     s = surf_get(d);
     if (!s)
         return;
@@ -4255,15 +4307,6 @@ int nv2a_gpu_present(uint32_t va, uint32_t logical_w, uint32_t logical_h,
         if (uv[0] > 1.0f) uv[0] = 1.0f;
         if (uv[1] > 1.0f) uv[1] = 1.0f;
         wpn_env_capture(s->srv, uv);
-        /* Restrict sampling to this peer's half only on the final pass.
-         * Skip the centre divider and keep FXAA taps inside the view. */
-        LONG view = InterlockedCompareExchange(&g_netplay_view, 0, 0);
-        if (view) {
-            float half = uv[1] * 0.5f;
-            float edge = uv[1] * (2.0f / (float)logical_h);
-            uv[1] = half - edge;
-            if (view == 2) uv[3] = half + edge;
-        }
         ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_blit_cb,
                                               0, NULL, uv, 0, 0);
         ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_sc_rtv, NULL);

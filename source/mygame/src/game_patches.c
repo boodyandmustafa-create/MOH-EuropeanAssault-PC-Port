@@ -231,14 +231,47 @@ void game_patch_000137C0(void)
 {
     static uint64_t last_tick;
     extern void net_menu_frame(void);
+    extern void netplay_exit_frame(void);
+    netplay_exit_frame();
     net_menu_frame();
     int fps = netplay_active ? 60 : patch_fps();
     if (netplay_active) {
         extern int netplay_view;
         extern int recomp_menu_up(void);
         extern volatile LONG g_netplay_view;
+        extern void netplay_order(volatile float *,volatile float *);
+        uint32_t first=MEM32(0x3E8D08), second=MEM32(0x3E8D0C);
+        if (first>=0x80000000u && first<0x83fffc00u && second>=0x80000000u && second<0x83fffc00u)
+            netplay_order(&MEMF(first+0x90),&MEMF(second+0x90));
+        extern int netplay_seats;
+        if (netplay_seats==4) {
+            extern void netplay_order_four(volatile float **);
+            volatile float *xyz[4]={0};
+            for (int i=0;i<4;i++) {
+                uint32_t pc=MEM32(0x3E8D08+4*i);
+                if (pc>=0x80000000u && pc<0x83fffc00u) xyz[i]=&MEMF(pc+0x90);
+            }
+            netplay_order_four(xyz);
+        }
         netplay_frame();
-        InterlockedExchange(&g_netplay_view, recomp_menu_up() ? 0 : netplay_view);
+        /* Use the same set-health call as the game's own player command
+         * at 0015C0FD. No address or function ID comes from the wire. */
+        extern int netplay_take_death(unsigned,volatile float *);
+        for (unsigned seat=0;seat<netplay_seats;seat++) {
+            uint32_t obj=MEM32(0x3E8D08+seat*4);
+            if (obj<0x80000000u || obj>=0x83fffc00u ||
+                !netplay_take_death(seat,&MEMF(obj+0x3B0))) continue;
+            uint32_t vt=MEM32(obj);
+            if (vt<0x2FE5C0u || vt>=0x3554C0u) continue;
+            uint32_t sv_eax=eax, sv_ecx=ecx, sv_edx=edx;
+            uint32_t _icall_esp=g_esp;
+            ecx=obj;
+            PUSH32(esp,0);
+            PUSH32(esp,0x0015C109u);
+            RECOMP_ICALL_SAFE_AT(MEM32(vt+0x50),_icall_esp,0x0015C106u);
+            eax=sv_eax; ecx=sv_ecx; edx=sv_edx;
+        }
+        InterlockedExchange(&g_netplay_view, recomp_menu_up() || !netplay_view ? 0 : netplay_view+(netplay_seats==4 ? 4 : 0));
     }
     g_game_frames++;
     {
@@ -333,7 +366,13 @@ loc_00013807: ;
 loc_0001380D: ;
     if (fps) {                         /* PATCH: the step in host ticks */
         uint64_t now = patch_tick(fps);
-        eax = !netplay_active && last_tick && now > last_tick ? (uint32_t)(now - last_tick) : 1u;
+        extern int netplay_view;
+        eax = (!netplay_active || netplay_view) && last_tick && now > last_tick
+              ? (uint32_t)(now - last_tick) : 1u;
+        /* Advance slow LAN frames in real time, bounding a stall after loading. */
+        extern unsigned netplay_elapsed;
+        if (netplay_active && netplay_view && netplay_elapsed) eax=netplay_elapsed;
+        if (netplay_active && eax>6) eax=6;
         last_tick = now;
         MEM32(0x38DC6C) = MEM32(0x38DC8C);
         POP32(esp, esi);
@@ -1959,8 +1998,10 @@ static void aim_inject_yaw(void)
         uint32_t sol = MEM32(ecx + 0x1CC);
         uint32_t gun = sol >= 0x80000000u && sol < 0x83ffe000u ? MEM32(sol + 0x1128) : 0;
         int armed = gun >= 0x80000000u && gun < 0x83fffe00u;
+        /* sub_001890F0 copies the definition hash from row+0x18.
+         * The vtable is identical for different weapon types. */
         netplay_stats(&MEMF(ecx + 0x3B0), &MEMF(ecx + 0x3B4),
-                      armed ? &MEM32(gun + 0x1CC) : NULL, armed ? MEM32(gun) : 0);
+                      armed ? &MEM32(gun + 0x1CC) : NULL, armed ? MEM32(gun + 0x1E8) : 0);
     }
     aim_log(ecx);
     s_aim_pitch = 0.0f;

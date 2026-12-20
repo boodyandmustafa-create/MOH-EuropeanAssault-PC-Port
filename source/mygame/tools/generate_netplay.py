@@ -92,5 +92,32 @@ with tempfile.TemporaryDirectory() as tmp:
             goto loc_001790D3;
         }
     }"""))
+    # Correct thrown grenades at the fuse update. The definition is at +0x184.
+    marker = "loc_001855F0: ;"
+    chunk = next(f for f in gen.glob("recomp_0*.c") if marker in f.read_text())
+    chunk.write_text(chunk.read_text().replace(marker, marker + """
+    {
+        extern int netplay_active;
+        extern void netplay_grenade(uint32_t,volatile float *,volatile float *);
+        if (netplay_active && MEM32(ecx+0xE4)==0xED497BEAu) {
+            uint32_t row=MEM32(ecx+0x184);
+            if (row>=0x80000000u && row<0x83ffffa0u)
+                netplay_grenade(MEM32(row),&MEMF(ecx+0x60),&MEMF(ecx+0xE8));
+        }
+    }"""))
+    # Apply host confirmation before the health setter compares old and new HP.
+    marker = "loc_001167E5: ;"
+    chunk = next(f for f in gen.glob("recomp_0*.c") if marker in f.read_text())
+    chunk.write_text(chunk.read_text().replace(marker, marker + """
+    {
+        extern float netplay_damage(unsigned,float,float);
+        extern int netplay_active;
+        extern int netplay_seats;
+        if (netplay_active) for (int i=0;i<netplay_seats;i++)
+            if (esi==MEM32(0x3E8D08+4*i)) {
+                xmm0.f[0]=netplay_damage(i,MEMF(esi+0x3B0),xmm0.f[0]);
+                break;
+            }
+    }"""))
     for src in [*gen.glob("*.c"), gen / "recomp_funcs.h"]:
         shutil.copy2(src, destination / src.name)

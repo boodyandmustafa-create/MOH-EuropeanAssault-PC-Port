@@ -1374,9 +1374,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * otherwise; plug in four when the split-screen option is on. */
     { const char *sp = getenv("RECOMP_SPLIT_PADS");
       if (sp && *sp && *sp != '0' && !getenv("RECOMP_USB_PADS")) _putenv("RECOMP_USB_PADS=4"); }
-    /* Reserve the second USB port before the user opens Host or Join. */
+    /* Reserve all four ports for in-place LAN joins. InputIsConnected selects the active ones. */
     if (!getenv("RECOMP_USB_PADS") && GetFileAttributesA("lan_menu.viv") != INVALID_FILE_ATTRIBUTES)
-        _putenv("RECOMP_USB_PADS=2");
+        _putenv("RECOMP_USB_PADS=4");
     /* The movies play again; Recomp Settings > Cutscenes lets a button skip them
      * (recomp_manual.c, game_movie_skip_pressed) or hides them (the ini's
      * cutscenes=off, or RECOMP_SKIP_MOVIES=1 when the ini has no choice). */

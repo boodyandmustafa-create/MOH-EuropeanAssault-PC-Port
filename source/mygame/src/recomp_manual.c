@@ -785,6 +785,8 @@ void sub_0018B480_enter(void)
             float ratio = tanf(h) / tanf(v);
             if (ratio > 3.45f && ratio < 3.65f) {
                 float horizontal = tanf(h) * 0.75f;
+                if (!s_wp_in_pass && s_want_fov >= 60 && s_want_fov <= 120)
+                    horizontal *= tanf(s_want_fov * 0.00872664626f);
                 if (s_wp_in_pass) nv2a_gpu_weapon_view(horizontal, horizontal * (9.0f / 16.0f));
                 guest_set_f(g_esp + 4, atanf(horizontal));
                 guest_set_f(g_esp + 8, atanf(horizontal * (9.0f / 16.0f)));

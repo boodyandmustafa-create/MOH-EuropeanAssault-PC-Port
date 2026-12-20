@@ -286,7 +286,10 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
 BOOL xbox_InputIsConnected(DWORD dwPort)
 {
     if (dwPort >= XBOX_MAX_CONTROLLERS) return FALSE;
-    if (xbox_network_input) return dwPort < 2;
+    if (xbox_network_input) {
+        XBOX_INPUT_STATE state;
+        return xbox_network_input(dwPort,&state)==ERROR_SUCCESS;
+    }
     return g_controller_connected[dwPort];
 }
 
@@ -295,7 +298,7 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
     XINPUT_CAPABILITIES xi_caps;
     DWORD result;
 
-    if (xbox_network_input && pCaps && dwPort < 2) {
+    if (xbox_network_input && pCaps && xbox_InputIsConnected(dwPort)) {
         memset(pCaps, 0, sizeof *pCaps);
         pCaps->Type = pCaps->SubType = 1;
         return ERROR_SUCCESS;

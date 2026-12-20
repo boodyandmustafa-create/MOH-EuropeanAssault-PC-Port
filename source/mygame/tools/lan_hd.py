@@ -145,6 +145,12 @@ def hud(data,out):
     if 'ammo_icon_mp' in mp or 'compass_glass_mp' in mp:
         raise ValueError('Unexpected HUD layout')
     (out/'hudMP.xml').write_text(mp,encoding='utf-8')
+    # In a quarter viewport the centred ammunition panel crosses the dial.
+    quarter = mp.replace('width="96" height="96"', 'width="72" height="72"')
+    quarter = quarter.replace('width="56" height="56"', 'width="42" height="42"')
+    quarter = quarter.replace('radius="29" thickness="10"', 'radius="22" thickness="7"')
+    quarter = quarter.replace('locx="-46" locy="0" alignment="vb hc"', 'locx="0" locy="0" alignment="vb hc"')
+    (out/'hudMP4.xml').write_text(quarter,encoding='utf-8')
 
 
 def build(data,out):

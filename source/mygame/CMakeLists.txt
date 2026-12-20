@@ -124,6 +124,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 
 # Windows SDK libraries needed at link time
 target_link_libraries(${PROJECT_NAME} PRIVATE
+    bcrypt
     ws2_32
     d3d11
     dxgi
@@ -186,3 +187,8 @@ endif()
 #     ENABLE_ICALL_TRACE=1
 #     VERBOSE_KERNEL_LOG=1
 # )
+
+if(WIN32)
+    add_executable(lan_server src/lan_server.c)
+    target_link_libraries(lan_server PRIVATE ws2_32 bcrypt)
+endif()
