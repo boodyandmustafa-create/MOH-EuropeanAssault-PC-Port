@@ -191,8 +191,8 @@ static int  s_res_n = 6;
 static int  s_fps = 60, s_res = 0, s_full = 0;            /* chosen */
 static int  s_split = 0, s_split_run = 0;                  /* split-screen pads: chosen / as this run started */
 static int  s_fps_run, s_res_run, s_full_run;             /* as this run started */
-/* Aspect ratio: 0 = 4:3 (widescreen off), 1 = 16:9 (the game's own widescreen), 2 = 21:9, 3 = auto (the window's shape) */
-static const char *const k_asp_names[] = { "4:3", "16:9", "21:9", "Auto" };
+/* Aspect ratio: 0 = 4:3 (widescreen off), 1 = 16:9 (the game's own widescreen), 2 = 21:9, 3 = auto (the window's shape), 4 = 16:10 */
+static const char *const k_asp_names[] = { "4:3", "16:9", "21:9", "Auto", "16:10" };
 static int  s_asp = 1, s_asp_run = 1;
 static char s_asp_env[24] = "";                            /* a custom RECOMP_ASPECT value (2.37 ...) kept as it was while the row is untouched */
 static int  s_has_super = -1;                             /* the ini's Super Accuracy, -1 = not there */
@@ -720,7 +720,7 @@ void rs_startup(void)
                 else
                     a = (float)atof(as);
             }
-            s_asp = a < 1.8f ? 1 : 2;               /* any wider shape shows as 21:9 (a custom value is kept while the row is untouched) */
+            s_asp = a>1.599f && a<1.601f ? 4 : a < 1.8f ? 1 : 2;               /* any wider shape shows as 21:9 (a custom value is kept while the row is untouched) */
             if (s_asp > 1 && as && strlen(as) < sizeof s_asp_env)
                 snprintf(s_asp_env, sizeof s_asp_env, "%s", as);
         }
@@ -976,7 +976,7 @@ static void t_res(char *o, size_t n)  { snprintf(o, n, "%s", s_res_list[s_res]);
 static void a_res(int d)              { s_res = (s_res + d + s_res_n) % s_res_n; }
 static int  p_res(void)               { return s_res != s_res_run; }
 static void t_asp(char *o, size_t n)  { snprintf(o, n, "%s", k_asp_names[s_asp]); }
-static void a_asp(int d)              { s_asp = (s_asp + d + 4) % 4; }
+static void a_asp(int d)              { s_asp = (s_asp + d + 5) % 5; }
 static int  p_asp(void)               { return s_asp != s_asp_run; }
 static void t_full(char *o, size_t n) { snprintf(o, n, "%s", s_full ? "On" : "Off"); }
 static void a_full(int d)             { (void)d; s_full = !s_full; }

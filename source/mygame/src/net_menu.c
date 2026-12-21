@@ -738,7 +738,8 @@ const char *net_menu_value(const char *key)
     if (!strcmp(key,"LANHints")) {
         if (phase==WAIT_SEATS) return "Back to disconnect";
         if (phase!=IDLE) return "Back to cancel";
-        if (hosting || local_server) return "Settings   /   Player and server";
+        if (local_server) return "Same network: use host LAN IP";
+        if (hosting) return "Settings   /   Player and server";
         return "F5 Refresh   F6 Save IP   F7 Recall";
     }
     if (!strcmp(key,"LANHeading")) {
@@ -746,7 +747,10 @@ const char *net_menu_value(const char *key)
         if (dedicated) return local_server ? "HOST DEDICATED SERVER" : "DEDICATED SERVERS";
         return hosting ? "HOST LAN GAME" : "LAN GAMES";
     }
-    if (!strcmp(key,"LANAddress")) return address[0] ? address : "_";
+    if (!strcmp(key,"LANAddress")) {
+        if (local_server) return "Internet: share public IPv4";
+        return address[0] ? address : "_";
+    }
     if (!strcmp(key,"LANStatus") && phase==WAIT_SEATS) {
         static char wait[48];
         snprintf(wait,sizeof wait,"Waiting for players   %lus",(GetTickCount()-started)/1000);
@@ -755,7 +759,7 @@ const char *net_menu_value(const char *key)
     if (!strcmp(key,"LANStatus") && !show_error && phase==IDLE && discovery_line[0]) return discovery_line;
     if (!strcmp(key,"LANStatus")) return message ? message : "";
     if (!strcmp(key,"LANHelp")) {
-        if (local_server) return phase==IDLE ? "TCP 27962   /   Host selects map" : host_info;
+        if (local_server) return "IPv4 only   /   UDP 27963   TCP 27962";
         if (hosting) return phase==IDLE ? "TCP 27960   /   UDP 27960" : host_info;
         if (manual) return dedicated ? "F5 Check server   /   ENet + TCP" : "F5 Check server   /   TCP 27960";
         if (discovery_line[0]) return dedicated ? "Left / Right    27962    * Locked" : "Left / Right    27960    * Locked";

@@ -2053,6 +2053,10 @@ static uint32_t s_p1;
 
 static int look_is_p1(uint32_t self)
 {
+    /* Pointer order is unrelated to the selected online controller.
+     * Keep first-person movement, breathing and weapon helpers together. */
+    if (netplay_active && g_lan_listener)
+        return self == lan_local_actor(0);
     DWORD now = GetTickCount();
     unsigned i, free_slot = 4;
     uint32_t low = 0;

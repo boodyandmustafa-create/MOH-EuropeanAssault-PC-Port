@@ -51,6 +51,7 @@ DWORD xbox_InputPollLocal(DWORD port, XBOX_INPUT_STATE *state)
 
 void netplay_screen(const char *name);
 int netplay_render_view(void);
+int netplay_result_name(unsigned, char *);
 
 int main(void)
 {
@@ -64,6 +65,10 @@ int main(void)
         int independent=getenv("TEST_WORKER")!=NULL;
         int worker=independent && !strcmp(getenv("MOHEA_NET"),"simulation");
         if (netplay_seats!=4 || player>=4) return 20;
+        char label[16];
+        if (netplay_result_name(4,label)) return 94;
+        for (unsigned i=0;i<4;i++)
+            if (!netplay_result_name(i,label) || !*label || strlen(label)>15) return 95;
         if (getenv("TEST_STREAM")) {
             extern unsigned netplay_elapsed;
             netplay_screen("mp_rounddescription");

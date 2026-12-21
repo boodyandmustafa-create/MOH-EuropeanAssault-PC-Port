@@ -30,7 +30,10 @@ int main(int argc,char **argv)
         net_menu_command("LANDedicated");
         net_menu_command("LANServerJoin");
         net_menu_command("LANStartServerJoin");
-        for (int i=0;i<1600;i++) {
+        /* Timer resolution changes while a game is running. Budget the
+         * three connection attempts in real time, not Sleep iterations. */
+        DWORD start=GetTickCount();
+        while (GetTickCount()-start<24000) {
             net_menu_frame();
             if (strstr(net_menu_value("LANStatus"),"Refused (10061)")) return 0;
             Sleep(10);
@@ -72,6 +75,8 @@ int main(int argc,char **argv)
     if (launch) {
         net_menu_command("LANServerHost");
         if (!strstr(net_menu_value("LANStatus"),"TestPlayer")) return 4;
+        if (!strstr(net_menu_value("LANAddress"),"public IPv4") ||
+            !strstr(net_menu_value("LANHints"),"LAN IP")) return 13;
         net_menu_command("LANEditServerHost");
         unsigned keys[]={'A','B',VK_TAB,'P','W',VK_TAB,'N','E','W',VK_TAB,'2',VK_RETURN};
         for (unsigned i=0;i<sizeof(keys)/sizeof(*keys);i++) {

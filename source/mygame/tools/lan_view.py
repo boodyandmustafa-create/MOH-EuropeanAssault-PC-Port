@@ -86,7 +86,64 @@ def install_audio(gen):
         path.write_text(body)
 
 
+def install_presentation(gen):
+    # Both MP_Stats formatters use the same temporary string at esp+0x24
+    # plus three unpopped arguments. Never edit the saved profile.
+    # Use the original callback exits (both restore ESI). The movie
+    # player is synchronous and has one return site at 0x13738B.
+    edits = {
+        0x136DA0: "\n    { extern void game_movie_begin(void); game_movie_begin(); }",
+        0x13738B: "\n    { extern void game_movie_end(void); game_movie_end(); }",
+    }
+    callbacks = {0x7F260: 0x7F2E7, 0x179100: 0x179187}
+    edits.update(callbacks)
+    for site in (0x1754D5, 0x1757A8):
+        edits[site] = """
+    {
+        extern int netplay_result_name(unsigned, char *);
+        char label[16];
+        if (netplay_result_name(MEM32(esi), label)) {
+            unsigned n=0;
+            do { MEM8(esp+0x30+n)=label[n]; } while (label[n++] && n<16);
+            eax=n-1;
+        }
+    }"""
+    # Two non-spatial sound paths bypass the nearest-listener helper
+    # and fall back to the first actor. Both converge here before mixing.
+    for site in (0x149707, 0x149894):
+        edits[site] = """
+    {
+        extern uint32_t lan_local_actor(uint32_t);
+        eax=lan_local_actor(eax);
+    }"""
+    pending = {}
+    for path in gen.glob("recomp_0*.c"):
+        body = path.read_text()
+        for site in tuple(edits):
+            marker = f"loc_{site:08X}: ;"
+            if marker not in body:
+                continue
+            edit = edits.pop(site)
+            if site in callbacks:
+                start = body.index(marker)
+                end = body.index("    PUSH32(esp, esi);",start) + len("    PUSH32(esp, esi);")
+                if end-start>500 or f"loc_{edit:08X}: ;" not in body[start:start+6000]:
+                    sys.exit("Unexpected movie callback layout")
+                marker = body[start:end]
+                edit = ("\n    { extern int game_movie_skip_pressed(void); "
+                        f"if (game_movie_skip_pressed()) goto loc_{edit:08X}; }}")
+            replacement = marker + edit
+            if replacement not in body:
+                body = body.replace(marker, replacement)
+                pending[path] = body
+    if edits:
+        sys.exit("Missing USA presentation hooks")
+    for path, body in pending.items():
+        path.write_text(body)
+
+
 if __name__ == "__main__":
     folder = Path(__file__).resolve().parents[1] / "src/recomp/gen"
     install(folder)
     install_audio(folder)
+    install_presentation(folder)

@@ -5,7 +5,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from lan_view import install, install_audio
+from lan_view import install, install_audio, install_presentation
 
 with tempfile.TemporaryDirectory() as tmp:
     gen = Path(tmp)
@@ -132,3 +132,97 @@ int main(void) {
     subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
     subprocess.run([exe],check=True)
     print("Bloom sampling passed for all six online views and unrelated draws")
+
+    # Exercise the two native sorted results rows and both actor-zero sound
+    # fallbacks without distributing any Xbox data.
+    src.write_text(r"""
+#include <stdint.h>
+#include <assert.h>
+#include <string.h>
+static uint8_t mem[256];
+#define MEM8(a) mem[a]
+#define MEM32(a) mem[a]
+static int online, movies;
+void game_movie_begin(void) { movies++; }
+void game_movie_end(void) { movies--; }
+int game_movie_skip_pressed(void) { return movies; }
+#define PUSH32(a,b) ((void)0)
+uint32_t lan_local_actor(uint32_t fallback) { return online ? 42 : fallback; }
+int netplay_result_name(unsigned seat, char *out) {
+    if (!online) return 0;
+    strcpy(out,seat ? "Second" : "First");
+    return 1;
+}
+int main(void) {
+    unsigned esp=32,esi=1,eax=1;
+loc_00136DA0: ;
+loc_0007F260: ;
+    PUSH32(esp, esi);
+    assert(0);
+loc_0007F2E7: ;
+loc_00179100: ;
+    PUSH32(esp, esi);
+    assert(0);
+loc_00179187: ;
+loc_0013738B: ;
+    assert(!movies);
+    strcpy((char*)mem+80,"PLAYER 2");
+loc_001754D5: ;
+    assert(!strcmp((char*)mem+80,"PLAYER 2"));
+loc_00149707: ;
+    assert(eax==1);
+    online=1;
+loc_00149894: ;
+    assert(eax==42);
+    mem[esi]=1;
+loc_001757A8: ;
+    assert(!strcmp((char*)mem+80,"Second") && eax==6);
+    return 0;
+}
+""")
+    install_presentation(gen)
+    once=src.read_bytes()
+    install_presentation(gen)
+    assert src.read_bytes()==once
+    subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
+    subprocess.run([exe],check=True)
+    print("Online results and fallback listeners passed")
+
+    manual = (Path(__file__).resolve().parents[1]/"src/recomp_manual.c").read_text(encoding="utf-8")
+    def function(body, signature):
+        start=body.index(signature)
+        return body[start:body.index("\n}",start)+2]
+    src.write_text("""
+#include <math.h>
+#include <assert.h>
+#define WIDE_MIN_ASPECT 1.80f
+#define WIDE_MAX_ASPECT 4.f
+static int menu,g_netplay_view;
+static float target,presented;
+static int recomp_menu_up(void) { return menu; }
+static float recomp_wide_target(void) { return target; }
+static void recomp_wide_frame(float a) { presented=a; }
+static float recomp_present_aspect(float fallback) { return presented; }
+static int wide_gate(void) { return !menu; }
+static void recomp_wide_set_gate(int (*f)(void)) { }
+""" + function(gpu,"static float gameplay_aspect(") + """
+""" + function(gpu,"float recomp_wide_hud_k(void)") + """
+""" + function(manual,"static float wide_view_factor(") + """
+int main(void) {
+    float native=16.f/9.f;
+    target=gameplay_aspect(1280.f/800.f);
+    assert(target==1.6f);
+    assert(fabsf(native*wide_view_factor(native)-1.6f)<.00001f);
+    assert(presented==target);
+    assert(fabsf(recomp_wide_hud_k()*target-native)<.00001f);
+    g_netplay_view=2;
+    assert(fabsf(recomp_wide_hud_k()+.45f)<.00001f);
+    menu=1;
+    assert(wide_view_factor(native)==1.f && presented==0);
+    assert(gameplay_aspect(native)==0 && gameplay_aspect(4.f/3.f)==0);
+    assert(gameplay_aspect(21.f/9.f)==21.f/9.f);
+}
+""")
+    subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
+    subprocess.run([exe],check=True)
+    print("16:10 projection, HUD and menu gate passed")

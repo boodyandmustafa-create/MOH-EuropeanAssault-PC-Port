@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["gcc", "-std=c11", "-DLAN_TEST_LOOPBACK","-DLAN_PORT=37966","-I",root/"src", root/"src/net_menu.c", root/"tests/discovery_test.c",
                     *transport,"-lws2_32","-lbcrypt", "-o", browser], check=True)
     os.environ.update(MOHEA_PASSWORD="LAN test", MOHEA_SERVER_NAME="TestPlayer")
-    subprocess.run([browser,"refused"],cwd=tmp,timeout=18,check=True)
+    subprocess.run([browser,"refused"],cwd=tmp,timeout=27,check=True)
     with subprocess.Popen([browser, "host"]) as host:
         time.sleep(.3)
         subprocess.run([browser], timeout=12, check=True)

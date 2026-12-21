@@ -1,6 +1,6 @@
 """Generate the private USA game sources locally. Run with the extracted DEFAULT.XBE."""
 from pathlib import Path
-from lan_view import install, install_audio
+from lan_view import install, install_audio, install_presentation
 import hashlib
 import json
 import shutil
@@ -122,5 +122,6 @@ with tempfile.TemporaryDirectory() as tmp:
     }"""))
     install(gen)
     install_audio(gen)
+    install_presentation(gen)
     for src in [*gen.glob("*.c"), gen / "recomp_funcs.h"]:
         shutil.copy2(src, destination / src.name)

@@ -1281,6 +1281,14 @@ static int (*volatile s_wide_gate)(void);           /* 0 = no wide picture now (
 #define WIDE_MIN_ASPECT 1.80f
 #define WIDE_MAX_ASPECT 3.60f
 
+/* 16:10 uses the same projection path as ultrawide. Keep the native
+ * widescreen fallback for 4:3 and ordinary 16:9 window sizes. */
+static float gameplay_aspect(float a)
+{
+    if (a > 1.599f && a < 1.601f) return 1.6f;
+    return a < WIDE_MIN_ASPECT ? 0.0f : a > WIDE_MAX_ASPECT ? WIDE_MAX_ASPECT : a;
+}
+
 static void wide_read(void)
 {
     const char *e = getenv("RECOMP_ASPECT");
@@ -1294,7 +1302,7 @@ static void wide_read(void)
         a = w / h;
     else
         a = (float)atof(e);
-    s_wide_fixed = a < WIDE_MIN_ASPECT ? 0.0f : a > WIDE_MAX_ASPECT ? WIDE_MAX_ASPECT : a;
+    s_wide_fixed = gameplay_aspect(a);
 }
 
 /* The configured gameplay shape: 0 = plain 16:9. */
@@ -1310,7 +1318,7 @@ float recomp_wide_target(void)
         int mw = GetSystemMetrics(SM_CXSCREEN), mh = GetSystemMetrics(SM_CYSCREEN);
         a = mh > 0 ? (float)mw / (float)mh : 0.0f;
     }
-    return a < WIDE_MIN_ASPECT ? 0.0f : a > WIDE_MAX_ASPECT ? WIDE_MAX_ASPECT : a;
+    return gameplay_aspect(a);
 }
 
 void recomp_wide_set_gate(int (*gate)(void)) { s_wide_gate = gate; }
@@ -1337,8 +1345,9 @@ float recomp_present_aspect(float dflt)
  * HUD alone (no gameplay picture now, or the picture is not wider than 16:9). */
 float recomp_wide_hud_k(void)
 {
-    if (g_netplay_view) return -0.5f;
     float a = recomp_present_aspect(0.0f);
+    if (g_netplay_view) return a == 1.6f ? -0.45f : -0.5f;
+    if (a == 1.6f) return (16.f / 9.f) / a;
     return a > 16.0f / 9.0f + 0.01f ? (16.0f / 9.0f) / a : 0.0f;
 }
 
@@ -1357,7 +1366,7 @@ static void scale_init(void)
     if (r && sscanf(r, "%ux%u", &rw, &rh) == 2 && rw >= 640 && rh >= 480
         && rw <= 640 * 8 && rh <= 480 * 8) {
         float wt = recomp_wide_target();
-        if (wt > 0.0f && fabsf((float)rw / (float)rh - 16.0f / 9.0f) < 0.05f) {
+        if (wt > 1.8f && fabsf((float)rw / (float)rh - 16.0f / 9.0f) < 0.05f) {
             /* a 16:9 resolution with ultrawide on: same height, the width of the wider picture (the surface is the
              * gameplay picture; menus show it squeezed into 16:9) */
             unsigned nw = (unsigned)((float)rh * wt + 0.5f);

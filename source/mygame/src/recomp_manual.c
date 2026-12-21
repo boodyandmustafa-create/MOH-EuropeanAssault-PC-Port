@@ -4965,7 +4965,7 @@ void game_emupd(int outcome, uint32_t em)
  * The game's movie player (sub_00136DA0) calls a per-frame callback it was given;
  * a zero result ends the movie. The two callbacks (sub_00179100 for the logo and
  * menu movies, sub_0007F260 for the mission movies) start with
- * game_movie_skip_pressed() -- MOVIE-SKIP lines in recomp_0043.c / recomp_0014.c.
+ * game_movie_skip_pressed() installed by tools/lan_view.py.
  *
  * Modes (Recomp Settings > Cutscenes, recomp_settings.ini cutscenes=):
  *   0 play, a button skips (default)   1 play, no skipping   2 never show
@@ -5007,6 +5007,8 @@ static int cut_buttons_down(void)
     if (!tried) {
         tried = 1;
         xi = LoadLibraryA("xinput1_4.dll");
+        if (!xi) xi = LoadLibraryA("xinput1_3.dll");
+        if (!xi) xi = LoadLibraryA("xinput9_1_0.dll");
         if (xi)
             get = (DWORD (WINAPI *)(DWORD, CutXiState *))GetProcAddress(xi, "XInputGetState");
     }
@@ -5016,30 +5018,58 @@ static int cut_buttons_down(void)
     return 0;
 }
 
-/* Called once per movie frame from the two callbacks; nonzero = end the movie now.
- * A press only counts after every skip button has been seen released since the movie
- * began (the key that started the game or picked the menu entry is still down), and
- * not in the first 0.4 s. */
+/* Poll independently of VP6 decoding. Only the guest thread takes the
+ * original skip branch, including its controller and movie cleanup. */
+static HANDLE cut_stop, cut_thread;
+static volatile LONG cut_pending;
+static int cut_armed;
+
+static void cut_poll(void)
+{
+    if (!cut_buttons_down()) cut_armed = 1;
+    else if (cut_armed) {
+        cut_armed = 0;
+        InterlockedExchange(&cut_pending, 1);
+    }
+}
+
+static DWORD WINAPI cut_watch(void *unused)
+{
+    (void)unused;
+    while (WaitForSingleObject(cut_stop, 10) == WAIT_TIMEOUT)
+        cut_poll();
+    return 0;
+}
+
+void game_movie_begin(void)
+{
+    InterlockedExchange(&cut_pending, 0);
+    if (s_cut_mode != 0) return;
+    cut_armed = !cut_buttons_down();
+    cut_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (cut_stop)
+        cut_thread = CreateThread(NULL, 0, cut_watch, NULL, 0, NULL);
+}
+
+void game_movie_end(void)
+{
+    if (cut_thread) {
+        SetEvent(cut_stop);
+        WaitForSingleObject(cut_thread, INFINITE);
+        CloseHandle(cut_thread);
+        cut_thread = NULL;
+    }
+    if (cut_stop) {
+        CloseHandle(cut_stop);
+        cut_stop = NULL;
+    }
+}
+
 int game_movie_skip_pressed(void)
 {
-    static DWORD last, first;
-    static int armed;
-    DWORD now = GetTickCount();
-
-    if (s_cut_mode != 0)
-        return 0;
-    if (now - last > 1500u) {          /* a new movie */
-        armed = 0;
-        first = now;
-    }
-    last = now;
-    if (!cut_buttons_down()) {
-        armed = 1;
-        return 0;
-    }
-    if (!armed || now - first < 400u)
-        return 0;
-    armed = 0;
+    if (s_cut_mode != 0) return 0;
+    if (!cut_thread) cut_poll();
+    if (!InterlockedExchange(&cut_pending, 0)) return 0;
     fprintf(stderr, "[CUTSCENE] ended with a button\n");
     return 1;
 }

@@ -21,6 +21,7 @@ game|res|choice|1920x1080|1280x720,1280x800,1366x768,1600x900,1920x1080,2560x144
 game|fps|choice|60|30,60,90,120,144,165,240
 game|fullscreen|toggle|1|
 game|widescreen|toggle|1|
+game|aspect|choice|16:9|16:9,16:10,21:9,Auto
 game|@fov|choice|90|60,70,75,80,90,100,110,120
 game|@draw|choice|2|1,1.5,2,3,4,5,6,8,10
 game|lod|choice|0|0,1,2
