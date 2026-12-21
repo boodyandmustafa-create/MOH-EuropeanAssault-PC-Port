@@ -1246,6 +1246,7 @@ int nv2a_gpu_program_ok(void)
  * (the window's shape, from what the presenters report; before the first frame the monitor's). Shapes at or under 16:9 mean
  * off (a taller window never narrows the view); the widest is 32:9. */
 volatile LONG g_netplay_view;
+volatile LONG g_online_return;
 
 /* Read from the guest attributes, never from write-combined GPU memory.
  * Match all four corners, including the two-pixel split dividers. */
@@ -4277,6 +4278,9 @@ int nv2a_gpu_present(uint32_t va, uint32_t logical_w, uint32_t logical_h,
     UINT cw, ch;
     int i;
 
+    /* Keep the last online frame visible while the guest unwinds its
+     * offline menu stack. No intermediate splitscreen page is presented. */
+    if (g_online_return) return 1;
     if (s_on <= 0 || !hwnd || !logical_w || !logical_h || !s_present_state)
         return 0;
     va &= 0x0FFFFFFFu;

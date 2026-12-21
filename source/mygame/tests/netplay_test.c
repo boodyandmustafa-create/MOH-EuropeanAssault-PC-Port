@@ -25,7 +25,7 @@ static XBOX_GAMEPAD sample(unsigned p)
 {
     XBOX_GAMEPAD pad = {0};
     if (getenv("TEST_ENTRY")) {
-        if (frame==12) pad.wButtons=8;
+        if (frame==12 || frame==14) pad.wButtons=8;
         if (frame==22) pad.wButtons=4;
         if (frame==35) pad.bAnalogButtons[0]=255;
         return pad;
@@ -50,12 +50,14 @@ DWORD xbox_InputPollLocal(DWORD port, XBOX_INPUT_STATE *state)
 }
 
 void netplay_screen(const char *name);
+int netplay_render_view(void);
 
 int main(void)
 {
     XBOX_INPUT_STATE result;
     player = strcmp(getenv("MOHEA_NET"), "host") != 0;
     netplay_start();
+    if (netplay_render_view()) return 90;
     if (getenv("TEST_PARTY")) {
         extern int netplay_seats,netplay_player;
         player=netplay_player-1;
@@ -65,6 +67,7 @@ int main(void)
         if (getenv("TEST_STREAM")) {
             extern unsigned netplay_elapsed;
             netplay_screen("mp_rounddescription");
+            if (netplay_render_view()!=player+5) return 92;
             DWORD started=GetTickCount();
             unsigned updates=0, last=0;
             float hp[4]={100,100,100,100},max=100,xyz[4][5]={{0}};
@@ -117,7 +120,7 @@ int main(void)
             /* A paused peer cannot stall rendering or swallow rapid map taps. */
             if (player==3) Sleep(650);
             unsigned last=0, presses=0;
-            const unsigned expected[]={8,4,16};
+            const unsigned expected[]={8,8,4,16};
             for (frame=1;frame<=1200;frame++) {
                 DWORD before=GetTickCount();
                 netplay_frame();
@@ -126,10 +129,10 @@ int main(void)
                 unsigned buttons=result.Gamepad.wButtons |
                     (result.Gamepad.bAnalogButtons[0] ? 16 : 0);
                 if (buttons && buttons!=last) {
-                    if (presses>=3 || buttons!=expected[presses++]) return 32;
+                    if (presses>=4 || buttons!=expected[presses++]) return 32;
                 }
                 last=buttons;
-                if (presses==3 && !buttons) break;
+                if (presses==4 && !buttons) break;
                 Sleep(4);
             }
             if (frame>1200) return 30;
@@ -266,6 +269,7 @@ int main(void)
         if (frame == 100+player) netplay_screen("mp_creategamedeathmatch");
         if (frame == 200+player) netplay_screen("mp_offlinemain_lobby");
         if (!!g_network_menu_input != (frame>=100+player)) return 23;
+        if (netplay_render_view() != (frame>=200+player ? player+1 : 0)) return 93;
         netplay_frame();
         if (!xbox_network_input) return getenv("TEST_DESYNC") ? 2 : 1;
         if (!getenv("TEST_DESYNC") && netplay_view != 0) return 1;

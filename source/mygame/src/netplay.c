@@ -32,8 +32,14 @@ static int authoritative(void)
 {
     return party && roster.simulation ? simulation : slot==leader;
 }
-int netplay_leaving;
-static unsigned leave_age;
+enum ExitPhase { EXIT_IDLE, EXIT_PAUSE, EXIT_UNLOAD, EXIT_BACK, EXIT_TITLE };
+static enum ExitPhase leaving;
+static unsigned leave_age, title_age;
+static int back_down;
+
+int netplay_exit_pending(void) { return leaving!=EXIT_IDLE; }
+int netplay_exit_pause(void) { return leaving==EXIT_PAUSE; }
+void netplay_exit_unloading(void) { leaving=EXIT_UNLOAD; }
 int netplay_transition;
 static volatile LONG host_action;
 static unsigned action_age;
@@ -122,6 +128,19 @@ static XBOX_INPUT_STATE pads[4];
 
 enum Screen { OTHER, SEATS, SETTINGS, LOBBY, ROUND, RESULTS, PAUSE };
 static enum Screen stage;
+
+/* The guest can draw split cameras behind the lobby and round description
+ * before the first synchronized look updates. The renderer filters only
+ * split rectangles, so keep the assigned view through menu flag changes.
+ * netplay_view remains the gameplay-ready signal for timing and scores. */
+int netplay_render_view(void)
+{
+    if (!netplay_active || netplay_player < 1 || netplay_player > netplay_seats)
+        return 0;
+    if (stage != LOBBY && stage != ROUND && stage != PAUSE && !netplay_view)
+        return 0;
+    return netplay_player + (netplay_seats == 4 ? 4 : 0);
+}
 static unsigned age, ready, previous, confirm, consecutive, quiet, cancel_mask;
 static DWORD ping_ms, last_rx, last_ping;
 static int stalled;
@@ -352,6 +371,14 @@ int netplay_key(unsigned vk)
 
 void netplay_screen(const char *name)
 {
+    if (leaving) {
+        if (leaving!=EXIT_TITLE && !strcmp(name,"title")) {
+            fprintf(stderr,"[NET] Returning through title\n");
+            leaving=EXIT_TITLE;
+        } else if (leaving==EXIT_UNLOAD && !strncmp(name,"mp_",3) && strcmp(name,"mp_pause"))
+            leaving=EXIT_BACK;
+        return;
+    }
     if (!netplay_active) return;
     enum Screen next;
     if (!strncmp(name,"mp_creategame",13)) next=SETTINGS;
@@ -465,7 +492,7 @@ static void lobby_input(void)
         }
         unsigned edge=down & ~previous;
         previous=down;
-        if (age<40) edge=0;
+        if (age<40 && !party) edge=0;
         if (ready==((1u<<netplay_seats)-1) && (edge&1) && !back)
             if (!countdown) countdown=180;
         if (back) countdown=0;
@@ -643,8 +670,10 @@ static void detach(const char *reason)
     if (netplay_board) netplay_board(NULL);
     board_until=0;
     netplay_transition=0;
-    netplay_leaving=netplay_notice && async_match && stage==ROUND && netplay_view;
-    leave_age=0;
+    leaving=EXIT_IDLE;
+    if (stage!=OTHER)
+        leaving=stage==ROUND ? EXIT_PAUSE : EXIT_BACK;
+    leave_age=title_age=0;
     InterlockedExchange(&g_network_menu_input,0);
     netplay_active=netplay_view=netplay_player=0;
     xbox_network_input=NULL;
@@ -655,20 +684,25 @@ static void detach(const char *reason)
 
 }
 
-/* Use Start only until the original pause movie is loaded. Its LAN exit
- * variant runs levelQuitLevel. Release both virtual ports on timeout too. */
+/* The native menu stack owns profile and controller cleanup. Unwind it
+ * locally with separated Back presses until the title loads. Never send
+ * Back to the title itself. Bound the handoff if a movie fails to load. */
 void netplay_exit_frame(void)
 {
-    if (!netplay_leaving) return;
-    if (++leave_age>=180 || netplay_leaving==2) {
+    if (!leaving) return;
+    if (++leave_age>=600 || (leaving==EXIT_TITLE && ++title_age>=12)) {
         xbox_network_input=NULL;
-        netplay_leaving=0;
+        leaving=EXIT_IDLE;
         return;
     }
     AcquireSRWLockExclusive(&lock);
     memset(pads,0,sizeof pads);
-    if (leave_age%45>=12 && leave_age%45<20) pads[0].Gamepad.wButtons=16;
-    pads[0].dwPacketNumber=pads[1].dwPacketNumber=++tick;
+    if (leave_age%30>=10 && leave_age%30<17) {
+        if (leaving==EXIT_PAUSE) pads[0].Gamepad.wButtons=16;
+        if (leaving==EXIT_BACK) pads[0].Gamepad.bAnalogButtons[1]=255;
+    }
+    ++tick;
+    for (int i=0;i<netplay_seats;i++) pads[i].dwPacketNumber=tick;
     ReleaseSRWLockExclusive(&lock);
     xbox_network_input=read_pad;
 }
@@ -857,7 +891,8 @@ static void activate_peer(void)
     }
     if (lan_is_enet(peer)) lan_timeout(peer,30000);
     open_motion();
-    netplay_leaving=0;
+    leaving=EXIT_IDLE;
+    back_down=0;
     connected_mask=stalled=0;
     memset(delays,0,sizeof delays);
     memset(&netplay_match_scores,0,sizeof netplay_match_scores);
@@ -1114,7 +1149,9 @@ static void party_entry(XBOX_GAMEPAD local)
     queue_menu_press(local);
     if (!entry.pending && !entry.pulse) {
         memset(&entry.request,0,sizeof entry.request);
-        entry.sent=entry.queued!=0;
+        /* Let the native controls initialize, but retain taps made during
+         * the transition. Every peer must apply an accepted Ready together. */
+        entry.sent=entry.queued && (stage!=LOBBY || age>=40);
         if (entry.sent) memcpy(entry.request.control.pad,entry.queue,sizeof local);
         entry.request.control.count=(unsigned char)count;
         entry.request.control.latency=ping_ms;
@@ -1507,6 +1544,11 @@ void netplay_frame(void)
         local_paused=start;
         local.Gamepad.wButtons &= ~16;
     }
+    int back=local.Gamepad.bAnalogButtons[1]>32;
+    int leave=back && !back_down && (stage==SETTINGS || stage==SEATS ||
+        (stage==LOBBY && !start_match && !(ready & (1u<<slot))));
+    back_down=back;
+    if (leave) { detach("Left session"); return; }
     /* USB reports are consumed on a separate clock. Keep short digital
      * taps visible for three simulation ticks, leaving stick motion alone. */
 
@@ -1533,7 +1575,12 @@ void netplay_frame(void)
         }
     }
     if (flow.active) { stream_frame(local.Gamepad); return; }
-    if (party && !entry.done) { party_entry(local.Gamepad); return; }
+    if (party && !entry.done) {
+        /* The entry FIFO creates its own USB pulses. Gameplay's three-frame
+         * hold would merge two taps separated by a short release. */
+        party_entry(stage==OTHER || simulation ? local.Gamepad : raw);
+        return;
+    }
     if (party) { party_frame(local.Gamepad); return; }
     if (stage==RESULTS) out[131]=(char)ballots[slot];
     memcpy(out+4, &seq, 4);

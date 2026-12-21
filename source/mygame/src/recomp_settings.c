@@ -2714,12 +2714,14 @@ static void rs_path_rewrite(const WCHAR *rel, WCHAR *host, DWORD host_size)
     /* The front-end archive was indexed before a role was chosen. Use
      * the game's loose screen lookup for the connected menu variants. */
     const WCHAR *leaf = wcsrchr(rel,L'\\');
-    extern int netplay_leaving, netplay_transition;
+    extern int netplay_transition;
+    extern int netplay_exit_pause(void);
+    extern void netplay_exit_unloading(void);
     const WCHAR *exit_movie=netplay_transition==1 ? L"lan_host\\rematch.big" : L"lan_host\\leave.big";
-    if ((netplay_leaving || netplay_transition) && leaf && !_wcsicmp(leaf,L"\\mp_pause.big") &&
+    if ((netplay_exit_pause() || netplay_transition) && leaf && !_wcsicmp(leaf,L"\\mp_pause.big") &&
         GetFileAttributesW(exit_movie)!=INVALID_FILE_ATTRIBUTES) {
         GetFullPathNameW(exit_movie,host_size,host,NULL);
-        if (netplay_leaving) netplay_leaving=2;
+        if (netplay_exit_pause()) netplay_exit_unloading();
         netplay_transition=0;
         fprintf(stderr,"[LAN] returning from match\n");
         return;
