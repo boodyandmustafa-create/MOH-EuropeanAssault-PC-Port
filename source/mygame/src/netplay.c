@@ -59,7 +59,6 @@ static struct {
     uint32_t acked, frames, action;
     DWORD last, due, last_fire, sent[STAMPS];
     struct { uint32_t weapon, value; DWORD changed; } ammo[PARTY_MAX];
-    struct { float pitch,yaw; DWORD stamp; } sights[PARTY_MAX];
     PartyInput tx;
     PartyStep rx;
     XBOX_GAMEPAD remote[PARTY_MAX],buttons;
@@ -161,7 +160,8 @@ static void observe_sights(unsigned i, const XBOX_GAMEPAD *pad, float pitch, flo
 {
     int remote=simulation || i!=slot;
     if (!async_match || i>=PARTY_MAX || (remote && !authoritative())) return;
-    flow.sights[i].stamp=0;
+    LanSight *sight=&flow.fire[i].sight;
+    sight->stamp=0;
     if (!isfinite(yaw) || fabsf(yaw)>100.f || !(fabsf(pitch)<1.57f)) return;
     /* The mouse modifies the local camera outside the virtual pad. Replaying
      * the stick alone leaves the host's shooter looking in the old direction,
@@ -173,18 +173,21 @@ static void observe_sights(unsigned i, const XBOX_GAMEPAD *pad, float pitch, flo
         *players[i].yaw=yaw;
     }
     if (pad->bAnalogButtons[6]<=30) return;
-    flow.sights[i].pitch=pitch;
-    flow.sights[i].yaw=yaw;
-    flow.sights[i].stamp=GetTickCount();
+    sight->pitch=pitch;
+    sight->yaw=yaw;
+    sight->stamp=GetTickCount();
 }
 
 int netplay_shot_angles(unsigned i, float *pitch, float *yaw)
 {
     if (!async_match || ((simulation || i!=slot) && !authoritative()) ||
-        i>=PARTY_MAX || !netplay_aiming(i) || !flow.sights[i].stamp ||
-        GetTickCount()-flow.sights[i].stamp>250) return 0;
-    *pitch=flow.sights[i].pitch;
-    *yaw=flow.sights[i].yaw;
+        i>=PARTY_MAX) return 0;
+    DWORD now=GetTickCount();
+    if (lan_take_press(&flow.fire[i],now,pitch,yaw)) return 1;
+    LanSight sight=flow.fire[i].sight;
+    if (!netplay_aiming(i) || !sight.stamp || now-sight.stamp>250) return 0;
+    *pitch=sight.pitch;
+    *yaw=sight.yaw;
     return 1;
 }
 
@@ -1600,6 +1603,7 @@ static void stream_frame(XBOX_GAMEPAD local)
          * Local firing and already-held triggers never wait for this. */
         int first_press=flow.send_fire.last<=30 && local.bAnalogButtons[7]>30 &&
                         !flow.send_fire.count;
+        if (!simulation) flow.send_fire.sight=flow.fire[slot].sight;
         lan_trigger_push(&flow.send_fire,local.bAnalogButtons[7]);
         if (!simulation) lan_trigger_push(&flow.fire[slot],local.bAnalogButtons[7]);
         merge_buttons(&flow.buttons,&local);
@@ -1622,7 +1626,17 @@ static void stream_frame(XBOX_GAMEPAD local)
             sendpad.bAnalogButtons[7]=lan_trigger_read(&flow.send_fire,now,0);
             memset(&flow.buttons,0,sizeof flow.buttons);
             ++tick;
+            /* Send the aim at the press, before recoil or a later mouse
+             * sample. Never replace the replicated world pose. */
+            float pitch,yaw;
+            int aimed=sendpad.bAnalogButtons[7]>30 &&
+                      lan_take_press(&flow.send_fire,now,&pitch,&yaw);
+            if (aimed) sendpad.bAnalogButtons[6]=255;
             flow.tx=party_sample(sendpad);
+            if (aimed) {
+                flow.tx.control.pitch=pitch;
+                flow.tx.control.yaw=yaw;
+            }
             unsigned duration=flow.travel_ticks;
             if (duration>LAN_DURATION) duration=LAN_DURATION;
             flow.tx.control.timing=(unsigned char)(LAN_TIMED|duration);

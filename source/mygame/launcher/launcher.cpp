@@ -549,21 +549,15 @@ static ws SysFixUrl()
     return L"https://support.microsoft.com/windows/update-windows";
 }
 
-/* Update check: asks GitHub (releases of the repository named by the "report" link) on a background thread, short
- * timeouts, silent on any failure (no release yet = 404). The player can switch it off (Advanced tab). */
-static ws g_updTag, g_updUrl;
+// The worker verifies release metadata against this same fork.
+static ws g_updTag, g_progress;
 static volatile LONG g_updFound;
-static ws RepoPath()
+static HANDLE g_update;
+static ws UpdateFile(const ws &suffix)
 {
-    Opt *o = OptByKey(L"report");
-    ws u = o ? o->def : ws();
-    size_t p = u.find(L"github.com/");
-    if (p == ws::npos) return ws();
-    ws rest = u.substr(p + 11);
-    std::vector<ws> parts = SplitBy(rest, L'/');
-    if (parts.size() < 2 || parts[0].empty() || parts[1].empty()) return ws();
-    return L"/repos/" + parts[0] + L"/" + parts[1] + L"/releases?per_page=5";
+    return g_dir + L"launcher\\update-" + std::to_wstring(GetCurrentProcessId()) + suffix;
 }
+
 static bool VerNewer(ws tag, ws cur)
 {
     auto strip = [](ws s) { while (!s.empty() && (s[0] == L'v' || s[0] == L'V')) s.erase(0, 1); return s; };
@@ -581,7 +575,18 @@ static bool VerNewer(ws tag, ws cur)
     split(cur, b, pb);
     for (int i = 0; i < 3; i++) if (a[i] != b[i]) return a[i] > b[i];
     if (pa.empty() && !pb.empty()) return true;          /* 0.9.0 is newer than 0.9.0-beta */
-    if (!pa.empty() && !pb.empty()) return pa > pb;       /* beta2 > beta */
+    if (!pa.empty() && !pb.empty()) {
+        auto x = SplitBy(pa, L'.'), y = SplitBy(pb, L'.');
+        for (size_t i=0; i<min(x.size(), y.size()); ++i) {
+            if (x[i]==y[i]) continue;
+            bool xn=x[i].find_first_not_of(L"0123456789")==ws::npos;
+            bool yn=y[i].find_first_not_of(L"0123456789")==ws::npos;
+            if (xn!=yn) return !xn;
+            if (xn && x[i].size()!=y[i].size()) return x[i].size()>y[i].size();
+            return x[i]>y[i];
+        }
+        return x.size()>y.size();
+    }
     return false;
 }
 static std::string JsonField(const std::string &body, const char *key, size_t from = 0)
@@ -596,8 +601,7 @@ static std::string JsonField(const std::string &body, const char *key, size_t fr
 }
 static DWORD WINAPI UpdateThread(LPVOID)
 {
-    ws path = RepoPath();
-    if (path.empty()) return 0;
+    ws path = L"/repos/Nobbie248/MOH-EuropeanAssault-PC-Port-Online/releases?per_page=5";
     HINTERNET s = WinHttpOpen(L"MoH-EA-PC-Port-Launcher", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s) return 0;
     WinHttpSetTimeouts(s, 4000, 4000, 4000, 6000);
@@ -617,10 +621,10 @@ static DWORD WINAPI UpdateThread(LPVOID)
     if (c) WinHttpCloseHandle(c);
     WinHttpCloseHandle(s);
     std::string tag = JsonField(body, "tag_name");
-    if (!tag.empty() && VerNewer(U8(tag), PackageVersion())) {
-        std::string url = JsonField(body, "html_url");      /* the first html_url of the list is the newest release's page */
+    if (tag.size()>1 && tag.size()<64 && tag[0]=='v' &&
+        tag.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")==std::string::npos &&
+        VerNewer(U8(tag), PackageVersion())) {
         g_updTag = U8(tag);
-        g_updUrl = url.compare(0, 19, "https://github.com/") == 0 ? U8(url) : ws();
         InterlockedExchange(&g_updFound, 1);
         if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
     }
@@ -1259,9 +1263,8 @@ static void PaintPlay(Graphics &g)
     Button(g, M(px + hw + 12, 584, hw, 38), T(L"play.report"), false, true, K_REPORT, 0, 0, 14);
     if (g_updFound) {
         RectF ur = M(px, 634, pw, 30);
-        bool hot = Hover(ur);
-        Txt(g, T(L"update.avail") + L" " + g_updTag, Fnt(14, true), hot ? KHD : KH, ur, 0);
-        AddHit(ur, K_UPDATE);
+        Button(g, ur, g_update ? g_progress : L"Install update  " + g_updTag,
+               true, !g_update, K_UPDATE, 0, 0, 14);
     }
 }
 
@@ -1602,6 +1605,28 @@ static void DoAction(const ws &k)
 static ws ReportUrl() { Opt *o = OptByKey(L"report"); return o ? o->def : L"https://github.com/"; }
 
 static HANDLE g_setup;
+static void InstallUpdate()
+{
+    if (g_update || g_setup || !g_updFound) return;
+    // The worker runs from a copy so the new release can replace Updater.exe.
+    ws worker=UpdateFile(L".exe");
+    ws args=L"\""+worker+L"\" "+g_updTag+L" "+std::to_wstring(GetCurrentProcessId());
+    STARTUPINFOW si={sizeof si};
+    PROCESS_INFORMATION pi={};
+    DeleteFileW(UpdateFile(L".txt").c_str());
+    if (!CopyFileW((g_dir+L"launcher\\Updater.exe").c_str(),worker.c_str(),TRUE) ||
+        !CreateProcessW(worker.c_str(),args.data(),NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,g_dir.c_str(),&si,&pi)) {
+        MessageBoxW(g_hwnd,L"Extract the complete updater package into a writable game folder.",
+                    L"Cannot start updater",MB_ICONERROR);
+        return;
+    }
+    CloseHandle(pi.hThread);
+    g_update=pi.hProcess;
+    g_progress=L"Checking release...";
+    SetTimer(g_hwnd,9,200,NULL);
+    InvalidateRect(g_hwnd,NULL,FALSE);
+}
+
 static bool OnlineMenusReady()
 {
     return Exists(g_dir+L"lan_menu.viv") && Exists(g_dir+L"lan_host\\leave.big") &&
@@ -1609,7 +1634,7 @@ static bool OnlineMenusReady()
 }
 static void PlayGame()
 {
-    if (!g_ready || g_setup) return;
+    if (!g_ready || g_setup || g_update) return;
     const bool online=Exists(g_dir+L"launcher\\setup\\OnlineSetup.exe");
     if (online && g_ver!=1) {
         MessageBoxW(g_hwnd,L"This online alpha needs the USA Xbox release.",L"Online Alpha",MB_OK|MB_ICONWARNING);
@@ -1715,13 +1740,13 @@ static void Click(int idx)
         IniSet("launcher_lang", g_lang ? "ar" : "en");
         break;
     case K_MUSIC: g_musicOn = !g_musicOn; MusicStart(); break;
-    case K_CLOSE: SaveIni(); PostQuitMessage(0); break;
+    case K_CLOSE: if (g_update) break; SaveIni(); PostQuitMessage(0); break;
     case K_MIN: ShowWindow(g_hwnd, SW_MINIMIZE); break;
     case K_PLAY: PlayGame(); break;
     case K_OPENGAME: OpenPath(g_dir + L"game", true); break;
     case K_REPORT: ReportProblem(); break;
     case K_SYSFIX: ShellExecuteW(NULL, L"open", SysFixUrl().c_str(), NULL, NULL, SW_SHOWNORMAL); break;
-    case K_UPDATE: if (!g_updUrl.empty()) ShellExecuteW(NULL, L"open", g_updUrl.c_str(), NULL, NULL, SW_SHOWNORMAL); break;
+    case K_UPDATE: InstallUpdate(); break;
     case K_CHOICE: {
         Opt &o = g_opts[h.a];
         int n = (int)o.vals.size(), i = FindIdx(o, o.cur);
@@ -1860,7 +1885,28 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
         InvalidateRect(hw, NULL, FALSE);
         return 0;
     }
+    case WM_CLOSE:
+        if (g_update) return 0;
+        break;
     case WM_TIMER:
+        if (wp==9 && g_update) {
+            std::string status;
+            if (WaitForSingleObject(g_update,0)!=WAIT_TIMEOUT) {
+                KillTimer(hw,9);
+                CloseHandle(g_update);
+                g_update=NULL;
+                DeleteFileW(UpdateFile(L".exe").c_str());
+            } else if (ReadAll(UpdateFile(L".txt"),status) && !status.empty()) {
+                if (status=="ready") {
+                    SaveIni();
+                    PostQuitMessage(0);
+                } else if (status.size()<=3 && status.find_first_not_of("0123456789")==std::string::npos) {
+                    g_progress=status=="100" ? L"Verifying update..." : L"Downloading  "+U8(status)+L"%";
+                }
+            }
+            InvalidateRect(hw,NULL,FALSE);
+            return 0;
+        }
         if (wp==8 && g_setup) {
             if (WaitForSingleObject(g_setup,0)==WAIT_TIMEOUT) {
                 if (GetTickCount()>=g_toastUntil) Toast(L"Preparing online menus and maps...");
@@ -1953,6 +1999,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int)
 
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argc==3 && !wcscmp(argv[1], L"--cleanup-update")) {
+        ws id=argv[2];
+        if (!id.empty() && id.size()<=10 && id.find_first_not_of(L"0123456789")==ws::npos) {
+            ws copy=g_dir+L"launcher\\update-"+id+L".exe";
+            for (int i=0;i<40 && Exists(copy) && !DeleteFileW(copy.c_str());++i) Sleep(50);
+        }
+    }
     if (argc >= 3 && !wcscmp(argv[1], L"--shot")) {
         g_musicHave = Exists(g_dir + L"launcher\\music\\credits.wav") || Exists(g_dir + L"launcher\\music\\credits.mp3");
         if (argc >= 4) g_shotScroll = (float)_wtof(argv[3]);

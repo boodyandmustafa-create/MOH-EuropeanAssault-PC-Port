@@ -53,6 +53,36 @@ int main(void)
     assert(lan_trigger_read(&rx,300,20)==255);
     assert(lan_trigger_read(&rx,332,20)==255);
     assert(lan_trigger_read(&rx,347,20)==0);
+    /* Crosshair moves after the press but before the send deadline.
+     * A second tap and both releases then arrive in the same host frame. */
+    LanTrigger sender={0},server={0};
+    float pitch,yaw;
+    for (int k=1;k<=2;k++) {
+        sender.sight=(LanSight){.01f*k,.04f*k,100};
+        lan_trigger_push(&sender,255);
+        sender.sight=(LanSight){.25f,.75f,110};
+        lan_trigger_push(&sender,0);
+        assert(lan_trigger_read(&sender,140,0)==255);
+        assert(lan_take_press(&sender,140,&pitch,&yaw));
+        assert(pitch==.01f*k && yaw==.04f*k);
+        server.sight=(LanSight){pitch,yaw,500};
+        lan_trigger_push(&server,255);
+        lan_trigger_push(&server,lan_trigger_read(&sender,140,0));
+    }
+    server.sight=(LanSight){.5f,.6f,501};
+    for (int k=1;k<=2;k++) {
+        uint32_t now=500+80*k;
+        assert(lan_remote_fire(&server,now)==255);
+        assert(lan_remote_fire(&server,now+16)==255);
+        assert(lan_remote_fire(&server,now+32)==255);
+        assert(!lan_remote_fire(&server,now+48));
+        assert(lan_take_press(&server,now+50,&pitch,&yaw));
+        assert(pitch==.01f*k && yaw==.04f*k);
+        assert(!lan_take_press(&server,now+51,&pitch,&yaw));
+    }
+    lan_trigger_push(&server,255);
+    assert(lan_remote_fire(&server,900)==255);
+    assert(!lan_take_press(&server,1101,&pitch,&yaw));
     memset(&m,0,sizeof m);
     float pos[3]={0}, target[3]={.3f,0,0};
     lan_record(&m,100,pos);

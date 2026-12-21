@@ -148,6 +148,12 @@ def install_presentation(gen):
     # Use the original callback exits (both restore ESI). The movie
     # player is synchronous and has one return site at 0x13738B.
     edits = {
+        0xA40FB: "\n    { extern int game_fire_pending(uint32_t,int); game_fire_pending(edi,0); }",
+        0xA4336: "\n    { extern int game_fire_pending(uint32_t,int); game_fire_pending(eax,0); }",
+        0xA41ED: "\n    { extern int game_fire_pending(uint32_t,int); if (game_fire_pending(esi,1)) goto loc_000A427B; }",
+        0x187F75: "\n    { extern int game_fire_pending(uint32_t,int); game_fire_pending(ecx,-1); }",
+        0x187F6D: "\n    { extern int game_fire_pending(uint32_t,int); game_fire_pending(ecx,-1); }",
+        0x189C9B: "\n    { extern int game_fire_pending(uint32_t,int); game_fire_pending(esi,-1); }",
         0x1B0B00: "\n    { extern void game_listener_emitter(uint32_t); game_listener_emitter(esp); }",
         0x183C90: "\n    { extern void game_online_shot(uint32_t); game_online_shot(esp); }",
         0x136DA0: "\n    { extern void game_movie_begin(void); game_movie_begin(); }",

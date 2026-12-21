@@ -190,8 +190,10 @@ static int lan_drive_read(LanDrive *d)
 
 /* Trigger edges must survive both 30 Hz sampling and multiple network
  * updates consumed in one frame. Keep a short, bounded transition queue. */
+typedef struct { float pitch, yaw; uint32_t stamp; } LanSight;
 typedef struct {
     unsigned char value, last, edges[16], count;
+    LanSight sight, edge_sights[16], press;
     uint32_t changed;
     unsigned seen, frames;
 } LanTrigger;
@@ -204,8 +206,10 @@ static void lan_trigger_push(LanTrigger *t, unsigned char v)
     if ((v>30)!=(t->last>30)) {
         if (t->count==16) { /* discard the oldest complete pair */
             memmove(t->edges,t->edges+2,14);
+            memmove(t->edge_sights,t->edge_sights+2,14*sizeof(LanSight));
             t->count-=2;
         }
+        t->edge_sights[t->count]=t->sight;
         t->edges[t->count++]=v;
     } else if (t->count) t->edges[t->count-1]=v;
     else t->value=v;
@@ -218,15 +222,38 @@ static void lan_trigger_push(LanTrigger *t, unsigned char v)
  * (min_ms=0) serializes edges without adding presentation delay. */
 static unsigned char lan_trigger_read(LanTrigger *t, uint32_t now, unsigned min_ms)
 {
-    int visible=t->value<=30 || t->frames>=2;
+    /* An aimed tap may reach the weapon on the third controller
+     * update. Keep it down through that poll unless the muzzle has
+     * already consumed the sample. Never extend a held burst. */
+    unsigned polls=t->press.stamp ? 3u : 2u;
+    int visible=t->value<=30 || t->frames>=polls;
     if (t->count && (!min_ms || !t->frames || (visible && now-t->changed>=min_ms))) {
         t->value=t->edges[0];
+        if (t->value>30) {
+            t->press=t->edge_sights[0];
+            if (t->press.stamp) t->press.stamp=now;
+        }
         memmove(t->edges,t->edges+1,--t->count);
+        memmove(t->edge_sights,t->edge_sights+1,t->count*sizeof(LanSight));
         t->changed=now;
         t->frames=0;
     }
-    if (t->frames<2) ++t->frames;
+    if (t->frames<3) ++t->frames;
     return t->value;
+}
+
+/* The native muzzle event follows the accepted trigger by several frames.
+ * A release or another snapshot can arrive first. Consume only once, so
+ * held automatic fire follows current aim. Expire abandoned animations. */
+static int lan_take_press(LanTrigger *t, uint32_t now, float *pitch, float *yaw)
+{
+    if (!t->press.stamp) return 0;
+    uint32_t age=now-t->press.stamp;
+    t->press.stamp=0;
+    if (age>200) return 0;
+    *pitch=t->press.pitch;
+    *yaw=t->press.yaw;
+    return 1;
 }
 
 /* Direct play can skip an entire press when a newer sequenced UDP

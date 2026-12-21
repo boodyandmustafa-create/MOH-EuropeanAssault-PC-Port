@@ -235,6 +235,34 @@ static uint64_t patch_tick(int n)
  * (scratchpad hitch.py finds it by name in the PDB). */
 volatile uint32_t g_game_frames;
 
+/* The USA weapon controller starts the firing animation before the
+ * projectile event sets its cooldown. At 60 Hz its repeat handler can
+ * restart that animation every frame, applying recoil without ever
+ * reaching the event. Let the first event finish before accepting a
+ * repeat. Fresh presses and the game's normal cooldown still apply. */
+int game_fire_pending(uint32_t gun, int repeat)
+{
+    extern int netplay_view;
+    static struct { uint32_t gun, start; } pending[4];
+    if (!netplay_active || !netplay_view || !gun) return 0;
+    for (unsigned i=0;i<4;i++) {
+        if (pending[i].gun!=gun) continue;
+        if (repeat<0) { pending[i].gun=0; return 0; }
+        if (repeat && g_game_frames-pending[i].start<12) return 1;
+        pending[i].start=g_game_frames;
+        return 0;
+    }
+    if (repeat<0) return 0;
+    unsigned oldest=0;
+    for (unsigned i=0;i<4;i++) {
+        if (!pending[i].gun) { oldest=i; break; }
+        if (g_game_frames-pending[i].start>g_game_frames-pending[oldest].start) oldest=i;
+    }
+    pending[oldest].gun=gun;
+    pending[oldest].start=g_game_frames;
+    return 0;
+}
+
 volatile LONG g_lan_listener;
 
 /* The split renderer resolves controller assignment even when the guest

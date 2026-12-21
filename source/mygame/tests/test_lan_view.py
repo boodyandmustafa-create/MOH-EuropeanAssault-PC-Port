@@ -171,6 +171,10 @@ int main(void) {
     subprocess.run([exe],check=True)
     print("Scope mask geometry, screen overlays, feedback and bloom sampling passed for all six online views and unrelated draws")
 
+    def function(body, signature):
+        start=body.index(signature)
+        return body[start:body.index("\n}",start)+2]
+    patches = (Path(__file__).resolve().parents[1]/"src/game_patches.c").read_text(encoding="utf-8")
     # Exercise the two native sorted results rows and both actor-zero sound
     # fallbacks without distributing any Xbox data.
     src.write_text(r"""
@@ -181,6 +185,31 @@ static uint8_t mem[256];
 #define MEM8(a) mem[a]
 #define MEM32(a) mem[a]
 static int online, movies, shots;
+int netplay_active,netplay_view;
+uint32_t g_game_frames;
+""" + function(patches,"int game_fire_pending(") + r"""
+static int repeat(uint32_t esi) {
+loc_000A41ED: ;
+    return 1;
+loc_000A427B: ;
+    return 0;
+}
+static void begin(uint32_t edi) {
+loc_000A40FB: ;
+}
+static void aimed(uint32_t eax) {
+loc_000A4336: ;
+}
+static void spend(uint32_t ecx, int reserve) {
+    if(reserve) {
+loc_00187F6D: ;
+    } else {
+loc_00187F75: ;
+    }
+}
+static void spend_inline(uint32_t esi) {
+loc_00189C9B: ;
+}
 void game_online_shot(uint32_t sp) { assert(sp==32); shots++; }
 void game_movie_begin(void) { movies++; }
 void game_movie_end(void) { movies--; }
@@ -196,6 +225,27 @@ int netplay_result_name(unsigned seat, char *out) {
 }
 int main(void) {
     unsigned esp=32,esi=1,eax=1;
+    begin(1);
+    assert(repeat(1) && repeat(1)); /* offline */
+    netplay_active=netplay_view=1;
+    g_game_frames=UINT32_MAX-1;
+    for(int gun=1;gun<=4;gun++) {
+        if (gun%2) begin(gun); else aimed(gun);
+    }
+    for(int frame=0;frame<4;frame++) {
+        ++g_game_frames;
+        for(int gun=1;gun<=4;gun++) assert(!repeat(gun));
+    }
+    spend(2,0);
+    assert(repeat(2) && !repeat(2) && !repeat(3));
+    spend(3,1);
+    assert(repeat(3) && !repeat(3));
+    spend_inline(4);
+    assert(repeat(4) && !repeat(4));
+    g_game_frames+=12; /* aborted animation */
+    assert(repeat(1));
+    netplay_active=0;
+    assert(repeat(1));
 loc_001B0B00: ;
     assert(emitter_sp==esp);
 loc_00183C90: ;
@@ -234,9 +284,6 @@ loc_001757A8: ;
     print("Online results and fallback listeners passed")
 
     manual = (Path(__file__).resolve().parents[1]/"src/recomp_manual.c").read_text(encoding="utf-8")
-    def function(body, signature):
-        start=body.index(signature)
-        return body[start:body.index("\n}",start)+2]
     src.write_text("""
 #include <math.h>
 #include <assert.h>
@@ -272,7 +319,6 @@ int main(void) {
     subprocess.run([exe],check=True)
     print("16:10 projection, HUD and menu gate passed")
 
-    patches = (Path(__file__).resolve().parents[1]/"src/game_patches.c").read_text(encoding="utf-8")
     src.write_text("""
 #include <math.h>
 #include <assert.h>
