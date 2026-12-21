@@ -456,7 +456,7 @@ static volatile DWORD s_flush_tick;
  * then the world again), so each call position in the frame is tracked on its
  * own. RECOMP_FOV=<deg> widens the view, RECOMP_FAR_MULT the far plane,
  * RECOMP_FOV_BLEND_MS eases the jumps the game makes (scopes), 0 = off. */
-#define FOV_ROLES 4
+#define FOV_ROLES 16 /* world, weapon and restore per player, plus auxiliary views */
 typedef struct {
     float to, from, cur;                /* the game's own fov (degrees): target, blend start, shown */
     float wide;                         /* what was written into the camera's fov field last */
@@ -719,7 +719,15 @@ static FovRole *fov_next_role(void)
         fov_frame_clock();
         zoom_frame();
     }
-    r = &s_fovrole[calls < FOV_ROLES ? calls : FOV_ROLES - 1];
+    /* Each frame starts with N world views followed by N pairs of
+     * weapon and restore calls. Keep slot zero local for scope input. */
+    extern int netplay_view, netplay_seats;
+    int index=calls;
+    if (netplay_view>1 && netplay_view<=netplay_seats && calls<netplay_seats) {
+        if (calls==netplay_view-1) index=0;
+        else if (!calls) index=netplay_view-1;
+    }
+    r = &s_fovrole[index < FOV_ROLES ? index : FOV_ROLES - 1];
     calls++;
     return r;
 }
@@ -777,20 +785,21 @@ void sub_0018B480_enter(void)
     h = guest_f(g_esp + 4);
     v = guest_f(g_esp + 8);
     {
-        /* The two-player camera is 32:9 inside a 16:9 framebuffer.
-         * Give the local view a 90-degree horizontal field at normal zoom
-         * and expand vertically, preserving the game's zoom multiplier. */
+        /* USA two-player sets 90/67.5 (world/weapon) in 4:3 terms
+         * instead of the campaign and four-player 70/52.5. Restore
+         * those base cones before the shared zoom and aspect code. */
         extern int netplay_view;
-        if (netplay_view && h > 0.01f && h < 1.45f && v > 0.01f && v < 1.45f) {
-            float ratio = tanf(h) / tanf(v);
-            if (ratio > 3.45f && ratio < 3.65f) {
-                float horizontal = tanf(h) * 0.75f;
-                if (!s_wp_in_pass && s_want_fov >= 60 && s_want_fov <= 120)
-                    horizontal *= tanf(s_want_fov * 0.00872664626f);
-                if (s_wp_in_pass) nv2a_gpu_weapon_view(horizontal, horizontal * (9.0f / 16.0f));
-                guest_set_f(g_esp + 4, atanf(horizontal));
-                guest_set_f(g_esp + 8, atanf(horizontal * (9.0f / 16.0f)));
-                return;
+        if (netplay_view && h>0.01f && h<1.45f && v>0.01f && v<1.45f) {
+            float ratio=tanf(h)/tanf(v);
+            if (ratio>3.45f && ratio<3.65f) {
+                float raw=atanf(tanf(h)*0.75f)*114.591559f;
+                if (fabsf(raw-90.f)<0.01f) raw=70.f;
+                else if (fabsf(raw-67.5f)<0.01f) raw=52.5f;
+                float horizontal=tanf(raw*0.00872664626f)*(4.f/3.f);
+                h=atanf(horizontal);
+                v=atanf(horizontal*(9.f/16.f));
+                guest_set_f(g_esp+4,h);
+                guest_set_f(g_esp+8,v);
             }
         }
     }

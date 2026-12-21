@@ -119,38 +119,32 @@ def build_level(path, donors, out):
 def hud(data,out):
     shared = (data/'HUD/shared/hud2.xml').read_text(encoding='utf-8-sig')
     mp = (data/'HUD/MP/hudMP.xml').read_text(encoding='utf-8-sig')
-    # Retain the MP player containers, objective arrow, hit feedback and scoring.
+    # Retain the game's MP player containers, objectives and score bindings.
+    # Use live campaign XML rather than the commented prototype sprites.
+    shared = re.sub(r'<!--.*?-->', '', shared, flags=re.S)
     def tag(name):
         return re.search(r'<\w+ name="'+name+r'"[^>]*>',shared)[0]
-    for name in ['compass_center','compass_glass','health_meter','Ammo','ammo_count','grenade_count']:
+    def link(name):
+        return re.search(r'<link [^>]*child="'+name+r'"[^>]*>',shared)[0]+'</link>'
+    for name in ('compass_dummy','compass_center','compass_glass','health_meter_all',
+                 'health_meter','Ammo','Grenade','ammo_count','grenade_count','crosshair','hit_indicator'):
         mp = re.sub(r'<\w+ name="'+name+r'"[^>]*>',tag(name),mp)
-    mp = mp.replace('width="72" height="72"', 'width="128" height="128"')
-    mp = mp.replace('locx="-1" locy="5" width="128"', 'locx="-16" locy="10" width="128"')
-    mp = mp.replace('child="compass_glass" locx="0" locy="-3"', 'child="compass_glass" locx="0" locy="0"')
-    mp = mp.replace('child="health_meter_all" locx="0" locy="0"', 'child="health_meter_all" locx="-2" locy="3"')
-    mp = re.sub(r'<sprite name="Grenade"[^>]*>', '<sprite name="Grenade" texture="grenade_icon" width="59" height="30" locx="-46" locy="0" alignment="vb hc">',mp)
-    for child in ['ammo_count','grenade_count']:
-        mp = re.sub(r'<link [^>]*child="'+child+r'"[^>]*>',re.search(r'<link [^>]*child="'+child+r'"[^>]*>',shared)[0],mp)
-    mp = mp.replace('width="22" height="47" locx="-34"', 'width="28" height="61" locx="-34"')
-    # The cropped 240-line viewport needs a smaller dial than the campaign.
-    # Scale the ring and its linked elements together around the same centre.
-    mp = mp.replace('width="128" height="128"', 'width="96" height="96"')
-    mp = mp.replace('width="74" height="75"', 'width="56" height="56"')
-    mp = mp.replace('radius="39" thickness="13"', 'radius="29" thickness="10"')
-    mp = mp.replace('locx="-16" locy="10"', 'locx="-10" locy="6"')
-    mp = mp.replace('</healthmeter>', '</healthmeter>\n'+
-        '<text name="medkit_count" fontname="Futura Std Condensed ExtBd" fontsize="12" datalink="MedkitCount"></text>\n'+
-        '<link parent="compass_dummy" child="medkit_count" locx="6" locy="-4" alignment="hc vbi"></link>')
+    for name in ('health_meter_all','compass_center','compass_glass','ammo_count','grenade_count'):
+        mp = re.sub(r'<link [^>]*child="'+name+r'"[^>]*></link>',link(name),mp)
+    # The campaign puts stance just beyond the revive counter. MP has no
+    # revive resource, but a transparent spacer preserves its attachment.
+    mp = re.sub(r'<stanceindicator name="stance_indicator"[^>]*></stanceindicator>',
+                '<sprite name="Revive" width="40" height="30"></sprite>\n'+
+                tag('stance_indicator')+'</stanceindicator>\n'+link('Revive')+'\n'+link('stance_indicator'),mp)
+    mp = mp.replace(tag('Ammo'),tag('ammo_dummy')+'</sprite>\n'+tag('Ammo'))
+    mp = re.sub(r'<link parent="Grenade" child="Ammo"[^>]*></link>',
+                link('Grenade')+'\n'+link('Ammo'),mp)
+    mp = mp.replace('</healthmeter>', '</healthmeter>\n'+tag('medkit_count')+'</text>\n'+link('medkit_count'))
     ET.fromstring(mp)
     if 'ammo_icon_mp' in mp or 'compass_glass_mp' in mp:
         raise ValueError('Unexpected HUD layout')
-    (out/'hudMP.xml').write_text(mp,encoding='utf-8')
-    # In a quarter viewport the centred ammunition panel crosses the dial.
-    quarter = mp.replace('width="96" height="96"', 'width="72" height="72"')
-    quarter = quarter.replace('width="56" height="56"', 'width="42" height="42"')
-    quarter = quarter.replace('radius="29" thickness="10"', 'radius="22" thickness="7"')
-    quarter = quarter.replace('locx="-46" locy="0" alignment="vb hc"', 'locx="-23" locy="0" alignment="vb hc"')
-    (out/'hudMP4.xml').write_text(quarter,encoding='utf-8')
+    for name in ('hudMP.xml','hudMP4.xml'):
+        (out/name).write_text(mp,encoding='utf-8')
 
 
 def build(data,out):

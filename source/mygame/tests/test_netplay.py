@@ -69,11 +69,32 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(["gcc","-std=c11","-DLAN_TEST_LOOPBACK","-I",root/"src",
                         root/"src/net_menu.c",root/"tests/discovery_test.c",
                         "-lws2_32","-lbcrypt","-o",browser],check=True)
+        (Path(tmp)/"online.ini").write_text("[Dedicated]\nDirectory=localhost\n")
         for i in range(4):
-            clients.append(subprocess.Popen([browser,"server"]))
+            clients.append(subprocess.Popen([browser,"server"],cwd=tmp))
         codes=[client.wait(15) for client in clients[-4:]]
         if any(codes):
             raise RuntimeError(f"Server discovery failed {codes}")
+        proc.communicate(b"stop\n",timeout=5)
+        worker_cfg=Path(tmp)/"worker.ini"
+        worker_cfg.write_bytes(config.read_bytes()+b"Simulation=1\n")
+        proc=subprocess.Popen([server,worker_cfg],stdin=subprocess.PIPE)
+        time.sleep(.4)
+        for i in range(5):
+            role="simulation" if not i else "server:127.0.0.1"
+            clients.append(subprocess.Popen([exe],env=dict(env,TEST_WORKER="1",MOHEA_NET=role,
+                                                        MOHEA_PASSWORD="LAN test")))
+        codes=[client.wait(15) for client in clients[-5:]]
+        if any(codes):
+            raise RuntimeError(f"Simulation authority failed {codes}")
+        # The worker has no player seat. Losing seat zero must not stop it.
+        for i in range(5):
+            role="simulation" if not i else "server:127.0.0.1"
+            clients.append(subprocess.Popen([exe],env=dict(env,TEST_WORKER="1",TEST_MIGRATE="1",
+                                                        MOHEA_NET=role,MOHEA_PASSWORD="LAN test")))
+        codes=[client.wait(15) for client in clients[-5:]]
+        if any(codes):
+            raise RuntimeError(f"Worker lost after host disconnect {codes}")
         proc.communicate(b"stop\n",timeout=5)
         (Path(tmp)/"lan_server.ini").write_bytes(config.read_bytes())
         subprocess.run([browser,"launch"],cwd=tmp,timeout=12,check=True)

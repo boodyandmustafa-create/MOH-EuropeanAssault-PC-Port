@@ -1,4 +1,4 @@
-## Experimental LAN mode - protocol 9
+## Experimental LAN mode - protocol 10
 
 ### Connect from the game menu
 
@@ -14,16 +14,22 @@ Direct matches use UDP 27961 for discovery, TCP 27960 for reliable traffic and U
 
 ### Online controls
 
-Use **Settings** on a Host or Join page. Tab cycles fields, Enter saves and Esc cancels. Type letters, digits, spaces, hyphens or underscores. The first character replaces the field. Backspace removes one character. Player and LAN server names persist in online.ini. Dedicated name and capacity persist in lan_server.ini. Menu password changes last for this connection only. A separately configured server password in lan_server.ini remains in effect on subsequent launches.
+Use **Settings** on a Host or Join page. Choose Next Field, Save or Cancel with the menu controls. Tab cycles fields, Enter saves and Esc cancels. Type letters, digits, spaces, hyphens or underscores. The first character replaces the field. Backspace removes one character. Player and LAN server names persist in online.ini. Dedicated name and capacity persist in lan_server.ini. Menu password changes last for this connection only. A separately configured server password in lan_server.ini remains in effect on subsequent launches.
 
 | Screen | Controls |
 | --- | --- |
 | Browser | Left and Right scroll, F5 refreshes, F6 saves the current IPv4 address and F7 recalls it. LAN and Dedicated each have one saved address. |
 | Character selection | F4 before moving replays the last saved directional selection for this player count. Check the selection before confirming. Different modes or initial selections can give a different character. |
 | Match | Tab displays kills, deaths, score and timing. A and B mark teams when available. Dedicated timing includes the wait for other players. |
-| Results | Tab shows final statistics. F5 and F6 cycle map votes and F7 toggles a rematch vote. The host makes the final choice in the game's map menu. |
+| Results | Tab shows final statistics. F5 and F6 cycle map votes with previews from the local loading archives and F7 toggles a rematch vote. The host makes the final choice in the game's map menu. |
 
-Use matching version 9 builds on all machines. The browser discovers local hosts and accepts direct IPv4 addresses. There is no public directory. Mode and map are chosen after the party fills.
+Use matching version 10 builds on all machines. The browser discovers local hosts and accepts direct IPv4 addresses. For optional directory discovery, open Dedicated > Join > Settings and enter a DNS hostname in Directory DNS. The browser queries up to 16 IPv4 addresses returned by that name on the dedicated discovery port. The administrator maintains the DNS records. No public list, port forwarding or NAT traversal is provided. Mode and map are chosen after the party fills.
+
+### Independent simulation on Windows
+
+Place Start-Simulation.cmd, Start-Simulation.ps1, simulation.ini and lan_server.exe together. Place a complete game installation with a separate, initialized USA profile in the simulation subfolder. Set Players to 2 or 4 in simulation.ini and keep Simulation=1. Run Start-Simulation.cmd, then join from each player PC using Dedicated > Join. Type stop in the server console to exit.
+
+This launcher runs a hidden, muted game process on the server PC. It needs a GPU and connects locally on TCP 27964. It supplies actor positions, health, matching ammunition, grenade corrections and scores without occupying a player slot. The first player still operates the game setup. Pickups, explosion effects, destructibles and objectives can diverge. The server has no hit rewind or automatic playlist management.
 
 ### Two or four players through a server
 
@@ -33,10 +39,10 @@ For a persistent server running separately, follow these steps.
 
 1. Put lan_server.exe, Start-Server.cmd and lan_server.ini together. Set Players to 2 or 4, choose Name and optionally Password, then run Start-Server.cmd. The console accepts status, `kick 1` through `kick 4` and `stop`. Restart to apply configuration changes.
 2. On each PC choose **Online > Dedicated > Join** and select the server. Use Left and Right to browse or type the server IPv4 address. Automatic discovery is limited to the local network. The host picks the map and mode after the seats fill. A star indicates password protection. Alternatively launch Join-Server.cmd with its IPv4 address. The server uses TCP 27962 and advertises over UDP 27963. Allow the relevant ports on the trusted private network only.
-3. Fill every configured seat. The first connected player sets up the match. Each PC uses its own profile, character selector and camera. The server sends a shared time step and collects inputs each tick, so the slowest PC limits the group. The elected player supplies actor corrections. The server itself runs no game simulation.
+3. Fill every configured seat. The first connected player sets up the match. Each PC uses its own profile, character selector and camera. The server sends a shared time step and collects inputs each tick, so the slowest PC limits the group. The elected player supplies actor corrections. This is the default relay mode.
 4. During a four-player round the next connected player takes over if the leader drops and at least two players remain. Empty seats receive neutral input. An incomplete party ends when it leaves gameplay. Start a new session to replace players. A running client can reclaim its own seat during a short socket interruption. The server waits up to 1.8 seconds after detecting a broken stream. TCP failure detection can take longer. Starting a new client mid-round is unsupported.
 
-MOHEA_PASSWORD supplies a default password for menu clients and direct menu hosts. Set MOHEA_SERVER_NAME to name a direct host. The legacy netplay.cmd host path has no password protection. Use a trusted LAN. Session traffic is unencrypted. All participants need matching protocol 9 binaries and menus.
+MOHEA_PASSWORD supplies a default password for menu clients and direct menu hosts. Set MOHEA_SERVER_NAME to name a direct host. The legacy netplay.cmd host path has no password protection. Use a trusted LAN. Session traffic is unencrypted. All participants need matching protocol 10 binaries and menus.
 
 
 ### Network behavior and command line

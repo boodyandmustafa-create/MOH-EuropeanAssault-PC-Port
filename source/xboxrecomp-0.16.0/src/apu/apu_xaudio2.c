@@ -102,6 +102,8 @@ int xa2_init(void)
         goto fail;
     }
 
+    if (getenv("MOHEA_NET") && !strcmp(getenv("MOHEA_NET"),"simulation"))
+        g_xa2_master->lpVtbl->SetVolume(g_xa2_master,0.0f,XAUDIO2_COMMIT_NOW);
     wfx.wFormatTag      = WAVE_FORMAT_PCM;
     wfx.nChannels       = XA2_CHANNELS;
     wfx.nSamplesPerSec  = XA2_SAMPLE_RATE;

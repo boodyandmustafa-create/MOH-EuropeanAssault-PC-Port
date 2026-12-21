@@ -966,6 +966,7 @@ static const char k_hlsl_prog[] =
 "  // ultrawide HUD: df.w = k > 0 squeezes the batch's x by k around the centre, hud.x moves the whole batch (the CPU chose its\n"
 "  // edge from where the batch is). Vertices on the very edge (a full-screen quad) stay, so fades and tints still cover it all\n"
 "  if (df.w > 0 && P.x > 0.5 && P.x < 639.5) P.x = (0.5 + (P.x / 640.0 - 0.5) * df.w + hud.x) * 640.0;\n"
+"  if (df.w < 0 && hud.z > 0) P.x = (P.x + hud.y) * 0.5;\n"
 "  if (df.w < 0) P.y = hud.x + (P.y - hud.x) * (-df.w);\n"
 "  P.x *= df.x; P.y *= df.y;\n"
 "  VOP v;\n"
@@ -1311,7 +1312,7 @@ float recomp_present_aspect(float dflt)
  * HUD alone (no gameplay picture now, or the picture is not wider than 16:9). */
 float recomp_wide_hud_k(void)
 {
-    if (g_netplay_view) return -2.0f / 3.0f;
+    if (g_netplay_view) return -0.5f;
     float a = recomp_present_aspect(0.0f);
     return a > 16.0f / 9.0f + 0.01f ? (16.0f / 9.0f) / a : 0.0f;
 }
@@ -2641,6 +2642,8 @@ static void draw_common(const Nv2aGpuState *st, const Nv2aGpuVertex *v,
         dc.df[2] = pg->near_o2;
         dc.df[3] = pg->hud_k;
         dc.hud[0] = pg->hud_shift;
+        dc.hud[1] = pg->hud_anchor_x;
+        dc.hud[2] = camera>=5 ? 1.f : 0.f;
         dc.fogp[0] = pg->fog_param[0];
         dc.fogp[1] = pg->fog_param[1];
         dc.fogp[2] = pg->fog_enable ? 1.0f : 0.0f;

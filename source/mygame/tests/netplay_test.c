@@ -52,28 +52,30 @@ int main(void)
     if (getenv("TEST_PARTY")) {
         extern int netplay_seats,netplay_player;
         player=netplay_player-1;
+        int independent=getenv("TEST_WORKER")!=NULL;
+        int worker=independent && !strcmp(getenv("MOHEA_NET"),"simulation");
         if (netplay_seats!=4 || player>=4) return 20;
         netplay_screen("mp_rounddescription");
         netplay_board=check_board;
         for (frame=1;frame<=180;frame++) {
             if (frame==12) netplay_key(VK_TAB);
             netplay_local_scores.valid=1;
-            netplay_local_scores.row[1].score=player+11;
+            netplay_local_scores.row[1].score=worker?77:player+11;
             netplay_local_scores.row[0].kills=frame>20;
             netplay_local_scores.row[2].deaths=frame>20;
             float hp[4]={100,100,100,100},max=100,xyz[4][5]={{0}};
             for (int i=0;i<4;i++) {
-                xyz[i][0]=i+player;
+                xyz[i][0]=i+(worker?17:player);
                 netplay_track(xyz[i],xyz[i]+3,xyz[i]+4);
                 netplay_stats(&hp[i],&max,NULL,0);
             }
             netplay_frame();
             if (frame>=2 && netplay_view!=player+1) return 21;
             int migrated=getenv("TEST_MIGRATE") && frame>80;
-            if (frame>=2 && xyz[3][0]!=3+migrated) return 22;
-            if (frame>=12 && (!saw_board || netplay_match_scores.row[1].score!=11+migrated ||
+            if (frame>=2 && xyz[3][0]!=3+(independent?17:migrated)) return 22;
+            if (frame>=12 && (!saw_board || netplay_match_scores.row[1].score!=(independent?77:11+migrated) ||
                 netplay_match_scores.row[0].kills!=(frame>20))) return 24;
-            if (getenv("TEST_MIGRATE") && !player && frame==80) return 0;
+            if (getenv("TEST_MIGRATE") && !worker && !player && frame==80) return 0;
             for (unsigned i=0;i<4;i++) {
                 XBOX_GAMEPAD expected=sample(i);
                 if (migrated && !i) expected.sThumbLX=0;

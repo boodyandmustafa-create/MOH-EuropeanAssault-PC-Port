@@ -90,7 +90,7 @@ def menu(apt, const):
         struct.pack_into('<6f',clip,16,scale,0,0,scale,x,y)
         put(clip,40,0xffffffff,0,0,string(name),0xffffffff,0)
         return add(a,clip)
-    def update(branch):
+    def update(branch,parent=None):
         # field.text = extern.LAN... through the same accessor as extern.sku
         code = bytearray()
         def op(opcode,*args):
@@ -102,7 +102,7 @@ def menu(apt, const):
         fields = ['Heading'] if branch else ['Heading','Address','Status','Help','Hints']
         for field in fields:
             pool += ['read'+field,'LAN'+field]
-        pool += ['LANReady', 'MP_SplitScreen']
+        pool += ['LANReady', 'MP_SplitScreen', 'LANEditing']
         op(0x88,len(pool),add(a,words(*(new(text(v)) for v in pool))))
         for i in range(len(fields)):
             push(2+i*2)
@@ -112,6 +112,16 @@ def menu(apt, const):
             push(3+i*2)
             code.extend([0x4e,0x4f])
         if branch: return code
+        if parent is not None:
+            # Keyboard save/cancel and controller buttons both leave this
+            # page through the same check. Invalid edits stay on the field.
+            push(1)
+            code.append(0x1c)
+            push(4+2*len(fields))
+            code.append(0x4e)
+            op(0x9d,9)
+            code.extend(words(0x81,parent)+bytes([6]))
+            return code
         # Start Multiplayer once, using the current profile and title instance.
         push(1)
         code.append(0x1c)
@@ -154,13 +164,20 @@ def menu(apt, const):
     for role in ('Host','Join','ServerHost','ServerJoin'):
         pages[role] = [('Start Server' if role=='ServerHost' else 'Host Game' if role=='Host' else 'Join Game',
                         'Start'+role),('Settings','Edit'+role),('Back','Dedicated' if role.startswith('Server') else 'Local')]
+    for role in ('Host','Join','ServerHost','ServerJoin'):
+        pages['Edit'+role] = [('Next Field','Next'+role),('Save','Save'+role),('Cancel','Cancel'+role)]
     callbacks = [('Back',139)]
+    targets = {}
     for page,items in pages.items():
         first = len(frames)//8
+        targets[page]=first
         callbacks.append((page,first))
         branch = page in ('Online','Local','Dedicated')
-        if not branch:
-            callbacks.extend([('Start'+page,first),('Edit'+page,first)])
+        parent=targets[page[4:]] if page.startswith('Edit') else None
+        if parent is not None:
+            callbacks.extend((action,first) for _,action in items)
+        elif not branch:
+            callbacks.append(('Start'+page,first))
         names = ['lanStart','lanSecond','lanBack']
         controls = []
         for i,(label,action) in enumerate(items):
@@ -185,7 +202,7 @@ def menu(apt, const):
               decoration(0x19f18,24,197.5))
         frame(*controls,*labels)
         frame(focus(names))
-        frame(script(update(branch)+bytes([0])))
+        frame(script(update(branch,parent)+bytes([0])))
         frame(script(words(0x81,first+2)+bytes([6,0])))
         frame(*(add(a,words(4,depth)) for depth in (1,8,22,23,24,25,26,27,28,29,43,44,45,48,57)))
     put(a,0x91c,len(frames)//8,add(a,frames))
@@ -261,7 +278,7 @@ def lobby_status(a, const, root, seat):
     put(status,52,add(a,b'Connected\0'),add(a,bytes(4)))
     field=add(a,status)
     labels=['text','extern','peerLine','LANPeer']
-    def update(branch):
+    def update(branch,parent=None):
         code=bytearray(words(0x88,len(labels),add(a,words(*(text(k) for k in labels)))))
         def push(*indices):
             code.append(0x96)

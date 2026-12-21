@@ -2,6 +2,7 @@
 #include "lan_auth.h"
 #include "lan_scores.h"
 #define PARTY_PORT (LAN_PORT+2)
+#define SIM_PORT (PARTY_PORT+2)
 #define PARTY_MAX 4
 enum { FLIGHTS=4 };
 typedef struct { uint32_t kind; float pos[3], life; } Flight;
@@ -29,7 +30,7 @@ typedef struct {
 
 typedef struct {
     char names[PARTY_MAX][16];
-    unsigned char count,seat;
+    unsigned char count,seat,simulation;
     unsigned char ticket[16];
 } PartyRoster;
 
@@ -42,7 +43,7 @@ typedef struct {
     PartyControl input[PARTY_MAX];
     PartyWorld world;
     uint32_t deaths[PARTY_MAX];
-    unsigned char connected,leader,elapsed;
+    unsigned char connected,leader,elapsed,world_screen,world_count;
 } PartyStep;
 _Static_assert(sizeof(PartyStep)<1200,"Keep the combined frame below common MTUs");
 

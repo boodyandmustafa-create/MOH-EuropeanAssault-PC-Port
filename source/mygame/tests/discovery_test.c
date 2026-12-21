@@ -56,6 +56,14 @@ int main(int argc,char **argv)
         return 5;
     }
     net_menu_command(server ? "LANServerJoin" : host ? "LANHost" : "LANJoin");
+    if (server) {
+        net_menu_command("LANEditServerJoin");
+        if (strcmp(net_menu_value("LANEditing"),"1")) return 8;
+        net_menu_command("LANNext");
+        net_menu_command("LANNext");
+        net_menu_command("LANCancel");
+        if (strcmp(net_menu_value("LANEditing"),"0")) return 9;
+    }
     if (host) net_menu_command("LANStartHost");
     if (host) puts(net_menu_value("LANStatus"));
     for (int i=0;i<500 && !netplay_active;i++) {

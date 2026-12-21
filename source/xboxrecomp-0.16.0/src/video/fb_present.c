@@ -593,6 +593,58 @@ void recomp_lan_board(const char *text)
     ReleaseSRWLockExclusive(&board_lock);
 }
 
+static volatile LONG preview_map;
+static int board_map;
+void recomp_lan_preview(int map)
+{
+    InterlockedExchange(&preview_map,(map>=51 && map<=64) || map==66 ? map : 0);
+}
+
+/* USA loading.viv, first BIG3 entry. Decode the game's P8 XSH into
+ * a top-down DIB. Only the window thread owns this cache. */
+static int draw_map(HDC dc,int map,int left,int y,int w)
+{
+    static DWORD pixels[512][1024];
+    static int cached;
+    if (cached!=map) {
+        char path[100];
+        unsigned char header[128],indices[512*256],pal_header[16];
+        DWORD palette[256];
+        snprintf(path,sizeof path,"game\\data\\2\\2_%d\\loading.viv",map);
+        FILE *fp=fopen(path,"rb");
+        if (!fp) return 0;
+        int ok=1;
+        /* USA loading art has four aligned tiles: TR, TL, BL, BR. */
+        for (int tile=0;tile<4 && ok;tile++) {
+            ok=!fseek(fp,128+132480*tile,SEEK_SET) && fread(header,1,sizeof header,fp)==sizeof header &&
+                !memcmp(header,"SHPX",4) && header[112]==0x7b &&
+                fread(indices,1,sizeof indices,fp)==sizeof indices &&
+                !fseek(fp,48,SEEK_CUR) && fread(pal_header,1,16,fp)==16 && pal_header[0]==0x2a &&
+                fread(palette,4,256,fp)==256;
+            if (!ok) break;
+            for (unsigned j=0;j<256;j++) for (unsigned i=0;i<512;i++) {
+                unsigned addr=(i&256)<<8;
+                for (unsigned k=0;k<8;k++)
+                    addr|=(((i>>k)&1)|(((j>>k)&1)<<1))<<(2*k);
+                pixels[j+(tile>=2?256:0)][i+(tile==0||tile==3?512:0)]=palette[indices[addr]];
+            }
+        }
+        fclose(fp);
+        if (!ok) return 0;
+        cached=map;
+    }
+    BITMAPINFO info={0};
+    info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth=1024;
+    info.bmiHeader.biHeight=-512;
+    info.bmiHeader.biPlanes=1;
+    info.bmiHeader.biBitCount=32;
+    int mode=SetStretchBltMode(dc,COLORONCOLOR);
+    StretchDIBits(dc,left,y,w,w*3/8,0,128,1024,384,pixels,&info,DIB_RGB_COLORS,SRCCOPY);
+    SetStretchBltMode(dc,mode);
+    return 1;
+}
+
 static void draw_board(HDC dc,RECT rc)
 {
     int unit=rc.right/48;
@@ -618,6 +670,7 @@ static void draw_board(HDC dc,RECT rc)
         y+=unit*3;
         row=end+1;
     }
+    if (board_map) draw_map(dc,board_map,unit*29,y-unit*6,unit*17);
     SelectObject(dc,previous);
     DeleteObject(font);
     DeleteObject(bg);
@@ -694,6 +747,7 @@ static void fps_overlay_update(HWND game, double fps, int new_value)
     last = now;
     AcquireSRWLockShared(&board_lock);
     memcpy(board_visible,board_pending,sizeof board_visible);
+    board_map=preview_map;
     ReleaseSRWLockShared(&board_lock);
     if (!(board_visible[0] || g_show_fps || osd_active()) || IsIconic(game) || GetForegroundWindow() != game) {
         if (s_fps_hwnd && IsWindowVisible(s_fps_hwnd))
@@ -727,7 +781,7 @@ static void fps_overlay_update(HWND game, double fps, int new_value)
             w=(c.right*4/5)/48*48;
             int lines=0;
             for (const char *r=board_visible;*r;r++) lines+=*r=='\n';
-            h=(5+3*lines)*(w/48);
+            h=(5+3*lines+(board_map ? 4 : 0))*(w/48);
             SetWindowPos(s_fps_hwnd,HWND_TOPMOST,p.x+(c.right-w)/2,p.y+(c.bottom-h)/2,
                          w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
         } else SetWindowPos(s_fps_hwnd, HWND_TOPMOST, p.x + 10, p.y + 8, w, h + 4, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -778,7 +832,8 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                 break;
         }
         hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
-                               WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               WS_OVERLAPPEDWINDOW | (getenv("MOHEA_NET") &&
+                               !strcmp(getenv("MOHEA_NET"),"simulation") ? 0 : WS_VISIBLE),
                                work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
                                work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
                                r.right - r.left, r.bottom - r.top,

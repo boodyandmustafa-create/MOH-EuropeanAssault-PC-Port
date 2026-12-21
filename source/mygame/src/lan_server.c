@@ -1,5 +1,5 @@
-/* Console session server. No game assets required. The elected leader
- * supplies actor snapshots. All peers receive the same controller inputs. */
+/* The local simulation worker owns match state when enabled. In relay
+ * mode a player supplies it. All instances receive identical inputs. */
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <stdint.h>
@@ -104,6 +104,16 @@ int main(int argc,char **argv)
     printf("%s | TCP %d | %d seats | kick N or stop\n",name,PARTY_PORT,count);
     /* A menu-launched server lives for one session. Signal only after bind. */
     int once=argc==3 && !strncmp(argv[2],"Local\\MOHEAReady",15);
+    int simulation=!once && GetPrivateProfileIntA("Server","Simulation",0,path)==1;
+    SOCKET sim_listener=INVALID_SOCKET;
+    if (simulation) {
+        sim_listener=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+        address.sin_port=htons(SIM_PORT);
+        address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+        if (sim_listener==INVALID_SOCKET || bind(sim_listener,(struct sockaddr*)&address,sizeof address) ||
+            listen(sim_listener,1)) { fprintf(stderr,"Simulation port unavailable\n"); return 1; }
+        printf("Waiting for local game simulation on %d\n",SIM_PORT);
+    }
     if (once) {
         password[0]=0;
         if (GetEnvironmentVariableA(argv[2],password,sizeof password)>=sizeof password) return 1;
@@ -118,9 +128,10 @@ int main(int argc,char **argv)
     HANDLE thread=once ? NULL : CreateThread(NULL,0,admin,NULL,0,NULL);
     if (thread) CloseHandle(thread);
     while (!quit) {
-        SOCKET seats[PARTY_MAX];
+        SOCKET seats[PARTY_MAX],worker=INVALID_SOCKET;
         PartyRoster roster={0};
         roster.count=(unsigned char)count;
+        roster.simulation=(unsigned char)simulation;
         for (int i=0;i<count;i++) seats[i]=INVALID_SOCKET;
         for (;;) {
             report_seats(&roster,seats);
@@ -129,6 +140,7 @@ int main(int argc,char **argv)
             fd_set readset;
             FD_ZERO(&readset);
             FD_SET(listener,&readset);
+            if (simulation) FD_SET(worker==INVALID_SOCKET ? sim_listener : worker,&readset);
             if (browser!=INVALID_SOCKET) FD_SET(browser,&readset);
             int vacant=-1;
             for (int i=count-1;i>=0;i--) {
@@ -136,7 +148,8 @@ int main(int argc,char **argv)
                 else FD_SET(seats[i],&readset);
             }
             if (once && seats[0]==INVALID_SOCKET && (admitted || GetTickCount()-launched>15000)) quit=1;
-            if (vacant<0 || quit) break;
+            if (quit || (vacant<0 && (!simulation || worker!=INVALID_SOCKET))) break;
+            if (vacant<0) FD_CLR(listener,&readset);
             struct timeval timeout={0,200000};
             if (select(0,&readset,NULL,NULL,&timeout)<=0) continue;
             for (int i=0;i<count;i++)
@@ -155,6 +168,25 @@ int main(int argc,char **argv)
                     msg[33]=(char)count;
                     msg[34]=password[0]!=0;
                     sendto(browser,msg,sizeof msg,0,(struct sockaddr*)&src,size);
+                }
+            }
+            if (simulation && worker!=INVALID_SOCKET && FD_ISSET(worker,&readset)) {
+                closesocket(worker);
+                worker=INVALID_SOCKET;
+            } else if (simulation && worker==INVALID_SOCKET && FD_ISSET(sim_listener,&readset)) {
+                SOCKET w=accept(sim_listener,NULL,NULL);
+                if (w!=INVALID_SOCKET) {
+                    char identity[16];
+                    int ms=5000,yes=1;
+                    setsockopt(w,IPPROTO_TCP,TCP_NODELAY,(char*)&yes,sizeof yes);
+                    setsockopt(w,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+                    setsockopt(w,SOL_SOCKET,SO_SNDTIMEO,(char*)&ms,sizeof ms);
+                    if (party_auth(w,1,name,password,identity)) {
+                        worker=w;
+                        ms=30000;
+                        setsockopt(w,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+                        puts("Local simulation connected");
+                    } else closesocket(w);
                 }
             }
             if (!FD_ISSET(listener,&readset)) continue;
@@ -180,6 +212,11 @@ int main(int argc,char **argv)
             admitted=1;
             seats[vacant]=s;
             printf("Seat %d: %s\n",vacant+1,roster.names[vacant]);
+        }
+        if (simulation && worker!=INVALID_SOCKET && !quit && !party_io(worker,&roster,sizeof roster,1)) {
+            closesocket(worker);
+            for (int i=0;i<count;i++) drop(seats,i);
+            continue;
         }
         unsigned char tickets[PARTY_MAX][16];
         PartyStep last={0};
@@ -221,23 +258,38 @@ int main(int argc,char **argv)
                 frame.input[i]=*input;
                 if (!connected++) {
                     frame.leader=(unsigned char)i;
-                    frame.world=packet.world;
+                    if (!simulation) frame.world=packet.world;
                 }
                 frame.connected|=1u<<i;
+            }
+            if (connected<2 || (connected<count && frame.input[frame.leader].screen!=4)) break;
+            if (simulation) {
+                PartyInput state;
+                if (!party_io(worker,&state,sizeof state,0) || state.control.step!=tick ||
+                    state.control.count>count || state.control.screen>6 || state.control.action==3) {
+                    puts("Simulation lost, ending match");
+                    break;
+                }
+                frame.world=state.world;
+                frame.world_screen=state.control.screen;
+                frame.world_count=state.control.count;
+                if (tick%600==0)
+                    printf("Simulation step %u screen %d actors %d\n",tick,frame.world_screen,frame.world_count);
+            } else {
+                frame.world_screen=frame.input[frame.leader].screen;
+                frame.world_count=frame.input[frame.leader].count;
             }
             /* Advance every simulation by the same number of 60 Hz ticks. */
             ULONGLONG now=GetTickCount64()*60/1000;
             ULONGLONG elapsed=now-previous;
             previous=now;
             frame.elapsed=(unsigned char)(elapsed>6 ? 6 : elapsed ? elapsed : 1);
-            if (connected<2 || (connected<count && frame.input[frame.leader].screen!=4)) break;
             /* Keep the round totals across leader changes. Partial actor
              * lists during loading/respawn have no stable seat mapping. */
-            const PartyControl *lead=&frame.input[frame.leader];
-            if (lead->screen==2 || lead->screen==3) {
+            if (frame.world_screen==2 || frame.world_screen==3) {
                 memset(deaths,0,sizeof deaths);
                 alive=0;
-            } else if (lead->screen==4 && lead->count==count) {
+            } else if (frame.world_screen==4 && frame.world_count==count) {
                 for (int i=0;i<count;i++) {
                     float health=frame.world.actors[i].health;
                     if (!isfinite(health) || fabsf(health)>10000) continue;
@@ -247,6 +299,7 @@ int main(int argc,char **argv)
                 }
             }
             memcpy(frame.deaths,deaths,sizeof deaths);
+            if (simulation && !party_io(worker,&frame,sizeof frame,1)) break;
             for (int i=0;i<count;i++) {
                 if (seats[i]!=INVALID_SOCKET && !party_io(seats[i],&frame,sizeof frame,1)) {
                     /* A broken send is recovered at the next input barrier. */
@@ -256,10 +309,12 @@ int main(int argc,char **argv)
             last=frame;
         }
         for (int i=0;i<count;i++) drop(seats,i);
+        if (worker!=INVALID_SOCKET) closesocket(worker);
         puts("Session ended");
         if (once) break;
     }
     if (browser!=INVALID_SOCKET) closesocket(browser);
+    if (sim_listener!=INVALID_SOCKET) closesocket(sim_listener);
     closesocket(listener);
     WSACleanup();
     return 0;

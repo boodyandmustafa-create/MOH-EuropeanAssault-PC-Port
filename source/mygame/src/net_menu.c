@@ -41,7 +41,8 @@ static char draft[4][128],display_value[132];
 static const char profile[]=".\\online.ini";
 static const char config[]=".\\lan_server.ini";
 static const char *field_names[]={"Player name","Password","Server name","Players  (2 or 4)"};
-static int field_count(void) { return local_server ? 4 : hosting ? 3 : 2; }
+static char directory_host[128];
+static int field_count(void) { return local_server ? 4 : hosting || dedicated ? 3 : 2; }
 static void host_summary(void)
 {
     snprintf(host_info,sizeof host_info,"%.15s   /   %d players   /   %s",server_name,seats,
@@ -61,6 +62,7 @@ int net_address_key(unsigned vk)
         else if (vk>='A' && vk<='Z') c=(char)(vk+(((GetKeyState(VK_SHIFT)<0) ^ (GetKeyState(VK_CAPITAL)&1)) ? 0 : 32));
         else if (vk>='0' && vk<='9') c=(char)vk;
         else if (vk==VK_SPACE) c=' ';
+        else if (vk==VK_OEM_PERIOD || vk==VK_DECIMAL) c='.';
         else if (vk==VK_OEM_MINUS) c=GetKeyState(VK_SHIFT)<0 ? '_' : '-';
         else return vk!=VK_F11 && vk!=VK_F12;
         AcquireSRWLockExclusive(&entry_lock);
@@ -109,10 +111,64 @@ static unsigned nservers, selected;
 static DWORD last_probe, instance;
 static int manual,show_error;
 
+/* A community can publish its server addresses as DNS A records at one
+ * configured name. DNS runs off the game thread. Only live protocol replies
+ * enter the browser. Never accept a port or command from a directory. */
+typedef struct {
+    char host[128];
+    struct in_addr ips[16];
+    unsigned count;
+    LONG generation;
+} Directory;
+static SRWLOCK directory_lock=SRWLOCK_INIT;
+static Directory published;
+static volatile LONG directory_generation;
+
+static DWORD WINAPI directory_lookup(void *opaque)
+{
+    Directory *result=opaque;
+    struct addrinfo hints={0},*list=NULL;
+    WSADATA data;
+    hints.ai_family=AF_INET;
+    hints.ai_socktype=SOCK_DGRAM;
+    if (!WSAStartup(MAKEWORD(2,2),&data)) {
+        if (!getaddrinfo(result->host,NULL,&hints,&list)) {
+            for (struct addrinfo *it=list;it && result->count<16;it=it->ai_next) {
+                struct in_addr ip=((struct sockaddr_in*)it->ai_addr)->sin_addr;
+                DWORD v=ntohl(ip.s_addr);
+                if (!v || (v>>24)>=224 || (v&255)==255) continue;
+                unsigned i=0;
+                while (i<result->count && result->ips[i].s_addr!=ip.s_addr) i++;
+                if (i==result->count) result->ips[result->count++]=ip;
+            }
+            freeaddrinfo(list);
+        }
+        WSACleanup();
+    }
+    AcquireSRWLockExclusive(&directory_lock);
+    if (result->generation==directory_generation) published=*result;
+    ReleaseSRWLockExclusive(&directory_lock);
+    free(result);
+    return 0;
+}
+
+static void search_directory(void)
+{
+    if (!dedicated || !directory_host[0]) return;
+    Directory *request=calloc(1,sizeof *request);
+    if (!request) return;
+    strcpy_s(request->host,sizeof request->host,directory_host);
+    request->generation=InterlockedIncrement(&directory_generation);
+    HANDLE t=CreateThread(NULL,0,directory_lookup,request,0,NULL);
+    if (t) CloseHandle(t);
+    else free(request);
+}
+
 static void close_discovery(void)
 {
     if (discovery!=INVALID_SOCKET) closesocket(discovery);
     discovery=INVALID_SOCKET;
+    InterlockedIncrement(&directory_generation);
     nservers=selected=0;
     discovery_line[0]=0;
     manual=0;
@@ -139,6 +195,7 @@ static void discover(void)
             close_discovery();
             return; /* manual TCP still works */
         }
+        if (!hosting) search_directory();
         last_probe=now-1200;
     }
     if (!hosting && now-last_probe>=1000) {
@@ -150,8 +207,23 @@ static void discover(void)
         a.sin_addr.s_addr=htonl(INADDR_BROADCAST);
         sendto(discovery,query,sizeof query,0,(struct sockaddr*)&a,sizeof a);
 #endif
-        a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-        sendto(discovery,query,sizeof query,0,(struct sockaddr*)&a,sizeof a);
+        if (dedicated) {
+            AcquireSRWLockShared(&directory_lock);
+            if (published.generation==directory_generation)
+                for (unsigned i=0;i<published.count;i++) {
+                    a.sin_addr=published.ips[i];
+                    sendto(discovery,query,sizeof query,0,(struct sockaddr*)&a,sizeof a);
+                }
+            ReleaseSRWLockShared(&directory_lock);
+        }
+#ifdef LAN_TEST_LOOPBACK
+        /* A configured directory must resolve successfully in the DNS test. */
+        if (!dedicated || !directory_host[0])
+#endif
+        {
+            a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+            sendto(discovery,query,sizeof query,0,(struct sockaddr*)&a,sizeof a);
+        }
     }
     for (int j=0;j<32;j++) {
         char buf[36]={0};
@@ -437,6 +509,7 @@ failed:
 
 
 /* The game dispatches APT callbacks and frame ticks on the same thread. */
+static void edit_key(char c);
 int net_menu_command(const char *name)
 {
     if (strncmp(name,"LAN",3)) return 0;
@@ -480,6 +553,7 @@ int net_menu_command(const char *name)
             display=local_name;
         GetPrivateProfileStringA("LAN","Name",display,server_name,sizeof server_name,profile);
         hosting = !strcmp(name,"LANHost");
+        GetPrivateProfileStringA("Dedicated","Directory","",directory_host,sizeof directory_host,profile);
         screen = WSAStartup(MAKEWORD(2,2),&data) ? -1 : 1;
         strcpy_s(address,sizeof address,"127.0.0.1");
         if (screen<0) message = "Network unavailable";
@@ -498,11 +572,14 @@ int net_menu_command(const char *name)
             replace_address = 1;
             message = "Type the host IPv4 address";
         }
+    } else if (!strncmp(name,"LANNext",7) || !strncmp(name,"LANSave",7) ||
+               !strncmp(name,"LANCancel",9)) {
+        if (editing==2) edit_key(name[3]=='N' ? VK_TAB : name[3]=='S' ? VK_RETURN : VK_ESCAPE);
     } else if (!strncmp(name,"LANEdit",7)) {
         if (screen>0 && phase==IDLE && editing!=2) {
             strcpy_s(draft[0],128,local_name);
             strcpy_s(draft[1],128,server_password);
-            strcpy_s(draft[2],128,server_name);
+            strcpy_s(draft[2],128,dedicated && !local_server ? directory_host : server_name);
             snprintf(draft[3],128,"%d",seats);
             field=0;
             replace_field=1;
@@ -523,6 +600,7 @@ int net_menu_command(const char *name)
 const char *net_menu_value(const char *key)
 {
     static int resumed;
+    if (!strcmp(key,"LANEditing")) return editing==2 ? "1" : "0";
     if (!strcmp(key,"LANReady")) {
         if (!enter_setup) return "0";
         enter_setup = 0;
@@ -538,14 +616,32 @@ const char *net_menu_value(const char *key)
     }
     if (editing==2) {
         if (!strcmp(key,"LANHeading")) return "ONLINE SETTINGS";
-        if (!strcmp(key,"LANAddress")) return field_names[field];
+        if (!strcmp(key,"LANAddress")) {
+            static char field_title[64];
+            snprintf(field_title,sizeof field_title,"%s    %d / %d",field==2 && dedicated && !local_server ? "Directory DNS" : field_names[field],field+1,field_count());
+            return field_title;
+        }
         if (!strcmp(key,"LANStatus")) {
-            if (field==1) return draft[1][0] ? "********" : "Open";
-            snprintf(display_value,sizeof display_value,"%.15s_",draft[field]);
+            if (field==1) {
+                if (!draft[1][0]) return "Open";
+                size_t n=strlen(draft[1]);
+                if (n>16) n=16;
+                memset(display_value,'*',n);
+                display_value[n]=0;
+                return display_value;
+            }
+            const char *v=draft[field];
+            if (strlen(v)>28) v+=strlen(v)-28;
+            snprintf(display_value,sizeof display_value,"%.28s_",v);
             return display_value;
         }
-        if (!strcmp(key,"LANHelp")) return "Tab   Next field     Enter   Save";
-        if (!strcmp(key,"LANHints")) return "Esc   Cancel     Backspace   Delete";
+        if (!strcmp(key,"LANHelp")) {
+            if (field==2 && dedicated && !local_server) return "Optional server directory";
+            if (field!=1 && !draft[field][0]) return "Enter a value to continue";
+            return field==1 ? "Leave empty for an open game" : field==3 ?
+                   "Choose two or four players" : "Type a name   /   15 characters";
+        }
+        if (!strcmp(key,"LANHints")) return "Tab   Next     Enter   Save     Esc   Cancel";
     }
     if (phase==IDLE && editing==1 && !manual && nservers>1 && !show_error) {
         /* The highlighted row stays centred while the list scrolls. */
@@ -600,7 +696,7 @@ static void edit_key(char c)
     } else if (c==VK_RETURN || c==VK_ESCAPE) {
         if (c==VK_RETURN) {
             if (!draft[0][0]) { field=0; return; }
-            if (field_count()>2 && !draft[2][0]) { field=2; return; }
+            if ((local_server || hosting) && !draft[2][0]) { field=2; return; }
             if (local_server && strcmp(draft[3],"2") && strcmp(draft[3],"4")) { field=3; return; }
             int saved=WritePrivateProfileStringA("Player","Name",draft[0],profile);
             if (hosting) saved &= WritePrivateProfileStringA("LAN","Name",draft[2],profile);
@@ -610,7 +706,11 @@ static void edit_key(char c)
             }
             strcpy_s(local_name,sizeof local_name,draft[0]);
             strcpy_s(server_password,sizeof server_password,draft[1]);
-            strcpy_s(server_name,sizeof server_name,draft[2]);
+            if (dedicated && !local_server) {
+                saved &= WritePrivateProfileStringA("Dedicated","Directory",draft[2],profile);
+                strcpy_s(directory_host,sizeof directory_host,draft[2]);
+                close_discovery();
+            } else strcpy_s(server_name,sizeof server_name,draft[2]);
             if (local_server) seats=atoi(draft[3]);
             if (hosting || local_server) { host_summary(); message=host_info; }
             show_error=!saved;
@@ -619,13 +719,16 @@ static void edit_key(char c)
         SecureZeroMemory(draft,sizeof draft);
         InterlockedExchange(&editing,!(hosting || local_server));
     } else {
+        int dns=field==2 && dedicated && !local_server;
+        if (c=='.' && !dns && field!=1) return;
+        if (dns && (c==' ' || c=='_')) return;
         char *v=draft[field];
         if (replace_field && c!=VK_BACK) *v=0;
         replace_field=0;
         size_t n=strlen(v);
         if (c==VK_BACK) { if (n) v[n-1]=0; }
         else if (field==3) { if (c=='2' || c=='4') { v[0]=c; v[1]=0; } }
-        else if (n<(field==1 ? 63 : 15)) { v[n]=c; v[n+1]=0; }
+        else if (n<(dns ? 127 : field==1 ? 63 : 15)) { v[n]=c; v[n+1]=0; }
     }
 }
 

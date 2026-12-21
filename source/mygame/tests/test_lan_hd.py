@@ -9,7 +9,17 @@ from lan_hd import BODY, GUN, METAL, CLOTH, identity, records
 
 
 def check(data, pack):
-    hud = ET.parse(pack / "hudMP.xml")
+    campaign = ET.parse(data / "HUD/shared/hud2.xml")
+    for filename in ("hudMP.xml", "hudMP4.xml"):
+        hud = ET.parse(pack / filename)
+        for name in ("compass_dummy", "compass_center", "compass_glass", "health_meter_all",
+                     "health_meter", "Ammo", "Grenade", "ammo_count", "grenade_count",
+                     "crosshair", "hit_indicator", "stance_indicator", "medkit_count"):
+            selector = f".//*[@name='{name}']"
+            expected = campaign.find(selector)
+            copies = hud.findall(selector)
+            assert len(copies) == 2, (filename, name)
+            assert all(x.tag == expected.tag and x.attrib == expected.attrib for x in copies), name
     for name in ("compass_center", "compass_glass", "ammo_icon", "grenade_icon"):
         assert hud.findall(f".//*[@texture='{name}']"), name
     for field in ("CombinedClipReserve", "GrenadeCount"):
