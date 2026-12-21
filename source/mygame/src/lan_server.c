@@ -59,9 +59,10 @@ static SOCKET resume_seat(SOCKET listener,const unsigned char *ticket,uint32_t t
         setsockopt(s,IPPROTO_TCP,TCP_NODELAY,(char*)&yes,sizeof yes);
         PartyResume req;
         if (party_io(s,&req,sizeof req,0) && !memcmp(ticket,req.ticket,16) &&
-            (req.step==tick || (tick>1 && req.step==tick-1))) {
-            unsigned char ack=req.step==tick ? 1 : 2;
-            if (party_io(s,&ack,1,1) && (ack==1 || party_io(s,last,sizeof *last,1))) {
+            (req.step==0 || req.step==tick || (tick>1 && req.step==tick-1))) {
+            unsigned char ack=!req.step ? 3 : req.step==tick ? 1 : 2;
+            if (party_io(s,&ack,1,1) &&
+                (ack==3 ? party_io(s,&tick,sizeof tick,1) : ack==1 || party_io(s,last,sizeof *last,1))) {
                 ms=30000;
                 setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
                 setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&ms,sizeof ms);
@@ -265,6 +266,8 @@ int main(int argc,char **argv)
                     break;
                 }
                 frame.world=state.world;
+                /* Echo the worker's applied input step for prediction. */
+                frame.input[frame.leader].stamp=state.control.stamp;
                 frame.world_screen=state.control.screen;
                 frame.world_count=state.control.count;
                 if (tick%600==0)

@@ -27,7 +27,7 @@ static int lan_reconcile(LanMotion *m, volatile float *xyz, const float *host,
                          uint32_t now, uint32_t ack, int local, int snap)
 {
     const float *reference=NULL;
-    if (local && !snap && ack && now-ack<=350) {
+    if (local && !snap && ack && now-ack<=1800) {
         for (unsigned n=0;n<m->count;n++) {
             unsigned i=(m->next+63-n)%64;
             if (m->samples[i].stamp==ack) { reference=m->samples[i].xyz; break; }

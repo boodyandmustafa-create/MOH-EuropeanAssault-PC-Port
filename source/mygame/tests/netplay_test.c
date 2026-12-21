@@ -62,6 +62,43 @@ int main(void)
         int independent=getenv("TEST_WORKER")!=NULL;
         int worker=independent && !strcmp(getenv("MOHEA_NET"),"simulation");
         if (netplay_seats!=4 || player>=4) return 20;
+        if (getenv("TEST_STREAM")) {
+            extern unsigned netplay_elapsed;
+            netplay_screen("mp_rounddescription");
+            DWORD started=GetTickCount();
+            unsigned updates=0, last=0;
+            float hp[4]={100,100,100,100},max=100,xyz[4][5]={{0}};
+            for (frame=1;GetTickCount()-started<2750;frame++) {
+                if (frame==28 && player==3) Sleep(600);
+                for (int i=0;i<4;i++) {
+                    netplay_track(xyz[i],xyz[i]+3,xyz[i]+4);
+                    netplay_stats(&hp[i],&max,NULL,0);
+                }
+                DWORD before=GetTickCount();
+                netplay_frame();
+                if (!xbox_network_input || netplay_view!=player+1 || netplay_elapsed) return 40;
+                if (GetTickCount()-before>200 && !getenv("TEST_STREAM_DROP")) return 41;
+                if (xbox_network_input(player,&result)) return 42;
+                if (result.Gamepad.sThumbLX!=sample(player).sThumbLX &&
+                    !getenv("TEST_STREAM_DROP")) return 43;
+                if (xbox_network_input((player+1)%4,&result)) return 44;
+                unsigned remote=(unsigned short)result.Gamepad.sThumbLX;
+                if (remote && last!=remote) ++updates;
+                last=remote;
+                Sleep(10);
+            }
+            if (updates<18 || frame<90) return 45;
+            netplay_screen("mp_stats");
+            for (int j=0;j<150;j++) {
+                netplay_frame();
+                if (!xbox_network_input) return 46;
+                if (!netplay_view) break;
+                Sleep(5);
+            }
+            if (netplay_view) return 47;
+            printf("Seat %u streamed %u local frames, %u remote updates\n",player+1,frame,updates);
+            return 0;
+        }
         if (getenv("TEST_ENTRY")) {
             /* One seat holds the entire server barrier. Other clients must
              * keep processing local menus and registering controllers. */

@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory() as tmp:
     clients=[]
     try:
         time.sleep(.4)
-        env=dict(os.environ,TEST_PARTY="1",MOHEA_NET="server:127.0.0.1")
+        env=dict(os.environ,MOHEA_LOCKSTEP="1",TEST_PARTY="1",MOHEA_NET="server:127.0.0.1")
         denied=subprocess.run([exe],env=dict(env,MOHEA_PASSWORD="incorrect"),timeout=8)
         if denied.returncode!=2:
             raise RuntimeError("Incorrect password was not rejected")
@@ -88,6 +88,20 @@ with tempfile.TemporaryDirectory() as tmp:
         if any(codes):
             raise RuntimeError(f"Delayed menu entry failed {codes}")
         wait_lobby()
+        # Stream with a 600 ms peer stall, then interrupt an in-flight stream.
+        for drop in (False,True):
+            for i in range(4):
+                streaming=dict(env,TEST_STREAM="1")
+                streaming.pop("MOHEA_LOCKSTEP",None)
+                if i%2:
+                    streaming["MOHEA_TCP_ONLY"]="1"
+                if drop:
+                    streaming["TEST_STREAM_DROP"]="1"
+                clients.append(subprocess.Popen([exe],env=streaming))
+            codes=[client.wait(15) for client in clients[-4:]]
+            if any(codes):
+                raise RuntimeError(f"Streaming match failed {codes}")
+            wait_lobby()
         # Disconnect the leader during gameplay. All remaining seats
         # must observe the next player's authoritative snapshot.
         for i in range(4):

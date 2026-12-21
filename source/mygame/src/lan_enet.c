@@ -10,7 +10,7 @@ typedef struct {
     int ready, accepted, lost;
     DWORD timeout, since;
     unsigned used;
-    unsigned char data[4096];
+    unsigned char data[32768];
 } Link;
 static ENetHost *host;
 static Link links[LAN_LINKS];
@@ -51,7 +51,7 @@ static int open_host(ENetAddress *address)
     host=enet_host_create(address,address ? LAN_LINKS : 1,1,0,0);
     if (!host) return 0;
     host->maximumPacketSize=2048;
-    host->maximumWaitingData=16384;
+    host->maximumWaitingData=32768;
     server=address!=NULL;
     allow=0;
     return 1;

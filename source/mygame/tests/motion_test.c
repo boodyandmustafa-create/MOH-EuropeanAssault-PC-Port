@@ -30,5 +30,16 @@ int main(void)
     assert(goal[0]-xyz[0]<.031f);
     goal[0]+=25;
     assert(lan_reconcile(&m,xyz,goal,9000,0,1,0)==2 && xyz[0]==goal[0]);
+    /* Relayed input acknowledgements can be over a second old. */
+    memset(&m,0,sizeof m);
+    for (unsigned i=1;i<180;i++) {
+        uint32_t t=origin+33*i;
+        xyz[0]=path[i]=i*.15f;
+        lan_record(&m,t,xyz);
+        if (i<=40) continue;
+        float old[3]={path[i-40],0,0};
+        assert(!lan_reconcile(&m,xyz,old,t,t-1320,1,0));
+        assert(xyz[0]==path[i]);
+    }
     puts("Motion: delayed turns, dropped frames, wrap, convergence and teleport passed");
 }
