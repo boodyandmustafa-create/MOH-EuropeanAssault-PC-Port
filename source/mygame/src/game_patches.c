@@ -253,6 +253,10 @@ void game_patch_000137C0(void)
     extern void netplay_exit_frame(void);
     netplay_exit_frame();
     net_menu_frame();
+#ifdef _WIN32
+    extern volatile LONG g_online_audio;
+    g_online_audio = !!netplay_active;
+#endif
     extern volatile LONG g_netplay_view;
     int fps = netplay_active ? 60 : patch_fps();
     if (netplay_active) {

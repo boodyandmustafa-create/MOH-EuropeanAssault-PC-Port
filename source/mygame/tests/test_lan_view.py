@@ -98,3 +98,37 @@ int main(void) {
     subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
     subprocess.run([exe],check=True)
     print("Audio queries passed for all listeners and missing actors")
+
+    gpu = (Path(__file__).resolve().parents[2] / "xboxrecomp-0.16.0/src/kernel/nv2a_gpu.c").read_text()
+    start = gpu.index("static void expand_bloom_uv(")
+    src.write_text("#include <assert.h>\n" + gpu[start:gpu.index("\n}", start)+2] + """
+int main(void) {
+    const int views[] = {1,2,5,6,7,8};
+    for (unsigned k=0;k<6;k++) {
+        int view=views[k];
+        float x=view==6 || view==8 ? 321 : 0;
+        float y=view==2 || view>=7 ? 241 : 0;
+        float w=view<=2 ? 640 : 319;
+        float src[8][4]={0}, dst[8][4]={0};
+        for (int i=0;i<4;i++) {
+            src[2*i+1][0]=x+(i&1)*w;
+            src[2*i+1][1]=y+(i>>1)*239;
+        }
+        expand_bloom_uv(view,src,dst,2,1);
+        for (int i=0;i<4;i++) {
+            assert(dst[2*i+1][0]==(i&1)*640);
+            assert(dst[2*i+1][1]==(i>>1)*480);
+            assert(dst[2*i][0]==0 && dst[2*i][1]==0);
+        }
+        dst[7][1]=123;
+        expand_bloom_uv(0,src,dst,2,1);
+        assert(dst[7][1]==123);
+        src[1][0]+=1;
+        expand_bloom_uv(view,src,dst,2,1);
+        assert(dst[7][1]==123);
+    }
+}
+""")
+    subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
+    subprocess.run([exe],check=True)
+    print("Bloom sampling passed for all six online views and unrelated draws")

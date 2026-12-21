@@ -1246,6 +1246,30 @@ int nv2a_gpu_program_ok(void)
  * (the window's shape, from what the presenters report; before the first frame the monitor's). Shapes at or under 16:9 mean
  * off (a taller window never narrows the view); the widest is 32:9. */
 volatile LONG g_netplay_view;
+
+/* Read from the guest attributes, never from write-combined GPU memory.
+ * Match all four corners, including the two-pixel split dividers. */
+static void expand_bloom_uv(long view, const float (*src)[4], float (*dst)[4],
+                            unsigned stride, unsigned attr)
+{
+    if (view != 1 && view != 2 && (view < 5 || view > 8)) return;
+    int right = view == 6 || view == 8;
+    int bottom = view == 2 || view >= 7;
+    float x0 = right ? 321.f : 0.f, x1 = view <= 2 || right ? 640.f : 319.f;
+    float y0 = bottom ? 241.f : 0.f, y1 = bottom ? 480.f : 239.f;
+    unsigned corners = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const float *uv = src[i * stride + attr];
+        if ((uv[0] != x0 && uv[0] != x1) || (uv[1] != y0 && uv[1] != y1)) return;
+        corners |= 1u << ((uv[0] == x1) + 2 * (uv[1] == y1));
+    }
+    if (corners != 15) return;
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned n = i * stride + attr;
+        dst[n][0] = src[n][0] == x1 ? 640.f : 0.f;
+        dst[n][1] = src[n][1] == y1 ? 480.f : 0.f;
+    }
+}
 static float s_wide_fixed = -1.0f;                  /* -1 not read, 0 none, > 0 fixed */
 static int s_wide_auto;
 static volatile float s_client_asp;                 /* the window's client shape, as the presenters last saw it */
@@ -2619,7 +2643,19 @@ static void draw_common(const Nv2aGpuState *st, const Nv2aGpuVertex *v,
                                            s_vin_pos ? D3D11_MAP_WRITE_NO_OVERWRITE
                                                      : D3D11_MAP_WRITE_DISCARD, 0, &m)))
             return;
-        memcpy((uint8_t *)m.pData + s_vin_pos, pg->vin, bytes);
+        uint8_t *upload = (uint8_t *)m.pData + s_vin_pos;
+        memcpy(upload, pg->vin, bytes);
+        /* Bloom first downsamples a player's rectangle into a 256-square
+         * target. The local scene already occupies the entire source.
+         * Patch only that copy, before the subsequent blur passes. */
+        if (local && nverts == 4 && st->clip_w == 256 && st->clip_h == 256 &&
+            st->tex[0].from_surface && !st->tex[0].normalized &&
+            st->tex[0].surf_w == 640 && st->tex[0].surf_h == 480) {
+            for (unsigned j = 0; j < pg->nused; ++j) {
+                if (j == pg->slot[0]) continue;
+                expand_bloom_uv(local, pg->vin, (float (*)[4])upload, pg->nused, j);
+            }
+        }
         ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vin, 0);
         PROF_MARK(1);
         first = 0;

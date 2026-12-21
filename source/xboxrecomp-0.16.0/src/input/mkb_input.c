@@ -109,14 +109,14 @@ static unsigned short s_bind[MKC_COUNT][4] = {
  * keys uses only those in a menu, and a key bound here does nothing else
  * there -- a left click selects in a menu without also firing (RT). */
 static unsigned short s_bind_menu[MKC_COUNT][4] = {
-    /* a     */ { MKB_MOUSE1 },        /* left click selects */
-    /* b     */ { MKB_MOUSE1 + 1 },    /* right click goes back */
+    /* a     */ { MKB_MOUSE1, VK_RETURN, 'R' },
+    /* b     */ { MKB_MOUSE1 + 1, VK_BACK, '3' },
 };
 /* Some titles leave their normal menu flag off during network setup.
  * Reserve directions while keeping existing confirm/back bindings. */
 volatile LONG g_network_menu_input;
 static int mkb_in_menu(void);
-static uint32_t s_menu_flag;        /* 0: no menu detection */
+static uint32_t s_menu_flag = 0x378964u; /* USA front end and pause, overridable in mkb.ini */        /* 0: no menu detection */
 static int      s_menu_value = 1;
 /* In a menu the mouse moves the highlight: this many counts per step
  * (mkb.ini menu_mouse; 0 leaves the mouse as the stick there too). */

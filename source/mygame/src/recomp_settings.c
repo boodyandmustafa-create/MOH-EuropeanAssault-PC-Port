@@ -186,8 +186,8 @@ void mkb_set_icon_style(int style);
 #define RS_MAXLIST 12
 static int  s_fps_list[RS_MAXLIST] = { 30, 60, 90, 120, 144, 240 };
 static int  s_fps_n = 6;
-static char s_res_list[RS_MAXLIST][16] = { "Default", "1280x720", "1920x1080", "2560x1440", "3840x2160" };
-static int  s_res_n = 5;
+static char s_res_list[RS_MAXLIST][16] = { "Default", "1280x720", "1280x800", "1920x1080", "2560x1440", "3840x2160" };
+static int  s_res_n = 6;
 static int  s_fps = 60, s_res = 0, s_full = 0;            /* chosen */
 static int  s_split = 0, s_split_run = 0;                  /* split-screen pads: chosen / as this run started */
 static int  s_fps_run, s_res_run, s_full_run;             /* as this run started */
