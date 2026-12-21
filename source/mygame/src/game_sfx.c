@@ -337,7 +337,7 @@ void game_pain_event(uint32_t victim, int death)
 /* quieter the farther the soldier is; 0.6 when a position cannot be read */
 static float pain_gain(uint32_t victim)
 {
-    uint32_t pc = game_pc_get();
+    uint32_t pc = lan_local_actor(game_pc_get());
     float a[3], b[3], d, g;
     int i;
 
@@ -349,6 +349,7 @@ static float pain_gain(uint32_t victim)
             return 0.6f;
     }
     d = sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+    if (g_lan_listener && d >= 45.f) return 0.f;
     g = 1.15f - d / 45.0f;
     return g < 0.12f ? 0.12f : g > 1.0f ? 1.0f : g;
 }
@@ -364,6 +365,12 @@ static void hp_update(uint32_t pc, int *dropped)
     *dropped = 0;
     if (pc < 0x80000000u || !dm_rdf(pc + 0x3B0u, &hp) || !(hp > -1000.0f) || !(hp < 100000.0f))
         return;
+    if (g_lan_listener && s_hp_pc && s_hp_prev <= 0.f && hp > 0.f) {
+        extern void recomp_screenfx_respawn(void);
+        extern void nv2a_gpu_weapon_clean(void);
+        recomp_screenfx_respawn();
+        nv2a_gpu_weapon_clean();
+    }
     if (pc != s_hp_pc) {
         s_hp_pc = pc;
         s_peak = s_hp_prev = hp;
@@ -382,7 +389,7 @@ static void hp_update(uint32_t pc, int *dropped)
 void game_pain_poll(void)
 {
     static DWORD last_play, last_player;
-    uint32_t pc = game_pc_get();
+    uint32_t pc = lan_local_actor(game_pc_get());
     DWORD now = GetTickCount();
     int i, dropped, up;
     float vol;

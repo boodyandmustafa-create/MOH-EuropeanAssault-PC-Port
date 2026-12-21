@@ -11,8 +11,10 @@
 #include "input/xinput_xbox.h"
 #include "lan_party.h"
 #include "lan_motion.h"
+#include <enet/enet.h>
 static LanMotion prediction[4];
 
+extern volatile LONG g_network_menu_input;
 extern DWORD (*xbox_network_input)(DWORD, XBOX_INPUT_STATE *);
 extern DWORD xbox_InputPollLocal(DWORD, XBOX_INPUT_STATE *);
 int netplay_active;
@@ -348,6 +350,9 @@ void netplay_screen(const char *name)
         if (best) notice(best<0 ? "Map vote tied" : maps[best]);
     }
     stage=next;
+    /* The USA game reports gameplay during Create Game. In that mode
+     * Right can issue a squad order and Up can prime a grenade. */
+    InterlockedExchange(&g_network_menu_input, next==SETTINGS || next==LOBBY);
     if (next==LOBBY) {
         recall_key=selecting=0;
         direction=selection_len=0;
@@ -507,16 +512,19 @@ static char sendbuf[PACKET], recvbuf[PACKET], latest[PACKET];
 static unsigned tx,rx;
 static uint32_t last_sequence;
 static int have_latest;
-/* Direct sessions reuse the TCP endpoints on UDP. Authenticate the source
- * with a per-session nonce exchanged over TCP before the first round. */
-static SOCKET motion=INVALID_SOCKET;
+/* Direct matches retain TCP for lobby, lifecycle and corrections. ENet
+ * sequences disposable snapshots independently of that ordered stream. */
+static ENetHost *motion;
+static ENetPeer *motion_peer;
+static ENetAddress motion_address;
 static unsigned char local_nonce[16], remote_nonce[16];
 static DWORD last_udp, last_sync;
 static int udp_live;
 static void close_motion(void)
 {
-    if (motion!=INVALID_SOCKET) closesocket(motion);
-    motion=INVALID_SOCKET;
+    if (motion) enet_host_destroy(motion);
+    motion=NULL;
+    motion_peer=NULL;
     last_udp=last_sync=udp_live=0;
     memset(local_nonce,0,sizeof local_nonce);
 }
@@ -525,17 +533,55 @@ static void open_motion(void)
 {
     struct sockaddr_in local={0}, remote={0};
     int size=sizeof local;
-    u_long on=1;
     close_motion();
-    if (party || getenv("MOHEA_TCP_ONLY") || getenv("MOHEA_RELAY")) return;
+    if (party || getenv("MOHEA_TCP_ONLY") || getenv("MOHEA_RELAY") || !lan_enet_init()) return;
     if (getsockname(peer,(struct sockaddr*)&local,&size) ||
-        getpeername(peer,(struct sockaddr*)&remote,&size)) return;
-    motion=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
-    if (motion==INVALID_SOCKET || bind(motion,(struct sockaddr*)&local,sizeof local) ||
-        connect(motion,(struct sockaddr*)&remote,sizeof remote) ||
-        ioctlsocket(motion,FIONBIO,&on) ||
-        BCryptGenRandom(NULL,local_nonce,sizeof local_nonce,BCRYPT_USE_SYSTEM_PREFERRED_RNG))
-        close_motion();
+        getpeername(peer,(struct sockaddr*)&remote,&size) ||
+        BCryptGenRandom(NULL,local_nonce,sizeof local_nonce,BCRYPT_USE_SYSTEM_PREFERRED_RNG)) return;
+    ENetAddress bind_to={local.sin_addr.s_addr,slot ? 0 : ntohs(local.sin_port)};
+    motion_address.host=remote.sin_addr.s_addr;
+    motion_address.port=ntohs(remote.sin_port);
+    motion=enet_host_create(&bind_to,1,1,0,0);
+    if (motion) {
+        motion->maximumPacketSize=PACKET;
+        motion->maximumWaitingData=64*PACKET;
+    }
+}
+
+static void send_motion(const char *out)
+{
+    if (!motion_peer && slot) {
+        enet_uint32 token;
+        memcpy(&token,remote_nonce,sizeof token);
+        motion_peer=enet_host_connect(motion,&motion_address,1,token);
+    }
+    if (motion_peer && motion_peer->state==ENET_PEER_STATE_CONNECTED) {
+        ENetPacket *p=enet_packet_create(out,PACKET,0);
+        if (p && enet_peer_send(motion_peer,0,p)) enet_packet_destroy(p);
+    }
+    enet_host_flush(motion);
+}
+static int read_motion(char *data)
+{
+    ENetEvent event;
+    while (enet_host_service(motion,&event,0)>0) {
+        if (event.type==ENET_EVENT_TYPE_CONNECT) {
+            enet_uint32 token;
+            memcpy(&token,local_nonce,sizeof token);
+            if (!slot && (event.peer->address.host!=motion_address.host || event.data!=token))
+                enet_peer_disconnect_now(event.peer,0);
+            else motion_peer=event.peer;
+        } else if (event.type==ENET_EVENT_TYPE_DISCONNECT) {
+            motion_peer=NULL;
+            udp_live=0;
+        } else if (event.type==ENET_EVENT_TYPE_RECEIVE) {
+            int ok=event.peer==motion_peer && event.packet->dataLength==PACKET;
+            if (ok) memcpy(data,event.packet->data,PACKET);
+            enet_packet_destroy(event.packet);
+            return ok ? PACKET : 0;
+        }
+    }
+    return -1;
 }
 
 static uint32_t packet_id(const char *buf)
@@ -551,7 +597,7 @@ static void party_goodbye(void)
         PartyInput bye={0};
         bye.control.action=3;
         bye.control.step=tick+1;
-        send(peer,(char*)&bye,sizeof bye,0);
+        lan_write(peer,&bye,sizeof bye);
     }
 }
 
@@ -561,7 +607,7 @@ static void detach(const char *reason)
     party_goodbye();
     close_motion();
     if (peer!=INVALID_SOCKET) {
-        closesocket(peer);
+        lan_close(peer);
         peer=INVALID_SOCKET;
     }
     WSACleanup();
@@ -571,6 +617,7 @@ static void detach(const char *reason)
     netplay_transition=0;
     netplay_leaving=netplay_notice && async_match && stage==ROUND && netplay_view;
     leave_age=0;
+    InterlockedExchange(&g_network_menu_input,0);
     netplay_active=netplay_view=netplay_player=0;
     xbox_network_input=NULL;
     count=0;
@@ -638,18 +685,18 @@ static int exchange(char *out,char *in)
     memcpy(out+100,&now,4);
     memcpy(out+104,&remote_stamp,4);
     memcpy(out+112,local_nonce,16);
-    out[128]=motion!=INVALID_SOCKET;
+    out[128]=motion ? 2 : 0;
     out[129]=(char)vote;
     if (!async_match) {
         if (!exact(out,PACKET,1) || !exact(in,PACKET,0) || !receive_packet(in)) return 0;
-        if (!in[128]) close_motion();
+        if (in[128]!=2) close_motion();
         memcpy(remote_nonce,in+112,16);
         return 1;
     }
     /* Lifecycle markers only travel on the ordered channel. Keep sending
      * TCP until bidirectional UDP is confirmed, and resume it on loss. */
     out[130]=udp_live && now-last_udp<300;
-    if (motion!=INVALID_SOCKET && !out[108]) send(motion,out,PACKET,0);
+    if (motion && !out[108]) send_motion(out);
     int reliable=out[108] || !out[130] || !latest[130] || now-last_sync>=120 ||
         memcmp(sendbuf+SCORE_OFFSET,out+SCORE_OFFSET,sizeof(LanScores)) ||
         memcmp(sendbuf+109,out+109,3) || sendbuf[129]!=out[129] ||
@@ -685,14 +732,14 @@ static int exchange(char *out,char *in)
         fresh=have_latest=1;
         if (latest[108]) break;
     }
-    if (motion!=INVALID_SOCKET && !latest[108] && !out[108]) {
+    if (motion && !latest[108] && !out[108]) {
         char packet[PACKET];
         for (unsigned j=0;j<64;j++) {
-            n=recv(motion,packet,PACKET,0);
+            n=read_motion(packet);
             if (n<0) break;
             if (n!=PACKET || packet[108] || packet[99]!=ROUND ||
                 memcmp(packet+112,remote_nonce,16)) continue;
-            if (!udp_live) fprintf(stderr,"[NET] UDP gameplay connected\n");
+            if (!udp_live) fprintf(stderr,"[NET] ENet UDP gameplay connected\n");
             udp_live=1;
             last_udp=GetTickCount();
             if (packet_id(packet)<=last_sequence || !receive_packet(packet)) continue;
@@ -755,7 +802,7 @@ static void shutdown_net(void)
 {
     party_goodbye();
     close_motion();
-    if (peer != INVALID_SOCKET) { closesocket(peer); peer=INVALID_SOCKET; WSACleanup(); }
+    if (peer != INVALID_SOCKET) { lan_close(peer); peer=INVALID_SOCKET; WSACleanup(); }
 }
 
 static DWORD read_pad(DWORD port, XBOX_INPUT_STATE *state)
@@ -771,15 +818,16 @@ static void activate_peer(void)
 {
     DWORD timeout = 30000;
     int yes = 1;
-    if (setsockopt(peer, IPPROTO_TCP, TCP_NODELAY, (char *)&yes, sizeof yes) ||
+    if (!lan_is_enet(peer) && (setsockopt(peer, IPPROTO_TCP, TCP_NODELAY, (char *)&yes, sizeof yes) ||
         setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, (char *)&timeout, sizeof timeout) ||
-        setsockopt(peer, SOL_SOCKET, SO_SNDTIMEO, (char *)&timeout, sizeof timeout))
+        setsockopt(peer, SOL_SOCKET, SO_SNDTIMEO, (char *)&timeout, sizeof timeout)))
         fail("socket options");
     if (party) {
         int size=sizeof party_endpoint;
-        if (getpeername(peer,(struct sockaddr*)&party_endpoint,&size))
+        if (lan_is_enet(peer) ? !lan_endpoint(peer,&party_endpoint) : getpeername(peer,(struct sockaddr*)&party_endpoint,&size))
             memset(&party_endpoint,0,sizeof party_endpoint);
     }
+    if (lan_is_enet(peer)) lan_timeout(peer,30000);
     open_motion();
     netplay_leaving=0;
     connected_mask=stalled=0;
@@ -791,6 +839,7 @@ static void activate_peer(void)
     last_rx=GetTickCount();
     remote_stamp=ping_ms=mismatches=corrections=count=0;
     have_latest=async_match=had_round=start_match=local_paused=0;
+    InterlockedExchange(&g_network_menu_input,0);
     stage=OTHER;
     memset(prediction,0,sizeof prediction);
     leave_requested=host_action=netplay_transition=show_score=0;
@@ -866,11 +915,20 @@ void netplay_start(void)
         if (peer == INVALID_SOCKET) fail("accept");
     } else {
         if (InetPtonA(AF_INET, mode, &addr.sin_addr) != 1) fail("expected host or IPv4 address");
-        if (connect(peer, (struct sockaddr *)&addr, sizeof addr)) fail("connect");
+        if (party && !simulation) {
+            SOCKET udp=lan_dial(&addr);
+            if (udp!=INVALID_SOCKET && lan_connected(udp,2500)==1) {
+                closesocket(peer);
+                peer=udp;
+                fprintf(stderr,"[NET] Connected via ENet UDP %d\n",PARTY_PORT+1);
+            } else lan_close(udp);
+        }
+        if (!lan_is_enet(peer) && connect(peer, (struct sockaddr *)&addr, sizeof addr)) fail("connect");
     }
     if (party) {
         int ms=simulation ? 0 : 120000;
-        setsockopt(peer,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+        if (lan_is_enet(peer)) lan_timeout(peer,ms);
+        else setsockopt(peer,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
         netplay_name(local_name);
         char secret[128]={0};
         const char *password=getenv("MOHEA_PASSWORD");
@@ -902,18 +960,18 @@ void netplay_start(void)
 static int party_exchange(PartyInput *out,PartyStep *all)
 {
 #ifdef LAN_TEST_LOOPBACK
-    if (getenv("TEST_RECONNECT") && slot==1 && tick==60) shutdown(peer,SD_BOTH);
+    if (getenv("TEST_RECONNECT") && slot==1 && tick==60) { if (lan_is_enet(peer)) lan_close(peer); else shutdown(peer,SD_BOTH); }
 #endif
     if (party_io(peer,out,sizeof *out,1)) {
 #ifdef LAN_TEST_LOOPBACK
-        if (getenv("TEST_RECONNECT") && slot==2 && tick==110) shutdown(peer,SD_BOTH);
+        if (getenv("TEST_RECONNECT") && slot==2 && tick==110) { if (lan_is_enet(peer)) lan_close(peer); else shutdown(peer,SD_BOTH); }
 #endif
         if (party_io(peer,all,sizeof *all,0)) return 1;
     }
     if (!party_endpoint.sin_port) return 0;
     if (simulation) return 0;
     notice("Connection lost. Reconnecting...");
-    closesocket(peer);
+    lan_close(peer);
     peer=INVALID_SOCKET;
     SOCKET s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
     if (s==INVALID_SOCKET) return 0;

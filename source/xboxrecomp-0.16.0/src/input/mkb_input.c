@@ -112,6 +112,10 @@ static unsigned short s_bind_menu[MKC_COUNT][4] = {
     /* a     */ { MKB_MOUSE1 },        /* left click selects */
     /* b     */ { MKB_MOUSE1 + 1 },    /* right click goes back */
 };
+/* Some titles leave their normal menu flag off during network setup.
+ * Reserve directions while keeping existing confirm/back bindings. */
+volatile LONG g_network_menu_input;
+static int mkb_in_menu(void);
 static uint32_t s_menu_flag;        /* 0: no menu detection */
 static int      s_menu_value = 1;
 /* In a menu the mouse moves the highlight: this many counts per step
@@ -2527,9 +2531,7 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
     /* ---- a menu up (mkb.ini menu_flag) or play ---- */
     {
         static int was_menu = -1;
-        in_menu = s_menu_flag
-            && *(const volatile uint8_t *)((uintptr_t)g_xbox_mem_offset + s_menu_flag)
-               == (uint8_t)s_menu_value;
+        in_menu = mkb_in_menu();
         if (in_menu != was_menu) {
             was_menu = in_menu;
             s_menu_on_tick = GetTickCount();
@@ -2706,7 +2708,7 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
             unsigned code = keys[j];
             if (in_menu && keys == s_bind[i] && mkb_menu_key(code))
                 continue;                   /* that key belongs to the menu */
-            if (in_menu && (code == VK_UP || code == VK_DOWN || code == VK_LEFT || code == VK_RIGHT)
+            if ((in_menu || g_network_menu_input) && (code == VK_UP || code == VK_DOWN || code == VK_LEFT || code == VK_RIGHT)
                 && i != MKC_UP && i != MKC_DOWN && i != MKC_LEFT && i != MKC_RIGHT)
                 continue;                   /* an arrow is only the D-pad in a menu */
             if (code < 0x100)
@@ -2726,7 +2728,7 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
             static int gm_prev, gm_tries;
             static unsigned gm_want;            /* the weapon object to bring back */
             DWORD now = GetTickCount();
-            if (!mkb_gren_macro_get() || in_menu) {
+            if (!mkb_gren_macro_get() || in_menu || g_network_menu_input) {
                 gm_state = 0;
                 gm_prev = 0;
             } else {
@@ -2815,7 +2817,7 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
     /* The arrows always move in a menu, whatever the in-game keys are (the D-pad right is no
      * longer bound to a key: the right arrow is the in-game Position squad). Nothing else about
      * the menu keyboard changed. */
-    if (in_menu) {
+    if (in_menu || g_network_menu_input) {
         if (MK_VK(VK_UP))     b |= XBOX_GAMEPAD_DPAD_UP;
         if (MK_VK(VK_DOWN))   b |= XBOX_GAMEPAD_DPAD_DOWN;
         if (MK_VK(VK_LEFT))   b |= XBOX_GAMEPAD_DPAD_LEFT;
@@ -3268,7 +3270,7 @@ void mkb_pad_translate(XBOX_INPUT_STATE *st)
 
     if (!st || !mkb_enabled() || !s_thread_up)
         return;
-    if (mkb_in_menu()) {
+    if (g_network_menu_input || mkb_in_menu()) {
         s_pad_l3 = 0;
         prev_sprint = 0;
         return;
@@ -3483,7 +3485,7 @@ void mkb_icons_poll(void)
     for (ic = 0; ic < IC_COUNT; ic++) {
         int mkc = k_mkc[ic], a;
         v.pad[ic] = -1;
-        if (in_menu) {
+        if (in_menu || g_network_menu_input) {
             v.pad[ic] = (signed char)ic;                     /* a menu reads the pad as it is */
         } else {
             for (a = 0; a < MKB_ACT_COUNT; a++)
@@ -3501,7 +3503,7 @@ void mkb_icons_poll(void)
                 unsigned code = keys[j];
                 if (in_menu && keys == s_bind[mkc] && mkb_menu_key(code))
                     continue;
-                if (in_menu && (code == VK_UP || code == VK_DOWN || code == VK_LEFT || code == VK_RIGHT)
+                if ((in_menu || g_network_menu_input) && (code == VK_UP || code == VK_DOWN || code == VK_LEFT || code == VK_RIGHT)
                     && mkc != MKC_UP && mkc != MKC_DOWN && mkc != MKC_LEFT && mkc != MKC_RIGHT)
                     continue;
                 if (code < 0x100) { key = code; break; }

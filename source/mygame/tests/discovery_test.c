@@ -9,13 +9,13 @@ static int attached;
 int netplay_attach_party(SOCKET s,const PartyRoster *r) {
     if (r->count!=4 || r->seat>3) return 0;
     attached=netplay_active=1;
-    closesocket(s); WSACleanup();
+    lan_close(s); WSACleanup();
     return 1;
 }
 
 void netplay_name(char *s) { strcpy(s,"TestPlayer"); }
 void netplay_remote_name(const char *s) { if (!strcmp(s,"TestPlayer")) attached=1; }
-void netplay_attach(SOCKET s,int host) { netplay_active=1; closesocket(s); WSACleanup(); }
+void netplay_attach(SOCKET s,int host) { netplay_active=1; lan_close(s); WSACleanup(); }
 const char *netplay_label(const char *s) { return NULL; }
 int netplay_key(unsigned key) { return 0; }
 int net_menu_command(const char *);
@@ -25,6 +25,43 @@ int net_address_key(unsigned);
 
 int main(int argc,char **argv)
 {
+    if (argc==2 && !strcmp(argv[1],"refused")) {
+        net_menu_command("LANOnline");
+        net_menu_command("LANDedicated");
+        net_menu_command("LANServerJoin");
+        net_menu_command("LANStartServerJoin");
+        for (int i=0;i<1600;i++) {
+            net_menu_frame();
+            if (strstr(net_menu_value("LANStatus"),"Refused (10061)")) return 0;
+            Sleep(10);
+        }
+        puts(net_menu_value("LANStatus"));
+        return 10;
+    }
+    if (argc==2 && !strcmp(argv[1],"manual")) {
+        net_menu_command("LANOnline");
+        net_menu_command("LANDedicated");
+        net_menu_command("LANServerJoin");
+        const char *ip="127.0.0.2";
+        for (const char *c=ip;*c;c++) net_address_key(*c=='.'?VK_OEM_PERIOD:*c);
+        net_menu_frame();
+        net_menu_command("LANEditServerJoin");
+        net_menu_command("LANSaveServerJoin");
+        for (int i=0;i<2;i++) {
+            if (i) net_address_key(VK_F5);
+            for (int j=0;j<140;j++) {
+                net_menu_frame();
+                if (strcmp(net_menu_value("LANAddress"),ip)) return 11;
+                Sleep(10);
+            }
+            net_address_key(VK_LEFT);
+            net_menu_frame();
+            if (strcmp(net_menu_value("LANAddress"),"127.0.0.1")) return 12;
+            for (const char *c=ip;*c;c++) net_address_key(*c=='.'?VK_OEM_PERIOD:*c);
+            net_menu_frame();
+        }
+        return 0;
+    }
     int host=argc>1 && !strcmp(argv[1],"host"), found=0;
     int launch=argc>1 && !strcmp(argv[1],"launch");
     int server=launch || (argc>1 && !strcmp(argv[1],"server"));

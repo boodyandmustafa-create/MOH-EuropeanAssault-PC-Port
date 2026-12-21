@@ -1,5 +1,6 @@
 #pragma once
 #include "lan_auth.h"
+#include "lan_enet.h"
 #include "lan_scores.h"
 #define PARTY_PORT (LAN_PORT+2)
 #define SIM_PORT (PARTY_PORT+2)
@@ -51,7 +52,7 @@ static int party_io(SOCKET s,void *buf,int bytes,int writing)
 {
     char *p=buf;
     while (bytes>0) {
-        int n=writing ? send(s,p,bytes,0) : recv(s,p,bytes,0);
+        int n=writing ? lan_write(s,p,bytes) : lan_read(s,p,bytes,INFINITE);
         if (n<=0) return 0;
         p+=n;
         bytes-=n;

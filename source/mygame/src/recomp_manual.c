@@ -1052,6 +1052,7 @@ static void tp_cfg(void)
  * faces the way you look; RECOMP_GHOST_K=0..3 starts there). */
 typedef struct { int on; uint32_t frame; float pos[3]; float yaw; int yawk; float speed; float eyeh; int cycle; float eye[3]; int fp; float back; } NvGhost;
 extern NvGhost g_nv_ghost;
+extern uint32_t lan_local_actor(uint32_t fallback);
 extern uint32_t game_pc_get(void);
 static int s_gh_on = -1;
 
@@ -3836,7 +3837,7 @@ void game_fx_placed(uint32_t emitter)
     now = GetTickCount();
     if (now - last < 1500)
         return;
-    cam = *(const uint32_t *)(mem + 0x3E8D08u);
+    cam = lan_local_actor(*(const uint32_t *)(mem + 0x3E8D08u));
     if (!FXP_OK(cam))
         return;
     dx = *(const float *)(mem + emitter + 0xA0) - *(const float *)(mem + cam + 0x90);
@@ -4033,7 +4034,7 @@ void game_rain_poll(void)
         was = 0;
         return;
     }
-    cam = *(const uint32_t *)(mem + 0x3E8D08u);
+    cam = lan_local_actor(*(const uint32_t *)(mem + 0x3E8D08u));
     for (i = 0; i < WX_MAX; i++) {
         uint32_t em = s_wx[i].em, def;
         if (!em)

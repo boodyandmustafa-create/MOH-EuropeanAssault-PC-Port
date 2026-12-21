@@ -2560,6 +2560,21 @@ static void draw_common(const Nv2aGpuState *st, const Nv2aGpuVertex *v,
             st=&expanded;
         }
     }
+    /* The death fade replays a split-sized framebuffer over the already
+     * expanded scene. Skip that feedback quad only. The regular scene
+     * resolve is a strip ending at (width,height), not (0,height). */
+    if (camera && pg && nverts==4 && st->tex[0].from_surface &&
+        pg->slot[0]<pg->nused && pg->hud_k==0.f) {
+        const float *a=pg->vin[pg->slot[0]];
+        const float *b=pg->vin[pg->nused+pg->slot[0]];
+        const float *c=pg->vin[2*pg->nused+pg->slot[0]];
+        const float *d=pg->vin[3*pg->nused+pg->slot[0]];
+        float left=(float)st->clip_x, top=(float)st->clip_y;
+        float right=left+st->clip_w, bottom=top+st->clip_h;
+        if (a[0]==left && a[1]==top && b[0]==right && b[1]==top &&
+            c[0]==right && c[1]==bottom && d[0]==left && d[1]==bottom)
+            return;
+    }
     s = surf_get(&st->color);
     if (!s)
         return;

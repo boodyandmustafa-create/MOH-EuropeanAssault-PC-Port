@@ -228,6 +228,17 @@ static uint64_t patch_tick(int n)
  * (scratchpad hitch.py finds it by name in the PDB). */
 volatile uint32_t g_game_frames;
 
+volatile LONG g_lan_listener;
+
+/* Only for local presentation. The game rotates actor order in four-seat matches. */
+uint32_t lan_local_actor(uint32_t fallback)
+{
+    unsigned i=(unsigned)g_lan_listener-1u;
+    if (i>=4 || i>=MEM32(0x3E8D54)) return fallback;
+    uint32_t actor=MEM32(0x3E8D08+4*i);
+    return actor>=0x80000000u && actor<0x84000000u ? actor : fallback;
+}
+
 void game_patch_000137C0(void)
 {
     static uint64_t last_tick;
@@ -315,6 +326,7 @@ void game_patch_000137C0(void)
     } else if (g_netplay_view) {
         InterlockedExchange(&g_netplay_view, 0);
     }
+    if (!g_netplay_view) g_lan_listener=0;
     g_game_frames++;
     {
         extern void game_sampler_note_thread(void);
@@ -1714,7 +1726,7 @@ static void emitter_reap(void)
              * nearest, so stop the FARTHEST first (only those beyond RECOMP_SOUND_RESCUE_FAR, default 40 units) and leave the
              * ambient/dialogue stand-ins near the player alone. The oldest-first passes below take whatever is still needed. */
             static float far_min = -1.0f;
-            uint32_t cam = MEM32(0x3E8D08);
+            uint32_t cam = lan_local_actor(MEM32(0x3E8D08));
             if (far_min < 0.0f) {
                 const char *e = getenv("RECOMP_SOUND_RESCUE_FAR");
                 far_min = (e && atof(e) > 0.0) ? (float)atof(e) : 40.0f;
@@ -4928,7 +4940,7 @@ void game_screen_blood(float hx, float hy, float hz)
     static int inited;
     static float range = 3.0f;
     static int logged;
-    uint32_t cam = MEM32(0x3E8D08);
+    uint32_t cam = lan_local_actor(MEM32(0x3E8D08));
     float cx, cy, cz, dx, dy, dz, d;
     if (!inited) {
         const char *e = getenv("RECOMP_SCREENFX_DIST");

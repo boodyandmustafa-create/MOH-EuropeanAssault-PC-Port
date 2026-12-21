@@ -1,13 +1,31 @@
 from pathlib import Path
-import os, subprocess, tempfile, time
+import socket, os, subprocess, tempfile, time
 root = Path(__file__).resolve().parents[1]
+vendor=root/"vendor/enet"
+transport=["-I",vendor/"include",root/"src/lan_enet.c",*sorted(vendor.glob("*.c")),"-lwinmm"]
+def wait_lobby():
+    # A departing client can leave a seat reserved for reconnection.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.settimeout(.2)
+        end=time.monotonic()+12
+        while time.monotonic()<end:
+            probe.sendto(b"MOHEA10?test", ("127.0.0.1",37963))
+            try:
+                reply=probe.recv(64)
+                if len(reply)==36 and reply[:12]==b"MOHEA10!test" and not reply[32]:
+                    return
+            except (socket.timeout, ConnectionResetError):
+                pass
+            time.sleep(.05)
+        raise RuntimeError("Dedicated lobby did not reopen")
+
 with tempfile.TemporaryDirectory() as tmp:
     motion=Path(tmp)/"motion.exe"
     subprocess.run(["gcc","-std=c11","-I",root/"src",root/"tests/motion_test.c","-o",motion],check=True)
     subprocess.run([motion],check=True)
     exe = Path(tmp) / "peer.exe"
     subprocess.run(["gcc", "-std=c11", "-DLAN_TEST_LOOPBACK", "-I",root/"src","-I", root.parent/"xboxrecomp-0.16.0/src",
-                    root/"src/netplay.c", root/"tests/netplay_test.c", "-lws2_32","-lbcrypt", "-o", exe], check=True)
+                    root/"src/netplay.c", root/"tests/netplay_test.c", *transport,"-lws2_32","-lbcrypt", "-o", exe], check=True)
     def launch(mode, test):
         env=dict(os.environ, MOHEA_NET=mode, MOHEA_WINDOWED="0")
         for flag in ("TEST_DESYNC", "TEST_ASYNC", "TEST_LOBBY"):
@@ -33,8 +51,9 @@ with tempfile.TemporaryDirectory() as tmp:
 
     browser = Path(tmp) / "browser.exe"
     subprocess.run(["gcc", "-std=c11", "-DLAN_TEST_LOOPBACK","-DLAN_PORT=37966","-I",root/"src", root/"src/net_menu.c", root/"tests/discovery_test.c",
-                    "-lws2_32","-lbcrypt", "-o", browser], check=True)
+                    *transport,"-lws2_32","-lbcrypt", "-o", browser], check=True)
     os.environ.update(MOHEA_PASSWORD="LAN test", MOHEA_SERVER_NAME="TestPlayer")
+    subprocess.run([browser,"refused"],cwd=tmp,timeout=18,check=True)
     with subprocess.Popen([browser, "host"]) as host:
         time.sleep(.3)
         subprocess.run([browser], timeout=12, check=True)
@@ -43,7 +62,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     server = Path(tmp) / "lan_server.exe"
     subprocess.run(["gcc","-std=c11","-DLAN_TEST_LOOPBACK",root/"src/lan_server.c",
-                    "-lws2_32","-lbcrypt","-o",server],check=True)
+                    *transport,"-lws2_32","-lbcrypt","-o",server],check=True)
     config=Path(tmp)/"server.ini"
     config.write_text("[Server]\nName=TestPlayer\nPlayers=4\nPassword=LAN test\n")
     proc=subprocess.Popen([server,config],stdin=subprocess.PIPE)
@@ -59,17 +78,23 @@ with tempfile.TemporaryDirectory() as tmp:
         codes=[client.wait(15) for client in clients]
         if any(codes):
             raise RuntimeError(f"Four-player session failed {codes}")
+        wait_lobby()
         # Disconnect the leader during gameplay. All remaining seats
         # must observe the next player's authoritative snapshot.
         for i in range(4):
-            clients.append(subprocess.Popen([exe],env=dict(env,TEST_MIGRATE="1")))
+            mixed=dict(env,TEST_MIGRATE="1")
+            if i==2:
+                mixed["MOHEA_TCP_ONLY"]="1"
+            clients.append(subprocess.Popen([exe],env=mixed))
         codes=[client.wait(15) for client in clients[-4:]]
         if any(codes):
             raise RuntimeError(f"Leader handoff failed {codes}")
         subprocess.run(["gcc","-std=c11","-DLAN_TEST_LOOPBACK","-I",root/"src",
                         root/"src/net_menu.c",root/"tests/discovery_test.c",
-                        "-lws2_32","-lbcrypt","-o",browser],check=True)
+                        *transport,"-lws2_32","-lbcrypt","-o",browser],check=True)
         (Path(tmp)/"online.ini").write_text("[Dedicated]\nDirectory=localhost\n")
+        wait_lobby()
+        subprocess.run([browser,"manual"],cwd=tmp,timeout=10,check=True)
         for i in range(4):
             clients.append(subprocess.Popen([browser,"server"],cwd=tmp))
         codes=[client.wait(15) for client in clients[-4:]]
@@ -87,6 +112,7 @@ with tempfile.TemporaryDirectory() as tmp:
         codes=[client.wait(15) for client in clients[-5:]]
         if any(codes):
             raise RuntimeError(f"Simulation authority failed {codes}")
+        wait_lobby()
         # The worker has no player seat. Losing seat zero must not stop it.
         for i in range(5):
             role="simulation" if not i else "server:127.0.0.1"

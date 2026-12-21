@@ -8,6 +8,7 @@ static void check_board(const char *text) { if (text && strstr(text,"PLAYER") &&
 #include <stdlib.h>
 #include "input/xinput_xbox.h"
 
+volatile LONG g_network_menu_input;
 DWORD (*xbox_network_input)(DWORD, XBOX_INPUT_STATE *);
 extern int netplay_view;
 void netplay_start(void);
@@ -55,7 +56,10 @@ int main(void)
         int independent=getenv("TEST_WORKER")!=NULL;
         int worker=independent && !strcmp(getenv("MOHEA_NET"),"simulation");
         if (netplay_seats!=4 || player>=4) return 20;
+        netplay_screen("mp_creategame");
+        if (!g_network_menu_input) return 21;
         netplay_screen("mp_rounddescription");
+        if (g_network_menu_input) return 22;
         netplay_board=check_board;
         for (frame=1;frame<=180;frame++) {
             if (frame==12) netplay_key(VK_TAB);
@@ -111,7 +115,10 @@ int main(void)
         return 0;
     }
     if (getenv("TEST_ASYNC")) {
+        netplay_screen("mp_creategame");
+        if (!g_network_menu_input) return 21;
         netplay_screen("mp_rounddescription");
+        if (g_network_menu_input) return 22;
         DWORD start=GetTickCount();
         unsigned frames=0, corrections=0, flights=0, deaths=0;
         do {
@@ -164,6 +171,7 @@ int main(void)
         /* Client transitions deliberately lag behind the host. */
         if (frame == 100+player) netplay_screen("mp_creategamedeathmatch");
         if (frame == 200+player) netplay_screen("mp_offlinemain_lobby");
+        if (!!g_network_menu_input != (frame>=100+player)) return 23;
         netplay_frame();
         if (!xbox_network_input) return getenv("TEST_DESYNC") ? 2 : 1;
         if (!getenv("TEST_DESYNC") && netplay_view != 0) return 1;

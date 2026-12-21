@@ -699,7 +699,7 @@ void game_stain_hit(uint32_t sol, float hx, float hy, float hz)
     if ((int)(now - s_st_dir_t) < 100) {
         d[0] = s_st_dir[0]; d[1] = s_st_dir[1]; d[2] = s_st_dir[2];
     } else {                                                      /* no bullet segment: along the line from the camera */
-        uint32_t cam = MEM32(0x3E8D08);
+        uint32_t cam = lan_local_actor(MEM32(0x3E8D08));
         float l;
         if (!st_ok(cam))
             return;
@@ -746,7 +746,7 @@ void game_stain_death(uint32_t sol)
 void game_stain_player_hurt(float drop, float maxhp)
 {
     int lv = game_stain_get();
-    uint32_t cam = MEM32(0x3E8D08);
+    uint32_t cam = lan_local_actor(MEM32(0x3E8D08));
     float s = 0.35f + 2.0f * drop / (maxhp > 20.0f ? maxhp : 100.0f);
     static DWORD last_ms;
     DWORD now = GetTickCount();

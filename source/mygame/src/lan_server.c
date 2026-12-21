@@ -34,7 +34,7 @@ static DWORD WINAPI admin(void *unused)
 static void drop(SOCKET *seats,int i)
 {
     if (seats[i]!=INVALID_SOCKET) {
-        closesocket(seats[i]);
+        lan_close(seats[i]);
         seats[i]=INVALID_SOCKET;
         printf("Seat %d disconnected\n",i+1);
     }
@@ -93,12 +93,6 @@ int main(int argc,char **argv)
         fprintf(stderr,"Cannot listen on TCP %d (%d)\n",PARTY_PORT,WSAGetLastError());
         return 1;
     }
-    SOCKET browser=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
-    address.sin_port=htons(PARTY_PORT+1);
-    if (browser!=INVALID_SOCKET && bind(browser,(struct sockaddr*)&address,sizeof address)) {
-        closesocket(browser);
-        browser=INVALID_SOCKET;
-    }
     DWORD instance=GetTickCount()^GetCurrentProcessId();
     setvbuf(stdout,NULL,_IONBF,0);
     printf("%s | TCP %d | %d seats | kick N or stop\n",name,PARTY_PORT,count);
@@ -118,6 +112,11 @@ int main(int argc,char **argv)
         password[0]=0;
         if (GetEnvironmentVariableA(argv[2],password,sizeof password)>=sizeof password) return 1;
         SetEnvironmentVariableA(argv[2],NULL);
+    }
+    SOCKET browser=lan_listen(PARTY_PORT+1,name,count,password[0]!=0,instance);
+    if (browser!=INVALID_SOCKET) printf("ENet and discovery on UDP %d\n",PARTY_PORT+1);
+    else fprintf(stderr,"ENet unavailable, TCP only\n");
+    if (once) {
         HANDLE ready=OpenEventA(EVENT_MODIFY_STATE,FALSE,argv[2]);
         if (!ready) return 1;
         SetEvent(ready);
@@ -142,34 +141,24 @@ int main(int argc,char **argv)
             FD_SET(listener,&readset);
             if (simulation) FD_SET(worker==INVALID_SOCKET ? sim_listener : worker,&readset);
             if (browser!=INVALID_SOCKET) FD_SET(browser,&readset);
-            int vacant=-1;
+            int vacant=-1,occupied=0;
             for (int i=count-1;i>=0;i--) {
                 if (seats[i]==INVALID_SOCKET) vacant=i;
-                else FD_SET(seats[i],&readset);
+                else {
+                    occupied++;
+                    if (!lan_is_enet(seats[i])) FD_SET(seats[i],&readset);
+                }
             }
             if (once && seats[0]==INVALID_SOCKET && (admitted || GetTickCount()-launched>15000)) quit=1;
             if (quit || (vacant<0 && (!simulation || worker!=INVALID_SOCKET))) break;
             if (vacant<0) FD_CLR(listener,&readset);
-            struct timeval timeout={0,200000};
-            if (select(0,&readset,NULL,NULL,&timeout)<=0) continue;
+            struct timeval timeout={0,20000};
+            if (select(0,&readset,NULL,NULL,&timeout)<0) continue;
+            lan_service(occupied,vacant>=0 && (!once || admitted));
             for (int i=0;i<count;i++)
-                if (seats[i]!=INVALID_SOCKET && FD_ISSET(seats[i],&readset)) drop(seats,i);
+                if (seats[i]!=INVALID_SOCKET && (lan_is_enet(seats[i]) ?
+                    lan_pending(seats[i]) : FD_ISSET(seats[i],&readset))) drop(seats,i);
             if (once && admitted && seats[0]==INVALID_SOCKET) { quit=1; break; }
-            if (browser!=INVALID_SOCKET && FD_ISSET(browser,&readset)) {
-                char msg[36]={0};
-                struct sockaddr_in src;
-                int size=sizeof src;
-                if (recvfrom(browser,msg,sizeof msg,0,(struct sockaddr*)&src,&size)==12 &&
-                    !memcmp(msg,LAN_PREFIX "?",8)) {
-                    msg[7]='!';
-                    strncpy(msg+12,name,15);
-                    memcpy(msg+28,&instance,4);
-                    for (int i=0;i<count;i++) msg[32]+=seats[i]!=INVALID_SOCKET;
-                    msg[33]=(char)count;
-                    msg[34]=password[0]!=0;
-                    sendto(browser,msg,sizeof msg,0,(struct sockaddr*)&src,size);
-                }
-            }
             if (simulation && worker!=INVALID_SOCKET && FD_ISSET(worker,&readset)) {
                 closesocket(worker);
                 worker=INVALID_SOCKET;
@@ -189,8 +178,9 @@ int main(int argc,char **argv)
                     } else closesocket(w);
                 }
             }
-            if (!FD_ISSET(listener,&readset)) continue;
-            SOCKET s=accept(listener,NULL,NULL);
+            if (vacant<0) continue;
+            SOCKET s=lan_accept();
+            if (s==INVALID_SOCKET && FD_ISSET(listener,&readset)) s=accept(listener,NULL,NULL);
             if (s==INVALID_SOCKET) continue;
             if (once && !admitted) {
                 struct sockaddr_in remote;
@@ -199,20 +189,24 @@ int main(int argc,char **argv)
                     remote.sin_addr.s_addr!=htonl(INADDR_LOOPBACK)) { closesocket(s); continue; }
             }
             int ms=5000,yes=1;
-            setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
-            setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&ms,sizeof ms);
-            setsockopt(s,IPPROTO_TCP,TCP_NODELAY,(char*)&yes,sizeof yes);
+            if (!lan_is_enet(s)) {
+                setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+                setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&ms,sizeof ms);
+                setsockopt(s,IPPROTO_TCP,TCP_NODELAY,(char*)&yes,sizeof yes);
+            }
             if (!party_auth(s,1,name,password,roster.names[vacant])) {
-                closesocket(s);
+                lan_close(s);
                 puts("Admission failed");
                 continue;
             }
             ms=30000;
-            setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+            if (lan_is_enet(s)) lan_timeout(s,ms);
+            else setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
             admitted=1;
             seats[vacant]=s;
-            printf("Seat %d: %s\n",vacant+1,roster.names[vacant]);
+            printf("Seat %d: %s (%s)\n",vacant+1,roster.names[vacant],lan_is_enet(s)?"ENet":"TCP");
         }
+        lan_service(count,0);
         if (simulation && worker!=INVALID_SOCKET && !quit && !party_io(worker,&roster,sizeof roster,1)) {
             closesocket(worker);
             for (int i=0;i<count;i++) drop(seats,i);
@@ -303,7 +297,7 @@ int main(int argc,char **argv)
             for (int i=0;i<count;i++) {
                 if (seats[i]!=INVALID_SOCKET && !party_io(seats[i],&frame,sizeof frame,1)) {
                     /* A broken send is recovered at the next input barrier. */
-                    shutdown(seats[i],SD_BOTH);
+                    if (!lan_is_enet(seats[i])) shutdown(seats[i],SD_BOTH);
                 }
             }
             last=frame;
@@ -313,7 +307,7 @@ int main(int argc,char **argv)
         puts("Session ended");
         if (once) break;
     }
-    if (browser!=INVALID_SOCKET) closesocket(browser);
+    lan_stop();
     if (sim_listener!=INVALID_SOCKET) closesocket(sim_listener);
     closesocket(listener);
     WSACleanup();

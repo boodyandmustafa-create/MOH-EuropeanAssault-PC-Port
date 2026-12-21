@@ -25,7 +25,7 @@ static volatile LONG cycle;
 extern void netplay_attach(SOCKET connected, int host);
 static int enter_setup;
 
-enum Phase { IDLE, LISTENING, STARTING, RETRY, CONNECTING, HELLO, WAIT_SEATS };
+enum Phase { IDLE, LISTENING, STARTING, RETRY, DIAL_ENET, CONNECTING, HELLO, WAIT_SEATS };
 static enum Phase phase;
 static int screen;
 static char address[16] = "127.0.0.1";
@@ -109,7 +109,7 @@ typedef struct {
 static Server servers[16];
 static unsigned nservers, selected;
 static DWORD last_probe, instance;
-static int manual,show_error;
+static int manual,show_error,check_address;
 
 /* A community can publish its server addresses as DNS A records at one
  * configured name. DNS runs off the game thread. Only live protocol replies
@@ -171,7 +171,7 @@ static void close_discovery(void)
     InterlockedIncrement(&directory_generation);
     nservers=selected=0;
     discovery_line[0]=0;
-    manual=0;
+    check_address=0;
     InterlockedExchange(&cycle,0);
 }
 
@@ -203,6 +203,10 @@ static void discover(void)
         last_probe=now;
         memcpy(query+8,&now,4);
         a.sin_port=htons(dedicated ? PARTY_PORT+1 : LAN_DISCOVERY_PORT);
+        if (manual && check_address && InetPtonA(AF_INET,address,&a.sin_addr)==1) {
+            sendto(discovery,query,sizeof query,0,(struct sockaddr*)&a,sizeof a);
+            if (!--check_address && !show_error) message="No status yet. Try Join Game";
+        }
 #ifndef LAN_TEST_LOOPBACK
         a.sin_addr.s_addr=htonl(INADDR_BROADCAST);
         sendto(discovery,query,sizeof query,0,(struct sockaddr*)&a,sizeof a);
@@ -268,10 +272,25 @@ static void discover(void)
     LONG step=InterlockedExchange(&cycle,0);
     if (step && nservers) {
         show_error=0;
-        manual=0;
+        manual=check_address=0;
+        replace_address=1;
         selected=(selected+nservers+step)%nservers;
     }
-    if (!nservers || manual) {
+    if (manual) {
+        struct in_addr ip;
+        discovery_line[0]=0;
+        if (InetPtonA(AF_INET,address,&ip)==1) {
+            for (unsigned i=0;i<nservers;i++) {
+                Server *item=&servers[i];
+                if (item->ip.s_addr!=ip.s_addr) continue;
+                snprintf(discovery_line,sizeof discovery_line,"%.15s%s   %d/%d   %lu ms",
+                         item->name,item->locked?" *":"",item->occupied,item->capacity,item->ping);
+                break;
+            }
+        }
+        return;
+    }
+    if (!nservers) {
         if (discovery_line[0] && !manual) strcpy_s(address,sizeof address,"127.0.0.1");
         discovery_line[0]=0;
         return;
@@ -292,7 +311,7 @@ static void release_launch(void)
 static void reset(const char *status)
 {
     release_launch();
-    if (sock != INVALID_SOCKET) closesocket(sock);
+    if (sock != INVALID_SOCKET) lan_close(sock);
     sock = INVALID_SOCKET;
     phase = IDLE;
     show_error=status!=NULL;
@@ -305,6 +324,7 @@ static void host_address(void)
         struct addrinfo hints = {0}, *list = NULL;
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
+        manual=show_error=0;
         strcpy_s(address,sizeof address,"127.0.0.1");
         if (!gethostname(name,sizeof name) && !getaddrinfo(name,NULL,&hints,&list)) {
             InetNtopA(AF_INET,&((struct sockaddr_in*)list->ai_addr)->sin_addr,address,sizeof address);
@@ -312,7 +332,9 @@ static void host_address(void)
         }
 }
 
-static void begin(int host)
+static void retry_join(int error);
+
+static void begin_transport(int host,int use_enet)
 {
     struct sockaddr_in a = {0};
 
@@ -327,6 +349,16 @@ static void begin(int host)
         return;
     }
     hosting = host;
+    if (use_enet && dedicated && !local_server && !hosting) {
+        sock=lan_dial(&a);
+        if (sock!=INVALID_SOCKET) {
+            phase=DIAL_ENET;
+            started=GetTickCount();
+            message="Connecting via ENet...";
+            fprintf(stderr,"[LAN] ENet %s:%d\n",address,PARTY_PORT+1);
+            return;
+        }
+    }
     sock = socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
     if (sock == INVALID_SOCKET || ioctlsocket(sock,FIONBIO,&nonblock)) {
         reset("Unable to open a TCP socket.");
@@ -344,15 +376,22 @@ static void begin(int host)
         phase = LISTENING;
         message = "Waiting for player 2";
     } else {
-        if (connect(sock,(struct sockaddr*)&a,sizeof a) && WSAGetLastError()!=WSAEWOULDBLOCK) {
-            reset("Check the host address.");
-            return;
+        fprintf(stderr,"[LAN] Connecting TCP %s:%d attempt %u\n",
+                local_server ? "127.0.0.1" : address,ntohs(a.sin_port),retries+1);
+        if (connect(sock,(struct sockaddr*)&a,sizeof a)) {
+            int error=WSAGetLastError();
+            if (error!=WSAEWOULDBLOCK && error!=WSAEINPROGRESS && error!=WSAEALREADY) {
+                retry_join(error);
+                return;
+            }
         }
         phase = CONNECTING;
         message = "Connecting to host...";
     }
     started = GetTickCount();
 }
+
+static void begin(int host) { begin_transport(host,1); }
 
 static void launch_server(void)
 {
@@ -383,9 +422,20 @@ static void launch_server(void)
     message="Starting dedicated server...";
 }
 
-static void retry_join(void)
+static void retry_join(int error)
 {
-    reset("Connection failed. Check address.");
+    static char status[64];
+    const char *reason="Connect failed";
+    switch (error) {
+    case WSAETIMEDOUT: reason="Timed out"; break;
+    case WSAECONNREFUSED: reason="Refused"; break;
+    case WSAENETUNREACH:
+    case WSAEHOSTUNREACH: reason="No route"; break;
+    case WSAEACCES: reason="Access denied"; break;
+    }
+    snprintf(status,sizeof status,"TCP %d: %s (%d)",dedicated ? PARTY_PORT : LAN_PORT,reason,error);
+    fprintf(stderr,"[LAN] %s\n",status);
+    reset(status);
     if (hosting || local_server || retries>=2) return;
     phase=RETRY;
     started=GetTickCount();
@@ -408,14 +458,27 @@ static void poll_lobby(void)
         return;
     }
     if (phase == IDLE) return;
+    if (phase==DIAL_ENET) {
+        int state=lan_connected(sock,0);
+        if (!state && GetTickCount()-started<2500) return;
+        if (state!=1) {
+            lan_close(sock);
+            sock=INVALID_SOCKET;
+            fprintf(stderr,"[LAN] ENet unavailable, using TCP\n");
+            begin_transport(0,0);
+            return;
+        }
+        started=GetTickCount();
+        fprintf(stderr,"[LAN] ENet connected\n");
+    }
     if (phase==WAIT_SEATS) {
-        int n=recv(sock,(char*)&members+received,(int)(sizeof members-received),0);
+        int n=lan_read(sock,(char*)&members+received,(int)(sizeof members-received),0);
         if (n<0 && WSAGetLastError()==WSAEWOULDBLOCK) return;
         if (n<=0) goto failed;
         received+=n;
         if (received<sizeof members) return;
         u_long blocking=0;
-        if (ioctlsocket(sock,FIONBIO,&blocking) || !netplay_attach_party(sock,&members)) goto failed;
+        if ((!lan_is_enet(sock) && ioctlsocket(sock,FIONBIO,&blocking)) || !netplay_attach_party(sock,&members)) goto failed;
         sock=INVALID_SOCKET;
         InterlockedExchange(&editing,0);
         close_discovery();
@@ -425,8 +488,8 @@ static void poll_lobby(void)
         return;
     }
     if (phase != LISTENING && GetTickCount()-started > 10000) {
-        if (phase==CONNECTING) retry_join();
-        else reset("Timed out. Check the address.");
+        if (phase==CONNECTING) retry_join(WSAETIMEDOUT);
+        else reset("Game handshake timed out");
         return;
     }
     if (phase == LISTENING) {
@@ -435,7 +498,7 @@ static void poll_lobby(void)
             if (WSAGetLastError()!=WSAEWOULDBLOCK) reset("Failed to accept player.");
             return;
         }
-        closesocket(sock);
+        lan_close(sock);
         sock = s;
     } else if (phase == CONNECTING) {
         fd_set w, e;
@@ -445,10 +508,14 @@ static void poll_lobby(void)
         e = w;
         int n = select(0,NULL,&w,&e,&zero);
         if (!n) return;
-        if (n < 0 || FD_ISSET(sock,&e)) {
-            retry_join();
+        int error=0,len=sizeof error;
+        if (n<0 || getsockopt(sock,SOL_SOCKET,SO_ERROR,(char*)&error,&len))
+            error=WSAGetLastError();
+        if (error || FD_ISSET(sock,&e)) {
+            retry_join(error ? error : WSAECONNABORTED);
             return;
         }
+        fprintf(stderr,"[LAN] TCP connected, checking protocol %d\n",LAN_VERSION);
     }
     if (phase != HELLO) {
         phase = HELLO;
@@ -456,26 +523,32 @@ static void poll_lobby(void)
         started = GetTickCount();
         message = "Checking game protocol...";
         target=HELLO_BYTES;
-        if (!lan_hello(hello,dedicated ? 'P' : hosting ? 'H' : 'J',local_name)) goto failed;
+        if (!lan_hello(hello,dedicated ? 'P' : hosting ? 'H' : 'J',local_name)) { reset("Local handshake init failed"); return; }
     }
     const char *expected = dedicated ? LAN_PREFIX "S" : hosting ? LAN_PREFIX "J" : LAN_PREFIX "H";
     if (sent < target) {
-        int n = send(sock,hello+sent,(int)(target-sent),0);
+        int n = lan_write(sock,hello+sent,(int)(target-sent));
         if (n == SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) return;
         if (n<=0) goto failed;
         sent += n;
     }
     if (received < target) {
-        int n = recv(sock,reply+received,(int)(target-received),0);
+        int n = lan_read(sock,reply+received,(int)(target-received),0);
         if (n == SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) return;
         if (n<=0) goto failed;
         received += n;
-        if (memcmp(reply,expected,received<8 ? received : 8)) goto failed;
+        if (memcmp(reply,expected,received<8 ? received : 8)) {
+            reset("Wrong server or game version");
+            return;
+        }
     }
     if (sent==target && received==target) {
         const char *password=server_password;
         if (target==HELLO_BYTES) {
-            if (!lan_proof(hello+HELLO_BYTES,hello,reply,password)) goto failed;
+            if (!lan_proof(hello+HELLO_BYTES,hello,reply,password)) {
+                reset("Local authentication failed");
+                return;
+            }
             target=sizeof reply;
             return;
         }
@@ -504,7 +577,8 @@ static void poll_lobby(void)
     }
     return;
 failed:
-    reset("Disconnected or incompatible");
+    fprintf(stderr,"[LAN] Session closed phase=%d received=%u\n",phase,received);
+    reset(phase==WAIT_SEATS ? "Server closed lobby" : "Handshake interrupted");
 }
 
 
@@ -555,6 +629,7 @@ int net_menu_command(const char *name)
         hosting = !strcmp(name,"LANHost");
         GetPrivateProfileStringA("Dedicated","Directory","",directory_host,sizeof directory_host,profile);
         screen = WSAStartup(MAKEWORD(2,2),&data) ? -1 : 1;
+        manual=show_error=0;
         strcpy_s(address,sizeof address,"127.0.0.1");
         if (screen<0) message = "Network unavailable";
         else if (hosting || local_server) {
@@ -682,8 +757,9 @@ const char *net_menu_value(const char *key)
     if (!strcmp(key,"LANHelp")) {
         if (local_server) return phase==IDLE ? "TCP 27962   /   Host selects map" : host_info;
         if (hosting) return phase==IDLE ? "TCP 27960   /   UDP 27960" : host_info;
+        if (manual) return dedicated ? "F5 Check server   /   ENet + TCP" : "F5 Check server   /   TCP 27960";
         if (discovery_line[0]) return dedicated ? "Left / Right    27962    * Locked" : "Left / Right    27960    * Locked";
-        return dedicated ? "Dedicated   /   TCP 27962" : "LAN   /   TCP 27960";
+        return dedicated ? "Dedicated   /   ENet + TCP" : "LAN   /   TCP 27960";
     }
     return netplay_label(key);
 }
@@ -746,7 +822,8 @@ void net_menu_frame(void)
         if (keys[i]==1) {
             close_discovery();
             show_error=0;
-            message="Searching for games...";
+            check_address=manual ? 3 : 0;
+            message=manual ? "Checking server..." : "Searching for games...";
             continue;
         }
         if (keys[i]==2) {
@@ -762,6 +839,7 @@ void net_menu_frame(void)
             if (GetPrivateProfileStringA(mode,"Favorite","",saved,sizeof saved,profile)) {
                 strcpy_s(address,sizeof address,saved);
                 manual=replace_address=1;
+                check_address=0;
                 discovery_line[0]=0;
                 message="Saved server";
             } else message="No saved address";
@@ -771,6 +849,7 @@ void net_menu_frame(void)
         if (replace_address && keys[i]!=8) address[0]=0;
         show_error=0;
         manual=1;
+        check_address=0;
         discovery_line[0]=0;
         replace_address=0;
         message = "Type the host IPv4 address";

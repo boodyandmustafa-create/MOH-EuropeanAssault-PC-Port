@@ -10,7 +10,7 @@ Use matching builds and USA data in separate folders. Graphics settings are loca
 4. During play, Escape or Start opens local settings while the match continues. Tab opens the match scoreboard. Press F7 to toggle a rematch vote. The host can press F8 for a rematch or F9 to return both players to game setup to select the next map. F10 leaves the session. Use F11 or Alt+Enter for fullscreen. Set MOHEA_WINDOWED=1 to start windowed.
 5. Single Player and Splitscreen remain offline options.
 
-Direct matches use UDP 27961 for discovery, TCP 27960 for reliable traffic and UDP 27960 for gameplay snapshots. Set MOHEA_TCP_ONLY=1 on both PCs to disable UDP snapshots. The game prepares every camera, then the renderer expands the local viewport and skips remote views.
+Direct matches use UDP 27961 for discovery, TCP 27960 for reliable traffic and sequenced ENet packets on UDP 27960 for gameplay snapshots. Set MOHEA_TCP_ONLY=1 on both PCs to disable UDP snapshots. The game prepares every camera, then the renderer expands the local viewport and skips remote views.
 
 ### Online controls
 
@@ -38,7 +38,7 @@ For in-game hosting, put lan_server.exe and lan_server.ini beside the game. Choo
 For a persistent server running separately, follow these steps.
 
 1. Put lan_server.exe, Start-Server.cmd and lan_server.ini together. Set Players to 2 or 4, choose Name and optionally Password, then run Start-Server.cmd. The console accepts status, `kick 1` through `kick 4` and `stop`. Restart to apply configuration changes.
-2. On each PC choose **Online > Dedicated > Join** and select the server. Use Left and Right to browse or type the server IPv4 address. Automatic discovery is limited to the local network. The host picks the map and mode after the seats fill. A star indicates password protection. Alternatively launch Join-Server.cmd with its IPv4 address. The server uses TCP 27962 and advertises over UDP 27963. Allow the relevant ports on the trusted private network only.
+2. On each PC choose **Online > Dedicated > Join** and select the server. Use Left and Right to browse or type the server IPv4 address. Automatic discovery is limited to the local network. The host picks the map and mode after the seats fill. A star indicates password protection. Alternatively launch Join-Server.cmd with its IPv4 address. The server shares UDP 27963 between discovery and reliable ENet gameplay. Clients try ENet first, then TCP 27962 if the UDP handshake times out. Seat recovery uses TCP 27962. Set MOHEA_TCP_ONLY=1 on a client to force TCP. Keep both ports available. Allow the relevant ports on the trusted private network only.
 3. Fill every configured seat. The first connected player sets up the match. Each PC uses its own profile, character selector and camera. The server sends a shared time step and collects inputs each tick, so the slowest PC limits the group. The elected player supplies actor corrections. This is the default relay mode.
 4. During a four-player round the next connected player takes over if the leader drops and at least two players remain. Empty seats receive neutral input. An incomplete party ends when it leaves gameplay. Start a new session to replace players. A running client can reclaim its own seat during a short socket interruption. The server waits up to 1.8 seconds after detecting a broken stream. TCP failure detection can take longer. Starting a new client mid-round is unsupported.
 
@@ -59,7 +59,7 @@ For the prepared same-PC folders, run Play-Two.cmd from the directory containing
 
 ### Network tests
 
-From the repository root run `python source/mygame/tests/test_netplay.py` with MinGW GCC on PATH. This builds the production networking code with scripted input, launches two native processes on loopback, checks both slots for 1,200 ticks and repeats with a deliberate player count mismatch. The test requires no game files. It covers delayed turns and packet gaps, four-seat score replication, two forced reconnects, map votes, server handoff and menu-host startup and cancellation. It also tests ready cancellation, host confirmation, matching ammunition, simulated grenade corrections, one death notification per health transition, unequal update rates, a return to menu traffic, disconnect and UDP discovery with a TCP handshake.
+From the repository root run `python source/mygame/tests/test_netplay.py` with MinGW GCC on PATH. This builds the production networking code with scripted input, launches two native processes on loopback, checks both slots for 1,200 ticks and repeats with a deliberate player count mismatch. The test requires no game files. It covers delayed turns and packet gaps, four-seat score replication, two forced reconnects, map votes, server handoff and menu-host startup and cancellation. It also tests ready cancellation, host confirmation, matching ammunition, simulated grenade corrections, one death notification per health transition, unequal update rates, a return to menu traffic, disconnect, mixed ENet/TCP clients and UDP discovery.
 
 ### Local build
 
@@ -84,3 +84,5 @@ Put the generated lan_hd folder next to each executable. Only connected LAN game
 Run `python source/mygame/tests/test_lan_hd.py C:\path\to\DATA lan_hd` to verify the generated HUD bindings and the resource tables for all 15 maps. The first-person arm rig is shared across LAN characters.
 
 To use the original graphics, move lan_hd out of the play folder before launching. Keep generated levels and HUD files private.
+
+The Windows build statically links ENet 1.3.18 from [upstream](https://github.com/lsalzman/enet/tree/v1.3.18). Include [its license](vendor/enet/LICENSE) when distributing the executables.
