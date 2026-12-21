@@ -1,4 +1,5 @@
 #pragma once
+#include "lan_contact.h"
 #include "lan_auth.h"
 #include "lan_enet.h"
 #include "lan_scores.h"
@@ -20,8 +21,9 @@ typedef struct {
     unsigned char timing;
     uint32_t latency;
     float pitch,yaw;
+    LanShotView view;
 } PartyControl;
-_Static_assert(sizeof(PartyControl)==44,"party input wire layout");
+_Static_assert(sizeof(PartyControl)==100,"party input wire layout");
 
 typedef struct {
     PartyActor actors[PARTY_MAX];

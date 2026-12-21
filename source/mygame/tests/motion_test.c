@@ -2,8 +2,61 @@
 #include <assert.h>
 #include <stdio.h>
 
+static void test_contact(void)
+{
+    LanHistory history={0};
+    LanShotView seen={.step=10,.live=3};
+    seen.feet[1][1]=72;
+    for (unsigned step=10;step<=20;step++) {
+        LanPast *p=&history.frames[step];
+        p->time=1000+(step-10)*30;
+        p->view=seen;
+        p->view.step=step;
+        p->view.feet[1][0]=.08f*(step-10);
+    }
+    LanShotView live=history.frames[20].view;
+    float pitch=.002f,yaw=.001f;
+    assert(lan_contact(&history,&seen,&live,0,1310,&pitch,&yaw));
+    /* Lateral miss and head height survive the translation. */
+    assert(fabsf(-72*tanf(yaw)-.8f+72*tanf(.001f))<.001f);
+    assert(fabsf(72*tanf(pitch)/cosf(yaw)-72*tanf(.002f))<.001f);
+    LanShotView halfway=seen;
+    halfway.step=11;
+    halfway.feet[1][0]=.04f;
+    float point[3];
+    assert(lan_witness(&history,&halfway,1,1310,point));
+    assert(fabsf(point[0]-.04f)<.0001f);
+    yaw=.04f;
+    assert(!lan_contact(&history,&seen,&live,0,1310,&pitch,&yaw));
+    yaw=0;
+    assert(!lan_contact(&history,&seen,&live,0,1701,&pitch,&yaw));
+    history.frames[13].view.live=1;
+    assert(!lan_contact(&history,&seen,&live,0,1310,&pitch,&yaw));
+    history.frames[13].view.live=3;
+    seen.feet[1][0]=.3f;
+    assert(!lan_contact(&history,&seen,&live,0,1310,&pitch,&yaw));
+    seen.feet[1][0]=NAN;
+    assert(!lan_contact(&history,&seen,&live,0,1310,&pitch,&yaw));
+    seen.feet[1][0]=0;
+    seen.feet[0][0]=2;
+    assert(!lan_contact(&history,&seen,&live,0,1310,&pitch,&yaw));
+    seen.feet[0][0]=0;
+    seen.step=21;
+    assert(!lan_contact(&history,&seen,&live,0,1310,&pitch,&yaw));
+}
+
 int main(void)
 {
+    test_contact();
+    LanTrigger short_tap={0};
+    short_tap.sight=(LanSight){.pitch=.1f,.yaw=.2f,.stamp=42,.view={.step=15,.live=3}};
+    lan_trigger_push(&short_tap,255);
+    short_tap.sight.view.step=16;
+    lan_trigger_push(&short_tap,0);
+    assert(lan_trigger_read(&short_tap,100,20)==255);
+    assert(lan_trigger_read(&short_tap,116,20)==255);
+    assert(lan_trigger_read(&short_tap,132,20)==0);
+    assert(short_tap.press.view.step==15);
     LanMotion m={0};
     float xyz[3]={0}, path[300]={0};
     uint32_t origin=UINT32_MAX-300;

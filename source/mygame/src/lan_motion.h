@@ -1,4 +1,5 @@
 #pragma once
+#include "lan_contact.h"
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -190,7 +191,7 @@ static int lan_drive_read(LanDrive *d)
 
 /* Trigger edges must survive both 30 Hz sampling and multiple network
  * updates consumed in one frame. Keep a short, bounded transition queue. */
-typedef struct { float pitch, yaw; uint32_t stamp; } LanSight;
+typedef struct { float pitch, yaw; uint32_t stamp; LanShotView view; } LanSight;
 typedef struct {
     unsigned char value, last, edges[16], count;
     LanSight sight, edge_sights[16], press;
@@ -220,12 +221,12 @@ static void lan_trigger_push(LanTrigger *t, unsigned char v)
  * guest can miss a one-frame press entirely. Keep a press visible for
  * two controller frames as well as the poll interval. The send queue
  * (min_ms=0) serializes edges without adding presentation delay. */
-static unsigned char lan_trigger_read(LanTrigger *t, uint32_t now, unsigned min_ms)
+static unsigned char lan_poll_trigger(LanTrigger *t, uint32_t now, unsigned min_ms, int remote)
 {
     /* An aimed tap may reach the weapon on the third controller
      * update. Keep it down through that poll unless the muzzle has
      * already consumed the sample. Never extend a held burst. */
-    unsigned polls=t->press.stamp ? 3u : 2u;
+    unsigned polls=remote && t->press.stamp ? 3u : 2u;
     int visible=t->value<=30 || t->frames>=polls;
     if (t->count && (!min_ms || !t->frames || (visible && now-t->changed>=min_ms))) {
         t->value=t->edges[0];
@@ -240,6 +241,11 @@ static unsigned char lan_trigger_read(LanTrigger *t, uint32_t now, unsigned min_
     }
     if (t->frames<3) ++t->frames;
     return t->value;
+}
+
+static unsigned char lan_trigger_read(LanTrigger *t, uint32_t now, unsigned min_ms)
+{
+    return lan_poll_trigger(t,now,min_ms,0);
 }
 
 /* The native muzzle event follows the accepted trigger by several frames.
@@ -278,7 +284,7 @@ static void lan_trigger_snapshot(LanTrigger *t,unsigned char v,unsigned char ser
  * A held trigger remains held until release or input expiry. */
 static unsigned char lan_remote_fire(LanTrigger *t, uint32_t now)
 {
-    return lan_trigger_read(t,now,20);
+    return lan_poll_trigger(t,now,20,1);
 }
 
 /* Bound the input pipeline by the recent round trip and the

@@ -1,4 +1,4 @@
-## Experimental LAN mode - protocol 11
+## Experimental LAN mode - protocol 12
 
 ### Connect from the game menu
 
@@ -23,7 +23,7 @@ Use **Settings** on a Host or Join page. Choose Next Field, Save or Cancel with 
 | Match | Tab displays kills, deaths, score and timing. A and B mark teams when available. Dedicated timing includes the wait for other players. |
 | Results | Tab shows final statistics. F5 and F6 cycle map votes with previews from the local loading archives and F7 toggles a rematch vote. The host makes the final choice in the game's map menu. |
 
-Use matching protocol 11 builds on all machines. The browser discovers local hosts and accepts direct IPv4 addresses. For optional directory discovery, open Dedicated > Join > Settings and enter a DNS hostname in Directory DNS. The browser queries up to 16 IPv4 addresses returned by that name on the dedicated discovery port. The administrator maintains the DNS records. No public list, port forwarding or NAT traversal is provided. Mode and map are chosen after the party fills.
+Use matching protocol 12 builds on all machines. The browser discovers local hosts and accepts direct IPv4 addresses. For optional directory discovery, open Dedicated > Join > Settings and enter a DNS hostname in Directory DNS. The browser queries up to 16 IPv4 addresses returned by that name on the dedicated discovery port. The administrator maintains the DNS records. No public list, port forwarding or NAT traversal is provided. Mode and map are chosen after the party fills.
 
 ### Independent simulation on Windows
 
@@ -42,7 +42,7 @@ For a persistent server running separately, follow these steps.
 3. Fill every configured seat. The first connected player sets up the match. Each PC uses its own profile, character selector and camera. The server sends a shared time step and collects inputs each tick, so the slowest PC limits the group. The elected player supplies actor corrections. This is the default relay mode.
 4. During a four-player round the next connected player takes over if the leader drops and at least two players remain. Empty seats receive neutral input. An incomplete party ends when it leaves gameplay. Start a new session to replace players. A running client can reclaim its own seat during a short socket interruption. The server waits up to 1.8 seconds after detecting a broken stream. TCP failure detection can take longer. Starting a new client mid-round is unsupported.
 
-MOHEA_PASSWORD supplies a default password for menu clients and direct menu hosts. Set MOHEA_SERVER_NAME to name a direct host. The legacy netplay.cmd host path has no password protection. Use a trusted LAN. Session traffic is unencrypted. All participants need matching protocol 11 binaries and menus.
+MOHEA_PASSWORD supplies a default password for menu clients and direct menu hosts. Set MOHEA_SERVER_NAME to name a direct host. The legacy netplay.cmd host path has no password protection. Use a trusted LAN. Session traffic is unencrypted. All participants need matching protocol 12 binaries and menus.
 
 
 ### Network behavior and command line
@@ -121,7 +121,11 @@ In relay matches, the byte before latency in PartyControl now carries an input t
 
 The online scope is identified by its textured mask and optical centre. The renderer compensates for the different two-player and four-player viewport scales using the output aspect ratio. Weapon zoom and ordinary HUD elements use their existing paths.
 
-Protocol 11 carries each player's pitch and yaw alongside their controller input. The authority applies each living remote player's facing before the next simulation step. This includes mouse turns that never appear in the controller stick data. Each queued aimed trigger press retains its own pitch and yaw through input batching. The first projectile consumes that sample once, so recoil or a turn during the firing animation cannot replace the original aim. Unused samples expire after 200 ms. Subsequent automatic rounds follow live aim. The authority still simulates the projectile from its own muzzle and resolves collisions and damage. This does not rewind moving targets. Protocol 10 clients and servers are incompatible.
+Protocol 12 carries each player's pitch and yaw alongside their controller input. The authority applies each living remote player's facing before the next simulation step. This includes mouse turns that never appear in the controller stick data. Each queued aimed trigger press retains its own pitch and yaw through input batching. The first projectile consumes that sample once, so recoil or a turn during the firing animation cannot replace the original aim. Unused samples expire after 200 ms. Subsequent automatic rounds follow live aim. The authority still simulates the projectile from its own muzzle and resolves collisions and damage. Protocol 12 changes the party packet layout. Upgrade every client, relay and simulation worker together.
+
+For online party matches, a remote aimed shot carries the last world step seen and the player positions displayed at input time. The authority checks these against its own recent frames. If the original line passes close to a player and both positions are plausible, it translates the shot direction to account for the change in relative position. The original aim offset is preserved. The normal game projectile still has to reach the current hitbox. No player sends a damage value or a headshot award.
+
+This correction is bounded to 700 ms of history. It skips stale samples, discontinuities, large corrections and close quarters. It is not a rewind of animation, stance or cover and does not predict subsequent movement during bullet flight. Legacy direct connections and hip fire retain the normal shot path.
 
 Opponent gunfire fades with distance. Opponent footsteps use the local listener's left/right direction, fade with distance and stop at 24 metres. First-person weapon handling and other movement cues stay local. Cosmetic weapon rotation is suppressed while aiming. Use matching game and simulation worker builds. Run `python source/mygame/tests/test_lan_view.py` to check the projectile hook, independent aiming and reticle anchoring alongside the viewport tests.
 

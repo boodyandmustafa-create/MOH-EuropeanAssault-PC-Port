@@ -63,6 +63,8 @@ static struct {
     PartyStep rx;
     XBOX_GAMEPAD remote[PARTY_MAX],buttons;
     LanTrigger send_fire, fire[PARTY_MAX];
+    LanHistory poses;
+    LanShotView latest;
     int sent_moving, was_moving;
     unsigned travel_ticks;
     LanDrive drive[PARTY_MAX];
@@ -156,12 +158,25 @@ int netplay_aiming(unsigned seat)
 
 /* Use the shooter's camera orientation for aimed fire. The authority
  * still owns the muzzle, projectile, recoil, collision and damage. */
+static LanShotView shot_view(uint32_t step)
+{
+    LanShotView v={0};
+    if (!flow.active || count!=roster.count || count>4) return v;
+    v.step=step;
+    for (unsigned i=0;i<count;i++) {
+        if (!(*players[i].health>0)) continue;
+        v.live|=1u<<i;
+        for (unsigned k=0;k<3;k++) v.feet[i][k]=players[i].xyz[k];
+    }
+    return v;
+}
+
 static void observe_sights(unsigned i, const XBOX_GAMEPAD *pad, float pitch, float yaw)
 {
     int remote=simulation || i!=slot;
     if (!async_match || i>=PARTY_MAX || (remote && !authoritative())) return;
     LanSight *sight=&flow.fire[i].sight;
-    sight->stamp=0;
+    *sight=(LanSight){0};
     if (!isfinite(yaw) || fabsf(yaw)>100.f || !(fabsf(pitch)<1.57f)) return;
     /* The mouse modifies the local camera outside the virtual pad. Replaying
      * the stick alone leaves the host's shooter looking in the old direction,
@@ -176,6 +191,7 @@ static void observe_sights(unsigned i, const XBOX_GAMEPAD *pad, float pitch, flo
     sight->pitch=pitch;
     sight->yaw=yaw;
     sight->stamp=GetTickCount();
+    if (!remote && !authoritative()) sight->view=shot_view(flow.acked);
 }
 
 int netplay_shot_angles(unsigned i, float *pitch, float *yaw)
@@ -183,11 +199,18 @@ int netplay_shot_angles(unsigned i, float *pitch, float *yaw)
     if (!async_match || ((simulation || i!=slot) && !authoritative()) ||
         i>=PARTY_MAX) return 0;
     DWORD now=GetTickCount();
-    if (lan_take_press(&flow.fire[i],now,pitch,yaw)) return 1;
-    LanSight sight=flow.fire[i].sight;
-    if (!netplay_aiming(i) || !sight.stamp || now-sight.stamp>250) return 0;
-    *pitch=sight.pitch;
-    *yaw=sight.yaw;
+    LanTrigger *trigger=&flow.fire[i];
+    LanSight sight=trigger->press;
+    if (!lan_take_press(trigger,now,pitch,yaw)) {
+        sight=trigger->sight;
+        if (!netplay_aiming(i) || !sight.stamp || now-sight.stamp>250) return 0;
+        *pitch=sight.pitch;
+        *yaw=sight.yaw;
+    }
+    if (flow.active && authoritative() && (simulation || i!=slot) && sight.view.step) {
+        LanShotView live=flow.latest;
+        lan_contact(&flow.poses,&sight.view,&live,i,now,pitch,yaw);
+    }
     return 1;
 }
 
@@ -1568,7 +1591,11 @@ static void stream_frame(XBOX_GAMEPAD local)
             XBOX_GAMEPAD p;
             memcpy(&p,q->pad,sizeof p);
             if ((simulation || i!=slot) && q->screen==ROUND) {
-                if (count==roster.count && q->count==roster.count) observe_sights(i,&p,q->pitch,q->yaw);
+                flow.fire[i].sight=(LanSight){0};
+                if (count==roster.count && q->count==roster.count) {
+                    observe_sights(i,&p,q->pitch,q->yaw);
+                    if (flow.fire[i].sight.stamp) flow.fire[i].sight.view=q->view;
+                }
                 lan_trigger_push(&flow.fire[i],p.bAnalogButtons[7]);
                 if ((q->timing&(LAN_TIMED|LAN_TAP))==(LAN_TIMED|LAN_TAP) &&
                     p.bAnalogButtons[7]>30) lan_trigger_push(&flow.fire[i],0);
@@ -1633,6 +1660,12 @@ static void stream_frame(XBOX_GAMEPAD local)
                       lan_take_press(&flow.send_fire,now,&pitch,&yaw);
             if (aimed) sendpad.bAnalogButtons[6]=255;
             flow.tx=party_sample(sendpad);
+            if (authoritative()) {
+                flow.latest.step=tick;
+                flow.poses.frames[tick%32]=(LanPast){shot_view(tick),now};
+            } else if (sendpad.bAnalogButtons[6]>30) {
+                flow.tx.control.view=aimed ? flow.send_fire.press.view : flow.send_fire.sight.view;
+            }
             if (aimed) {
                 flow.tx.control.pitch=pitch;
                 flow.tx.control.yaw=yaw;
@@ -1658,6 +1691,9 @@ static void stream_frame(XBOX_GAMEPAD local)
     if (flow.frames%300==0)
         fprintf(stderr,"[NET] Local frame %u step %u pending %u reply %lu ms\n",
                 flow.frames,tick,tick-flow.acked,(unsigned long)ping_ms);
+    /* Projectile callbacks can run midway through the actor walk. Use
+     * one complete frame for both endpoints, never a partial table. */
+    if (authoritative()) flow.latest=shot_view(flow.latest.step);
     used=count=0;
     scoreboard();
     AcquireSRWLockExclusive(&lock);
