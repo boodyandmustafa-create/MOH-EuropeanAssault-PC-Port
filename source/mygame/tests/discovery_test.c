@@ -21,11 +21,41 @@ int netplay_key(unsigned key) { return 0; }
 int net_menu_command(const char *);
 const char *net_menu_value(const char *);
 void net_menu_frame(void);
+int net_address_key(unsigned);
 
 int main(int argc,char **argv)
 {
-    int host=argc>1, found=0;
-    net_menu_command(host ? "LANHost" : "LANJoin");
+    int host=argc>1 && !strcmp(argv[1],"host"), found=0;
+    int launch=argc>1 && !strcmp(argv[1],"launch");
+    int server=launch || (argc>1 && !strcmp(argv[1],"server"));
+    net_menu_command("LANOnline");
+    if (strcmp(net_menu_value("LANHeading"),"ONLINE")) return 2;
+    net_menu_command(server ? "LANDedicated":"LANLocal");
+    if (strcmp(net_menu_value("LANHeading"),server?"DEDICATED":"LAN")) return 3;
+    if (launch) {
+        net_menu_command("LANServerHost");
+        if (!strstr(net_menu_value("LANStatus"),"TestPlayer")) return 4;
+        net_menu_command("LANEditServerHost");
+        unsigned keys[]={'A','B',VK_TAB,'P','W',VK_TAB,'N','E','W',VK_TAB,'2',VK_RETURN};
+        for (unsigned i=0;i<sizeof(keys)/sizeof(*keys);i++) {
+            if (!net_address_key(keys[i])) return 6;
+            net_menu_frame();
+        }
+        if (!strstr(net_menu_value("LANStatus"),"2 players") ||
+            !strstr(net_menu_value("LANStatus"),"Locked")) return 7;
+        net_menu_command("LANStartServerHost");
+        for (int i=0;i<600;i++) {
+            net_menu_frame();
+            if (strstr(net_menu_value("LANStatus"),"Waiting for players")) {
+                net_menu_command("LANDedicated");
+                return strcmp(net_menu_value("LANHeading"),"DEDICATED")!=0;
+            }
+            Sleep(10);
+        }
+        puts(net_menu_value("LANStatus"));
+        return 5;
+    }
+    net_menu_command(server ? "LANServerJoin" : host ? "LANHost" : "LANJoin");
     if (host) net_menu_command("LANStartHost");
     if (host) puts(net_menu_value("LANStatus"));
     for (int i=0;i<500 && !netplay_active;i++) {
@@ -33,7 +63,7 @@ int main(int argc,char **argv)
         if (!host && !found && strstr(net_menu_value("LANStatus"),"TestPlayer")) {
             puts(net_menu_value("LANStatus"));
             found=1;
-            net_menu_command("LANStartJoin");
+            net_menu_command(server ? "LANStartServerJoin" : "LANStartJoin");
         }
         Sleep(10);
     }

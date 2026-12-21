@@ -1,25 +1,42 @@
-## Experimental LAN mode • protocol 8
+## Experimental LAN mode - protocol 9
 
 ### Connect from the game menu
 
 Use matching builds and USA data in separate folders. Graphics settings are local. For a same-PC test run Open-Menus.cmd and use Alt+Tab to switch windows.
 
-1. Select your profile, **Host**, then **Host Game**. The first connection takes the second slot. Use a trusted network.
-2. Choose **Join** on the other PC. Discovery shows the computer name, occupancy and ping. Use Left or Right to select a host and confirm **Join Game**. If broadcast is unavailable, type the host IPv4 address. Use 127.0.0.1 on the same PC. Set MOHEA_NAME before launch to override the computer name.
+1. Select your profile, then **Online > LAN > Host > Host Game**. The first connection takes the second slot. Use a trusted network.
+2. Choose **Online > LAN > Join** on the other PC. Discovery shows the computer name, occupancy and ping. Use Left or Right to select a host and confirm **Join Game**. If broadcast is unavailable, type the host IPv4 address. Use 127.0.0.1 on the same PC. Set MOHEA_NAME before launch to override the computer name.
 3. The game registers both players automatically. The host selects mode, rules and map after connection. The joining player waits during setup. Each player chooses their character privately and confirms with R or A. Back cancels readiness. The host confirms again to start the countdown.
-4. During play, Escape or Start opens local settings while the match continues. Tab requests the host's observed deaths and ping. Press F7 to toggle a rematch vote. The host can press F8 for a rematch or F9 to return both players to game setup to select the next map. F10 leaves the session. Use F11 or Alt+Enter for fullscreen. Set MOHEA_WINDOWED=1 to start windowed.
+4. During play, Escape or Start opens local settings while the match continues. Tab opens the match scoreboard. Press F7 to toggle a rematch vote. The host can press F8 for a rematch or F9 to return both players to game setup to select the next map. F10 leaves the session. Use F11 or Alt+Enter for fullscreen. Set MOHEA_WINDOWED=1 to start windowed.
 5. Single Player and Splitscreen remain offline options.
 
 Direct matches use UDP 27961 for discovery, TCP 27960 for reliable traffic and UDP 27960 for gameplay snapshots. Set MOHEA_TCP_ONLY=1 on both PCs to disable UDP snapshots. The game prepares every camera, then the renderer expands the local viewport and skips remote views.
 
+### Online controls
+
+Use **Settings** on a Host or Join page. Tab cycles fields, Enter saves and Esc cancels. Type letters, digits, spaces, hyphens or underscores. The first character replaces the field. Backspace removes one character. Player and LAN server names persist in online.ini. Dedicated name and capacity persist in lan_server.ini. Menu password changes last for this connection only. A separately configured server password in lan_server.ini remains in effect on subsequent launches.
+
+| Screen | Controls |
+| --- | --- |
+| Browser | Left and Right scroll, F5 refreshes, F6 saves the current IPv4 address and F7 recalls it. LAN and Dedicated each have one saved address. |
+| Character selection | F4 before moving replays the last saved directional selection for this player count. Check the selection before confirming. Different modes or initial selections can give a different character. |
+| Match | Tab displays kills, deaths, score and timing. A and B mark teams when available. Dedicated timing includes the wait for other players. |
+| Results | Tab shows final statistics. F5 and F6 cycle map votes and F7 toggles a rematch vote. The host makes the final choice in the game's map menu. |
+
+Use matching version 9 builds on all machines. The browser discovers local hosts and accepts direct IPv4 addresses. There is no public directory. Mode and map are chosen after the party fills.
+
 ### Two or four players through a server
 
-1. Put lan_server.exe, Start-Server.cmd and lan_server.ini together. Set Players to 2 or 4, choose Name and optionally Password, then run Start-Server.cmd. The console accepts `kick 1` through `kick 4` and `stop`. Restart to apply configuration changes.
-2. On each PC choose Join and select the server. A star indicates password protection. Alternatively launch Join-Server.cmd with its IPv4 address. The server uses TCP 27962 and advertises over UDP 27963. Allow the relevant ports on the trusted private network only.
-3. Fill every configured seat. The first connected player sets up the match. Each PC uses its own profile, character selector and camera. The server sends a shared time step and collects inputs each tick, so the slowest PC limits the group. The elected player supplies actor corrections. The server itself runs no game simulation.
-4. During a four-player round the next connected player takes over if the leader drops and at least two players remain. Empty seats receive neutral input. An incomplete party ends when it leaves gameplay. Start a new session to replace players. Mid-round joins and reconnection are unavailable.
+For in-game hosting, put lan_server.exe and lan_server.ini beside the game. Choose **Online > Dedicated > Host > Start Server**. The game starts a background server for one session and connects locally with the configured password. Back cancels the wait. Edit the adjacent INI before opening Host to set the server name, capacity (2 or 4) and password.
 
-Set MOHEA_PASSWORD before launching each password-protected client or direct menu host. Set MOHEA_SERVER_NAME to name a direct host. The legacy netplay.cmd host path has no password protection. Use a trusted LAN. Session traffic is unencrypted. All participants need matching protocol 8 binaries and menus.
+For a persistent server running separately, follow these steps.
+
+1. Put lan_server.exe, Start-Server.cmd and lan_server.ini together. Set Players to 2 or 4, choose Name and optionally Password, then run Start-Server.cmd. The console accepts status, `kick 1` through `kick 4` and `stop`. Restart to apply configuration changes.
+2. On each PC choose **Online > Dedicated > Join** and select the server. Use Left and Right to browse or type the server IPv4 address. Automatic discovery is limited to the local network. The host picks the map and mode after the seats fill. A star indicates password protection. Alternatively launch Join-Server.cmd with its IPv4 address. The server uses TCP 27962 and advertises over UDP 27963. Allow the relevant ports on the trusted private network only.
+3. Fill every configured seat. The first connected player sets up the match. Each PC uses its own profile, character selector and camera. The server sends a shared time step and collects inputs each tick, so the slowest PC limits the group. The elected player supplies actor corrections. The server itself runs no game simulation.
+4. During a four-player round the next connected player takes over if the leader drops and at least two players remain. Empty seats receive neutral input. An incomplete party ends when it leaves gameplay. Start a new session to replace players. A running client can reclaim its own seat during a short socket interruption. The server waits up to 1.8 seconds after detecting a broken stream. TCP failure detection can take longer. Starting a new client mid-round is unsupported.
+
+MOHEA_PASSWORD supplies a default password for menu clients and direct menu hosts. Set MOHEA_SERVER_NAME to name a direct host. The legacy netplay.cmd host path has no password protection. Use a trusted LAN. Session traffic is unencrypted. All participants need matching protocol 9 binaries and menus.
 
 
 ### Network behavior and command line
@@ -30,13 +47,13 @@ Menus exchange one input per tick. Gameplay uses independent simulation rates an
 3. Use keyboard and mouse on each PC. For a same-PC check, switch focus between windows. Choose the profile on the host. Confirm your character after automatic player registration. Esc is Start and 3 is Back.
 4. Check play_log.txt for [NET] messages. A closed connection, invalid packet or sustained player count mismatch ends the session. The gameplay receive timeout is 12 seconds and blocking menu I/O uses 30 seconds.
 
-Once both players are active, the joining instance applies host position, aim, matching-weapon ammunition and living-player health corrections each frame. The protocol orders players using the local controller table. It cannot detect every difference in world state, AI, timers, inventory or random numbers. The client attempts to match up to four live grenades by definition, position and remaining fuse time. Missing projectiles and explosions are not recreated. There is no rollback. The client filters damage through the latest host health and forwards a transition to zero to the game health setter. Kill attribution, respawn timing, pickups, objectives and scores still rely on local game logic and can diverge. Tab counts observed transitions to zero. It cannot distinguish kills from suicides. Mouse movement uses the controller aim path. Launch without MOHEA_NET for ordinary offline play.
+Once both players are active, the joining instance applies host position, aim, matching-weapon ammunition and living-player health corrections each frame. The protocol orders players using the local controller table. It cannot detect every difference in world state, AI, timers, inventory or random numbers. The client attempts to match up to four live grenades by definition, position and remaining fuse time. Missing projectiles and explosions are not recreated. There is no rollback. The client filters damage through the latest host health and forwards a transition to zero to the game health setter. The elected host supplies round kill, death and score counters from the USA multiplayer statistics block. A single kill and death in the same update produce a named notification. Multiple simultaneous events can be ambiguous. Respawns, item availability, explosions, destructibles and objectives can still diverge. Direct clients keep a short position history to compare host corrections to acknowledged input. Large discontinuities still snap. No hit rewind is performed. Mouse movement uses the controller aim path. Launch without MOHEA_NET for ordinary offline play.
 
 For the prepared same-PC folders, run Play-Two.cmd from the directory containing host and join. In the host window press Esc and choose the existing profile with the arrow keys and R. The host chooses the mode and map. Switch windows to ready each player with R, then confirm again on the host.
 
 ### Network tests
 
-From the repository root run `python source/mygame/tests/test_netplay.py` with MinGW GCC on PATH. This builds the production networking code with scripted input, launches two native processes on loopback, checks both slots for 1,200 ticks and repeats with a deliberate player count mismatch. The test requires no game files. It also tests ready cancellation, host confirmation, matching ammunition, simulated grenade corrections, one death notification per health transition, unequal update rates, a return to menu traffic, disconnect and UDP discovery with a TCP handshake.
+From the repository root run `python source/mygame/tests/test_netplay.py` with MinGW GCC on PATH. This builds the production networking code with scripted input, launches two native processes on loopback, checks both slots for 1,200 ticks and repeats with a deliberate player count mismatch. The test requires no game files. It covers delayed turns and packet gaps, four-seat score replication, two forced reconnects, map votes, server handoff and menu-host startup and cancellation. It also tests ready cancellation, host confirmation, matching ammunition, simulated grenade corrections, one death notification per health transition, unequal update rates, a return to menu traffic, disconnect and UDP discovery with a TCP handshake.
 
 ### Local build
 

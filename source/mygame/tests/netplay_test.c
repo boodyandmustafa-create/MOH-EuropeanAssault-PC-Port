@@ -1,6 +1,11 @@
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include "lan_scores.h"
+extern int netplay_key(unsigned);
+extern void (*netplay_board)(const char *);
+static int saw_board,saw_vote;
+static void check_board(const char *text) { if (text && strstr(text,"PLAYER") && strstr(text,"SCORE")) saw_board=1; if (text && strstr(text,"Vote: Up in Flames")) saw_vote=1; }
+#include <stdlib.h>
 #include "input/xinput_xbox.h"
 
 DWORD (*xbox_network_input)(DWORD, XBOX_INPUT_STATE *);
@@ -49,7 +54,13 @@ int main(void)
         player=netplay_player-1;
         if (netplay_seats!=4 || player>=4) return 20;
         netplay_screen("mp_rounddescription");
+        netplay_board=check_board;
         for (frame=1;frame<=180;frame++) {
+            if (frame==12) netplay_key(VK_TAB);
+            netplay_local_scores.valid=1;
+            netplay_local_scores.row[1].score=player+11;
+            netplay_local_scores.row[0].kills=frame>20;
+            netplay_local_scores.row[2].deaths=frame>20;
             float hp[4]={100,100,100,100},max=100,xyz[4][5]={{0}};
             for (int i=0;i<4;i++) {
                 xyz[i][0]=i+player;
@@ -60,6 +71,8 @@ int main(void)
             if (frame>=2 && netplay_view!=player+1) return 21;
             int migrated=getenv("TEST_MIGRATE") && frame>80;
             if (frame>=2 && xyz[3][0]!=3+migrated) return 22;
+            if (frame>=12 && (!saw_board || netplay_match_scores.row[1].score!=11+migrated ||
+                netplay_match_scores.row[0].kills!=(frame>20))) return 24;
             if (getenv("TEST_MIGRATE") && !player && frame==80) return 0;
             for (unsigned i=0;i<4;i++) {
                 XBOX_GAMEPAD expected=sample(i);
@@ -67,6 +80,12 @@ int main(void)
                 if (!xbox_network_input || xbox_network_input(i,&result) ||
                     expected.sThumbLX!=result.Gamepad.sThumbLX) return 23;
             }
+        }
+        if (!getenv("TEST_MIGRATE")) {
+            netplay_screen("mp_stats");
+            netplay_key(player==3 ? VK_F7 : VK_F6);
+            netplay_frame();
+            if (!saw_vote) return 25;
         }
         printf("Seat %u passed 180 frames\n",player+1);
         return 0;

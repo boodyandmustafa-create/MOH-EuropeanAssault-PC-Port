@@ -3,13 +3,20 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <stdint.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "net_protocol.h"
 #include "lan_party.h"
 
-static volatile LONG kick,quit;
+static volatile LONG kick,quit,report;
+static void report_seats(const PartyRoster *roster, const SOCKET *seats)
+{
+    if (!InterlockedExchange(&report,0)) return;
+    for (int i=0;i<roster->count;i++)
+        printf("%d  %.15s\n",i+1,seats[i]==INVALID_SOCKET ? "vacant" : roster->names[i]);
+}
 static DWORD WINAPI admin(void *unused)
 {
     char line[128];
@@ -17,8 +24,9 @@ static DWORD WINAPI admin(void *unused)
     while (fgets(line,sizeof line,stdin)) {
         int n;
         if (!strncmp(line,"stop",4)) { InterlockedExchange(&quit,1); break; }
+        if (!strncmp(line,"status",6)) { InterlockedExchange(&report,1); continue; }
         if (sscanf(line,"kick %d",&n)==1 && n>=1 && n<=PARTY_MAX) InterlockedExchange(&kick,n);
-        else puts("Commands: kick 1..4, stop");
+        else puts("Commands: status, kick 1..4, stop");
     }
     return 0;
 }
@@ -30,6 +38,39 @@ static void drop(SOCKET *seats,int i)
         seats[i]=INVALID_SOCKET;
         printf("Seat %d disconnected\n",i+1);
     }
+}
+
+/* The simulation is at a barrier. A reconnecting process either needs
+ * this tick or lost the reply for the immediately preceding tick. */
+static SOCKET resume_seat(SOCKET listener,const unsigned char *ticket,uint32_t tick,PartyStep *last)
+{
+    DWORD start=GetTickCount();
+    while (!quit && GetTickCount()-start<1800) {
+        fd_set pending;
+        FD_ZERO(&pending);
+        FD_SET(listener,&pending);
+        struct timeval timeout={0,100000};
+        if (select(0,&pending,NULL,NULL,&timeout)<=0) continue;
+        SOCKET s=accept(listener,NULL,NULL);
+        if (s==INVALID_SOCKET) continue;
+        int ms=400,yes=1;
+        setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+        setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&ms,sizeof ms);
+        setsockopt(s,IPPROTO_TCP,TCP_NODELAY,(char*)&yes,sizeof yes);
+        PartyResume req;
+        if (party_io(s,&req,sizeof req,0) && !memcmp(ticket,req.ticket,16) &&
+            (req.step==tick || (tick>1 && req.step==tick-1))) {
+            unsigned char ack=req.step==tick ? 1 : 2;
+            if (party_io(s,&ack,1,1) && (ack==1 || party_io(s,last,sizeof *last,1))) {
+                ms=30000;
+                setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+                setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&ms,sizeof ms);
+                return s;
+            }
+        }
+        closesocket(s);
+    }
+    return INVALID_SOCKET;
 }
 
 int main(int argc,char **argv)
@@ -61,7 +102,20 @@ int main(int argc,char **argv)
     DWORD instance=GetTickCount()^GetCurrentProcessId();
     setvbuf(stdout,NULL,_IONBF,0);
     printf("%s | TCP %d | %d seats | kick N or stop\n",name,PARTY_PORT,count);
-    HANDLE thread=CreateThread(NULL,0,admin,NULL,0,NULL);
+    /* A menu-launched server lives for one session. Signal only after bind. */
+    int once=argc==3 && !strncmp(argv[2],"Local\\MOHEAReady",15);
+    if (once) {
+        password[0]=0;
+        if (GetEnvironmentVariableA(argv[2],password,sizeof password)>=sizeof password) return 1;
+        SetEnvironmentVariableA(argv[2],NULL);
+        HANDLE ready=OpenEventA(EVENT_MODIFY_STATE,FALSE,argv[2]);
+        if (!ready) return 1;
+        SetEvent(ready);
+        CloseHandle(ready);
+    }
+    DWORD launched=GetTickCount();
+    int admitted=0;
+    HANDLE thread=once ? NULL : CreateThread(NULL,0,admin,NULL,0,NULL);
     if (thread) CloseHandle(thread);
     while (!quit) {
         SOCKET seats[PARTY_MAX];
@@ -69,6 +123,7 @@ int main(int argc,char **argv)
         roster.count=(unsigned char)count;
         for (int i=0;i<count;i++) seats[i]=INVALID_SOCKET;
         for (;;) {
+            report_seats(&roster,seats);
             int k=InterlockedExchange(&kick,0);
             if (k && k<=count) drop(seats,k-1);
             fd_set readset;
@@ -80,11 +135,13 @@ int main(int argc,char **argv)
                 if (seats[i]==INVALID_SOCKET) vacant=i;
                 else FD_SET(seats[i],&readset);
             }
+            if (once && seats[0]==INVALID_SOCKET && (admitted || GetTickCount()-launched>15000)) quit=1;
             if (vacant<0 || quit) break;
             struct timeval timeout={0,200000};
             if (select(0,&readset,NULL,NULL,&timeout)<=0) continue;
             for (int i=0;i<count;i++)
                 if (seats[i]!=INVALID_SOCKET && FD_ISSET(seats[i],&readset)) drop(seats,i);
+            if (once && admitted && seats[0]==INVALID_SOCKET) { quit=1; break; }
             if (browser!=INVALID_SOCKET && FD_ISSET(browser,&readset)) {
                 char msg[36]={0};
                 struct sockaddr_in src;
@@ -103,6 +160,12 @@ int main(int argc,char **argv)
             if (!FD_ISSET(listener,&readset)) continue;
             SOCKET s=accept(listener,NULL,NULL);
             if (s==INVALID_SOCKET) continue;
+            if (once && !admitted) {
+                struct sockaddr_in remote;
+                int len=sizeof remote;
+                if (getpeername(s,(struct sockaddr*)&remote,&len) ||
+                    remote.sin_addr.s_addr!=htonl(INADDR_LOOPBACK)) { closesocket(s); continue; }
+            }
             int ms=5000,yes=1;
             setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
             setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&ms,sizeof ms);
@@ -114,28 +177,52 @@ int main(int argc,char **argv)
             }
             ms=30000;
             setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+            admitted=1;
             seats[vacant]=s;
             printf("Seat %d: %s\n",vacant+1,roster.names[vacant]);
         }
+        unsigned char tickets[PARTY_MAX][16];
+        PartyStep last={0};
+        if (BCryptGenRandom(NULL,(PUCHAR)tickets,sizeof tickets,BCRYPT_USE_SYSTEM_PREFERRED_RNG)) {
+            for (int i=0;i<count;i++) drop(seats,i);
+            break;
+        }
         for (int i=0;i<count && !quit;i++) {
+            memcpy(roster.ticket,tickets[i],16);
             roster.seat=(unsigned char)i;
             if (!party_io(seats[i],&roster,sizeof roster,1)) drop(seats,i);
         }
+        uint32_t deaths[PARTY_MAX]={0};
+        unsigned alive=0;
         ULONGLONG previous=GetTickCount64()*60/1000;
         for (uint32_t tick=1;!quit;tick++) {
             PartyStep frame={0};
             int connected=0;
+            report_seats(&roster,seats);
             int k=InterlockedExchange(&kick,0);
             if (k && k<=count) drop(seats,k-1);
             for (int i=0;i<count;i++) {
-                PartyInput *input=&frame.input[i];
+                PartyInput packet;
+                PartyControl *input=&packet.control;
                 if (seats[i]==INVALID_SOCKET) continue;
-                if (!party_io(seats[i],input,sizeof *input,0) || input->step!=tick || input->count>count) {
+                if (!party_io(seats[i],&packet,sizeof packet,0)) {
+                    drop(seats,i);
+                    seats[i]=resume_seat(listener,tickets[i],tick,&last);
+                    if (seats[i]==INVALID_SOCKET) continue;
+                    printf("Seat %d resumed at step %u\n",i+1,tick);
+                    if (!party_io(seats[i],&packet,sizeof packet,0)) { drop(seats,i); continue; }
+                }
+                if (input->action==3) { drop(seats,i); continue; }
+                if (input->step!=tick || input->count>count || input->screen>6 || input->vote>1 || input->action>2) {
                     memset(input,0,sizeof *input);
                     drop(seats,i);
                     continue;
                 }
-                if (!connected++) frame.leader=(unsigned char)i;
+                frame.input[i]=*input;
+                if (!connected++) {
+                    frame.leader=(unsigned char)i;
+                    frame.world=packet.world;
+                }
                 frame.connected|=1u<<i;
             }
             /* Advance every simulation by the same number of 60 Hz ticks. */
@@ -144,11 +231,33 @@ int main(int argc,char **argv)
             previous=now;
             frame.elapsed=(unsigned char)(elapsed>6 ? 6 : elapsed ? elapsed : 1);
             if (connected<2 || (connected<count && frame.input[frame.leader].screen!=4)) break;
-            for (int i=0;i<count;i++)
-                if (seats[i]!=INVALID_SOCKET && !party_io(seats[i],&frame,sizeof frame,1)) drop(seats,i);
+            /* Keep the round totals across leader changes. Partial actor
+             * lists during loading/respawn have no stable seat mapping. */
+            const PartyControl *lead=&frame.input[frame.leader];
+            if (lead->screen==2 || lead->screen==3) {
+                memset(deaths,0,sizeof deaths);
+                alive=0;
+            } else if (lead->screen==4 && lead->count==count) {
+                for (int i=0;i<count;i++) {
+                    float health=frame.world.actors[i].health;
+                    if (!isfinite(health) || fabsf(health)>10000) continue;
+                    unsigned bit=1u<<i;
+                    if (health>0) alive|=bit;
+                    else if (alive&bit) { alive&=~bit; deaths[i]++; }
+                }
+            }
+            memcpy(frame.deaths,deaths,sizeof deaths);
+            for (int i=0;i<count;i++) {
+                if (seats[i]!=INVALID_SOCKET && !party_io(seats[i],&frame,sizeof frame,1)) {
+                    /* A broken send is recovered at the next input barrier. */
+                    shutdown(seats[i],SD_BOTH);
+                }
+            }
+            last=frame;
         }
         for (int i=0;i<count;i++) drop(seats,i);
         puts("Session ended");
+        if (once) break;
     }
     if (browser!=INVALID_SOCKET) closesocket(browser);
     closesocket(listener);

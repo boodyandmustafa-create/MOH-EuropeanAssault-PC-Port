@@ -1,7 +1,10 @@
 #pragma once
 #include "lan_auth.h"
+#include "lan_scores.h"
 #define PARTY_PORT (LAN_PORT+2)
 #define PARTY_MAX 4
+enum { FLIGHTS=4 };
+typedef struct { uint32_t kind; float pos[3], life; } Flight;
 typedef struct {
     float pose[5],health,limit;
     uint32_t ammo,weapon;
@@ -9,19 +12,39 @@ typedef struct {
 
 typedef struct {
     uint32_t step,stamp;
-    unsigned char pad[18],screen,count,vote,action;
+    unsigned char pad[18],screen,count,vote,action,ballot;
+    uint32_t latency;
+} PartyControl;
+
+typedef struct {
     PartyActor actors[PARTY_MAX];
+    Flight flights[FLIGHTS];
+    LanScores scores;
+} PartyWorld;
+
+typedef struct {
+    PartyControl control;
+    PartyWorld world;
 } PartyInput;
 
 typedef struct {
     char names[PARTY_MAX][16];
     unsigned char count,seat;
+    unsigned char ticket[16];
 } PartyRoster;
 
 typedef struct {
-    PartyInput input[PARTY_MAX];
+    unsigned char ticket[16];
+    uint32_t step;
+} PartyResume;
+
+typedef struct {
+    PartyControl input[PARTY_MAX];
+    PartyWorld world;
+    uint32_t deaths[PARTY_MAX];
     unsigned char connected,leader,elapsed;
 } PartyStep;
+_Static_assert(sizeof(PartyStep)<1200,"Keep the combined frame below common MTUs");
 
 static int party_io(SOCKET s,void *buf,int bytes,int writing)
 {

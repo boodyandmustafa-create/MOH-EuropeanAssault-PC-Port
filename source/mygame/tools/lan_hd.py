@@ -149,7 +149,7 @@ def hud(data,out):
     quarter = mp.replace('width="96" height="96"', 'width="72" height="72"')
     quarter = quarter.replace('width="56" height="56"', 'width="42" height="42"')
     quarter = quarter.replace('radius="29" thickness="10"', 'radius="22" thickness="7"')
-    quarter = quarter.replace('locx="-46" locy="0" alignment="vb hc"', 'locx="0" locy="0" alignment="vb hc"')
+    quarter = quarter.replace('locx="-46" locy="0" alignment="vb hc"', 'locx="-23" locy="0" alignment="vb hc"')
     (out/'hudMP4.xml').write_text(quarter,encoding='utf-8')
 
 

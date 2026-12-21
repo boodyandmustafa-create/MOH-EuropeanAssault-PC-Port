@@ -2877,6 +2877,9 @@ void rs_install(void)
     extern void (*netplay_pause)(void);
     extern void (*netplay_notice)(const char *);
     netplay_pause=rs_lan_pause;
+    extern void (*netplay_board)(const char *);
+    extern void recomp_lan_board(const char *);
+    netplay_board=recomp_lan_board;
     netplay_notice=recomp_osd_show;
     extern int (*g_net_address_key)(unsigned);
     extern int net_address_key(unsigned);

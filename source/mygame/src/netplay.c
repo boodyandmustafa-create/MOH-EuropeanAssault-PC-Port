@@ -10,6 +10,8 @@
 #include <string.h>
 #include "input/xinput_xbox.h"
 #include "lan_party.h"
+#include "lan_motion.h"
+static LanMotion prediction[4];
 
 extern DWORD (*xbox_network_input)(DWORD, XBOX_INPUT_STATE *);
 extern DWORD xbox_InputPollLocal(DWORD, XBOX_INPUT_STATE *);
@@ -19,6 +21,7 @@ int netplay_view; /* 0 for shared screens, 1 for upper, 2 for lower */
 static SOCKET peer = INVALID_SOCKET;
 static unsigned slot;
 static PartyRoster roster;
+static struct sockaddr_in party_endpoint;
 static unsigned leader;
 int netplay_seats=2;
 unsigned netplay_elapsed;
@@ -96,6 +99,7 @@ enum Screen { OTHER, SEATS, SETTINGS, LOBBY, ROUND, RESULTS, PAUSE };
 static enum Screen stage;
 static unsigned age, ready, previous, confirm, consecutive, quiet, cancel_mask;
 static DWORD ping_ms, last_rx, last_ping;
+static int stalled;
 static int async_match, local_paused;
 static volatile LONG leave_requested, show_score;
 void (*netplay_pause)(void);
@@ -103,6 +107,11 @@ void (*netplay_notice)(const char *);
 static char remote_name[16]="Player 2", local_name[16];
 static char status[96];
 static unsigned deaths[4], was_alive[4];
+LanScores netplay_local_scores,netplay_match_scores;
+int netplay_apply_scores;
+static unsigned delays[4], connected_mask;
+static DWORD board_until;
+void (*netplay_board)(const char *);
 static float confirmed_hp[4];
 static unsigned pending_death;
 
@@ -133,7 +142,107 @@ static unsigned char remote_stage;
 static int start_match;
 static volatile LONG vote_key;
 static unsigned vote,peer_vote, countdown;
+static volatile LONG ballot_key,recall_key;
+static char selection[33],recall[33];
+static unsigned direction,selection_len,recall_at,recall_age;
+static int selecting;
+static unsigned char ballots[4];
+static const char *maps[]={"No vote","Rematch","Up in Flames","Up-close and Personal",
+    "Meet me in Bastogne","Crash Landing","Crossing the Styx","Epiphany","Frostbite",
+    "Outskirt Skirmish","For the Motherland","Cellar Rats","Winter's Harvest",
+    "Sniper Square","End of the Line","Stage Fright","Crimson Shores"};
+enum { OPTIONS=sizeof maps/sizeof maps[0] };
 static void notice(const char *msg) { if (netplay_notice) netplay_notice(msg); }
+
+static const char *seat_name(unsigned seat)
+{
+    return party ? roster.names[seat] : seat==slot ? local_name : remote_name;
+}
+
+/* Validate scalar values only. The network never supplies a destination. */
+static void accept_scores(const LanScores *next)
+{
+    if (next->valid!=1 || next->teams>1) return;
+    int killer=-1,victim=-1,nkills=0,ndead=0;
+    for (int i=0;i<2;i++)
+        if (next->team_score[i]<-9999 || next->team_score[i]>99999) return;
+    for (int i=0;i<netplay_seats;i++) {
+        LanScore r=next->row[i],old=netplay_match_scores.row[i];
+        if (r.kills<0 || r.kills>9999 || r.deaths<0 || r.deaths>9999 ||
+            r.points < -9999 || r.points>9999 || r.score < -9999 ||
+            r.score>99999 || next->team[i]>1) return;
+        if (r.kills>old.kills) { killer=i; nkills+=r.kills-old.kills; }
+        if (r.deaths>old.deaths) { victim=i; ndead+=r.deaths-old.deaths; }
+    }
+    if (netplay_match_scores.valid && ndead==1) {
+        char msg[48];
+        if (nkills==1 && killer!=victim)
+            snprintf(msg,sizeof msg,"%.15s killed %.15s",seat_name(killer),seat_name(victim));
+        else snprintf(msg,sizeof msg,"%.15s died",seat_name(victim));
+        notice(msg);
+    }
+    netplay_match_scores=*next;
+    netplay_apply_scores=slot!=leader;
+}
+
+static void result_choice(void)
+{
+    LONG key=InterlockedExchange(&ballot_key,0);
+    if (!key || stage!=RESULTS) return;
+    unsigned char *choice=&ballots[slot];
+    if (key==VK_F7) *choice=*choice==1 ? 0 : 1;
+    else if (key==VK_F6) *choice=(*choice<2 || *choice==OPTIONS-1) ? 2 : *choice+1;
+    else *choice=*choice<=2 ? OPTIONS-1 : *choice-1;
+    InterlockedExchange(&show_score,1);
+}
+
+/* Map votes recommend a choice. Only the host drives the native setup
+ * screen, which also enforces game-mode and map compatibility. */
+static int result_winner(void)
+{
+    int votes[OPTIONS]={0},best=0,tied=0;
+    for (int i=0;i<netplay_seats;i++) if (ballots[i]<OPTIONS) votes[ballots[i]]++;
+    for (int i=1;i<OPTIONS;i++) {
+        if (!votes[i]) continue;
+        if (!best || votes[i]>votes[best]) { best=i; tied=0; }
+        else if (votes[i]==votes[best]) tied=1;
+    }
+    return tied ? -1 : best;
+}
+
+static void scoreboard(void)
+{
+    if (InterlockedExchange(&show_score,0)) board_until=GetTickCount()+4500;
+    if (!netplay_board || !board_until) return;
+    if ((!netplay_view && stage!=RESULTS) || (LONG)(board_until-GetTickCount())<=0) {
+        netplay_board(NULL);
+        board_until=0;
+        return;
+    }
+    char board[512];
+    int offset=snprintf(board,sizeof board,"%-17s %5s %5s %6s %6s\n","PLAYER","K","D","SCORE","MS");
+    for (int i=0;i<netplay_seats;i++) {
+        LanScore r=netplay_match_scores.row[i];
+        char label[20],latency[16];
+        snprintf(label,sizeof label,"%c%c%.15s",slot==i ? '>' : ' ',
+                 netplay_match_scores.teams ? "AB"[netplay_match_scores.team[i]] : ' ',seat_name(i));
+        if (party && !(connected_mask&(1u<<i))) strcpy(latency,"OFF");
+        else if (!party && i==leader) strcpy(latency,"HOST");
+        else snprintf(latency,sizeof latency,"%lu",(unsigned long)(party ? delays[i] : ping_ms));
+        if (netplay_match_scores.valid)
+            offset+=snprintf(board+offset,sizeof board-offset,"%-17s %5d %5d %6d %6s\n",
+                label,r.kills,r.deaths,r.score,latency);
+        else offset+=snprintf(board+offset,sizeof board-offset,"%-17s %5s %5u %6s %6s\n",
+                label,"-",deaths[i],"-",latency);
+    }
+    if (stage==RESULTS) {
+        int best=result_winner();
+        offset+=snprintf(board+offset,sizeof board-offset,"F5/F6 Map     F7 Rematch     Host decides\n");
+        snprintf(board+offset,sizeof board-offset,"You: %.21s\nVote: %.21s\n",
+                 maps[ballots[slot]],best<0 ? "Tie" : maps[best]);
+    }
+    netplay_board(board);
+}
 
 static void clean_name(char *out,const char *input)
 {
@@ -154,7 +263,9 @@ void netplay_name(char *out)
     const char *custom=getenv("MOHEA_NAME");
     memset(out,0,16);
     GetComputerNameA(name,&size);
-    clean_name(out,custom && *custom ? custom : name);
+    char saved[16];
+    GetPrivateProfileStringA("Player","Name",custom && *custom ? custom : name,saved,sizeof saved,".\\online.ini");
+    clean_name(out,saved);
 }
 
 void netplay_remote_name(const char *name) { clean_name(remote_name,name); }
@@ -188,6 +299,14 @@ const char *netplay_label(const char *key)
 int netplay_key(unsigned vk)
 {
     if (!netplay_active) return 0;
+    if (stage==LOBBY && vk==VK_F4) {
+        InterlockedExchange(&recall_key,1);
+        return 1;
+    }
+    if (stage==RESULTS && vk>=VK_F5 && vk<=VK_F7) {
+        InterlockedExchange(&ballot_key,(LONG)vk);
+        return 1;
+    }
     if (vk==VK_F7 && netplay_view) {
         InterlockedExchange(&vote_key,1);
         return 1;
@@ -196,7 +315,7 @@ int netplay_key(unsigned vk)
         InterlockedExchange(&host_action,vk==VK_F8 ? 1 : 2);
         return 1;
     }
-    if (vk==VK_TAB && netplay_view) { InterlockedExchange(&show_score,1); return 1; }
+    if (vk==VK_TAB && (netplay_view || stage==RESULTS)) { InterlockedExchange(&show_score,1); return 1; }
     if (vk==VK_F10) { InterlockedExchange(&leave_requested,1); return 1; }
     return 0;
 }
@@ -215,16 +334,65 @@ void netplay_screen(const char *name)
     else return;
     if (next==stage) return;
     fprintf(stderr,"[NET] screen %s\n",name);
+    if (stage==RESULTS && slot==leader) {
+        int best=result_winner();
+        if (best) notice(best<0 ? "Map vote tied" : maps[best]);
+    }
     stage=next;
+    if (next==LOBBY) {
+        recall_key=selecting=0;
+        direction=selection_len=0;
+        selection[0]=0;
+    }
+    if (next==RESULTS) {
+        memset(ballots,0,sizeof ballots);
+        ballot_key=0;
+        notice("Tab   Results   /   F5 F6 Map   F7 Rematch");
+    }
+    memset(prediction,0,sizeof prediction);
     age=ready=previous=confirm=start_match=cancel_mask=0;
     countdown=0;
     if (stage==ROUND) {
+        memset(&netplay_match_scores,0,sizeof netplay_match_scores);
         vote=peer_vote=vote_key=0;
         had_round=1;
         memset(confirmed_hp,0,sizeof confirmed_hp);
         memset(deaths,0,sizeof deaths);
         memset(was_alive,0,sizeof was_alive);
     }
+}
+
+/* Replay only selection directions through the normal local input path.
+ * Never confirm on behalf of the player or write a raw skin ID. */
+static void lobby_preference(XBOX_GAMEPAD *pad)
+{
+    if (stage!=LOBBY || age<40 || (ready&(1u<<slot)) || start_match) return;
+    const char *key=netplay_seats==4 ? "Selection4" : "Selection2";
+    unsigned dir=pad->wButtons&15;
+    if (InterlockedExchange(&recall_key,0) && !selection_len) {
+        GetPrivateProfileStringA("Player",key,"",recall,sizeof recall,".\\online.ini");
+        selecting=recall[0] && strspn(recall,"1248")==strlen(recall);
+        recall_at=recall_age=0;
+        if (!selecting) notice("No previous selection");
+    }
+    if (dir || pad->bAnalogButtons[0] || pad->bAnalogButtons[1]) selecting=0;
+    if (selecting) {
+        if (recall_age<6) {
+            dir=(unsigned)(recall[recall_at]-'0');
+            pad->wButtons|=(WORD)dir;
+        }
+        if (++recall_age==16) {
+            recall_age=0;
+            if (!recall[++recall_at]) selecting=0;
+        }
+    }
+    if (dir && dir!=direction && !(dir&(dir-1)) && selection_len<32) {
+        selection[selection_len++]=(char)('0'+dir);
+        selection[selection_len]=0;
+    }
+    direction=dir;
+    if (selection_len && pad->bAnalogButtons[0]>32 && !(previous&(1u<<slot)))
+        WritePrivateProfileStringA("Player",key,selection,".\\online.ini");
 }
 
 static void lobby_input(void)
@@ -285,16 +453,15 @@ static void lobby_input(void)
 
 /* Match active five-second grenade projectiles by definition, remaining
  * life and nearby trajectory. Never retain guest pointers between ticks. */
-typedef struct { uint32_t kind; float pos[3], life; } Flight;
-enum { FLIGHTS=4, HEADER=132, PACKET=HEADER+FLIGHTS*sizeof(Flight) };
+enum { HEADER=132, SCORE_OFFSET=HEADER+FLIGHTS*sizeof(Flight), PACKET=SCORE_OFFSET+sizeof(LanScores) };
 static Flight flights[FLIGHTS];
 static unsigned used;
 static DWORD flight_stamp;
 
 void netplay_grenade(uint32_t kind, volatile float *pos, volatile float *life)
 {
-    if (party || !netplay_active || !async_match || !kind) return;
-    if (!slot) {
+    if (!netplay_active || !async_match || !kind) return;
+    if (slot==leader) {
         if (used==FLIGHTS) return;
         Flight *f=&flights[used++];
         if (getenv("MOHEA_TRACE") && tick%15==0)
@@ -317,7 +484,7 @@ void netplay_grenade(uint32_t kind, volatile float *pos, volatile float *life)
         }
         if (d<best) { nearest=f; best=d; }
     }
-    if (!nearest) return;
+    if (!nearest || !isfinite(best)) return;
     for (int j=0;j<3;j++) {
         pos[j]=nearest->pos[j];
     }
@@ -369,16 +536,29 @@ static uint32_t packet_id(const char *buf)
     return ntohl(id);
 }
 
+static void party_goodbye(void)
+{
+    if (party && peer!=INVALID_SOCKET && netplay_active) {
+        PartyInput bye={0};
+        bye.control.action=3;
+        bye.control.step=tick+1;
+        send(peer,(char*)&bye,sizeof bye,0);
+    }
+}
+
 static void detach(const char *reason)
 {
     fprintf(stderr,"[NET] %s at tick %u\n",reason,tick);
+    party_goodbye();
     close_motion();
     if (peer!=INVALID_SOCKET) {
         closesocket(peer);
         peer=INVALID_SOCKET;
-        WSACleanup();
     }
+    WSACleanup();
     if (netplay_notice) netplay_notice(reason);
+    if (netplay_board) netplay_board(NULL);
+    board_until=0;
     netplay_transition=0;
     netplay_leaving=netplay_notice && async_match && stage==ROUND && netplay_view;
     leave_age=0;
@@ -443,6 +623,8 @@ static int exact(char *p,int size,int writing)
 static int exchange(char *out,char *in)
 {
     DWORD now=GetTickCount();
+    if (async_match && slot && count==2)
+        lan_record(&prediction[slot],now,players[slot].xyz);
     memcpy(out+100,&now,4);
     memcpy(out+104,&remote_stamp,4);
     memcpy(out+112,local_nonce,16);
@@ -459,6 +641,7 @@ static int exchange(char *out,char *in)
     out[130]=udp_live && now-last_udp<300;
     if (motion!=INVALID_SOCKET && !out[108]) send(motion,out,PACKET,0);
     int reliable=out[108] || !out[130] || !latest[130] || now-last_sync>=120 ||
+        memcmp(sendbuf+SCORE_OFFSET,out+SCORE_OFFSET,sizeof(LanScores)) ||
         memcmp(sendbuf+109,out+109,3) || sendbuf[129]!=out[129] ||
         memcmp(sendbuf+8,out+8,10) || memcmp(sendbuf+67,out+67,32);
     int n;
@@ -512,10 +695,14 @@ static int exchange(char *out,char *in)
             fresh=have_latest=1;
         }
     }
-    if (GetTickCount()-last_rx>12000) return 0;
+    DWORD silence=GetTickCount()-last_rx;
+    if (silence>12000) return 0;
+    if (silence>750 && !stalled) { stalled=1; notice("Waiting for connection..."); }
+    if (fresh && stalled) { stalled=0; notice("Connection restored"); }
     if (!have_latest) return 2;
     memcpy(in,latest,PACKET);
     if (fresh) memcpy(in+8,&taps,10);
+    else if (silence>250) memset(in+8,0,18);
     if (latest[108] || out[108]) {
         /* End-of-round barrier: drain earlier snapshots before menu input. */
         u_long mode=0;
@@ -556,6 +743,7 @@ static void fail(const char *what)
 
 static void shutdown_net(void)
 {
+    party_goodbye();
     close_motion();
     if (peer != INVALID_SOCKET) { closesocket(peer); peer=INVALID_SOCKET; WSACleanup(); }
 }
@@ -577,13 +765,24 @@ static void activate_peer(void)
         setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, (char *)&timeout, sizeof timeout) ||
         setsockopt(peer, SOL_SOCKET, SO_SNDTIMEO, (char *)&timeout, sizeof timeout))
         fail("socket options");
+    if (party) {
+        int size=sizeof party_endpoint;
+        if (getpeername(peer,(struct sockaddr*)&party_endpoint,&size))
+            memset(&party_endpoint,0,sizeof party_endpoint);
+    }
     open_motion();
     netplay_leaving=0;
+    connected_mask=stalled=0;
+    memset(delays,0,sizeof delays);
+    memset(&netplay_match_scores,0,sizeof netplay_match_scores);
+    used=flight_stamp=0;
+    memset(flights,0,sizeof flights);
     tick=last_sequence=tx=rx=consecutive=quiet=age=ready=previous=confirm=0;
     last_rx=GetTickCount();
     remote_stamp=ping_ms=mismatches=corrections=count=0;
     have_latest=async_match=had_round=start_match=local_paused=0;
     stage=OTHER;
+    memset(prediction,0,sizeof prediction);
     leave_requested=host_action=netplay_transition=show_score=0;
     memset(history,0,sizeof history);
     memset(pads,0,sizeof pads);
@@ -681,37 +880,102 @@ void netplay_start(void)
     activate_peer();
 }
 
+static int party_exchange(PartyInput *out,PartyStep *all)
+{
+#ifdef LAN_TEST_LOOPBACK
+    if (getenv("TEST_RECONNECT") && slot==1 && tick==60) shutdown(peer,SD_BOTH);
+#endif
+    if (party_io(peer,out,sizeof *out,1)) {
+#ifdef LAN_TEST_LOOPBACK
+        if (getenv("TEST_RECONNECT") && slot==2 && tick==110) shutdown(peer,SD_BOTH);
+#endif
+        if (party_io(peer,all,sizeof *all,0)) return 1;
+    }
+    if (!party_endpoint.sin_port) return 0;
+    notice("Connection lost. Reconnecting...");
+    closesocket(peer);
+    peer=INVALID_SOCKET;
+    SOCKET s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+    if (s==INVALID_SOCKET) return 0;
+    u_long nonblock=1;
+    int yes=1,ms=2200,err=0,len=sizeof err;
+    fd_set writeable;
+    struct timeval timeout={1,0};
+    FD_ZERO(&writeable);
+    FD_SET(s,&writeable);
+    if (ioctlsocket(s,FIONBIO,&nonblock) ||
+        (connect(s,(struct sockaddr*)&party_endpoint,sizeof party_endpoint) &&
+         WSAGetLastError()!=WSAEWOULDBLOCK) ||
+        select(0,NULL,&writeable,NULL,&timeout)!=1 ||
+        getsockopt(s,SOL_SOCKET,SO_ERROR,(char*)&err,&len) || err) goto failed;
+    nonblock=0;
+    if (ioctlsocket(s,FIONBIO,&nonblock)) goto failed;
+    setsockopt(s,IPPROTO_TCP,TCP_NODELAY,(char*)&yes,sizeof yes);
+    setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+    setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&ms,sizeof ms);
+    PartyResume req;
+    memcpy(req.ticket,roster.ticket,sizeof req.ticket);
+    req.step=tick;
+    unsigned char ack;
+    if (!party_io(s,&req,sizeof req,1) || !party_io(s,&ack,1,0) ||
+        (ack!=1 && ack!=2) || (ack==1 && !party_io(s,out,sizeof *out,1)) ||
+        !party_io(s,all,sizeof *all,0)) goto failed;
+    ms=30000;
+    setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+    setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&ms,sizeof ms);
+    peer=s;
+    notice("Connection restored");
+    return 1;
+failed:
+    closesocket(s);
+    return 0;
+}
+
 /* The console server relays a single ordered frame to every seat. Keep
  * this lockstep path independent from the two-player UDP transport. */
 static void party_frame(XBOX_GAMEPAD local)
 {
     PartyInput out={0};
     PartyStep all;
-    out.step=tick;
-    out.stamp=GetTickCount();
-    out.count=(unsigned char)count;
-    out.screen=(unsigned char)stage;
-    memcpy(out.pad,&local,sizeof local);
+    out.control.step=tick;
+    out.control.latency=ping_ms;
+    out.world.scores=netplay_local_scores;
+    if (slot==leader && used) memcpy(out.world.flights,flights,used*sizeof(Flight));
+    used=0;
+    out.control.stamp=GetTickCount();
+    out.control.count=(unsigned char)count;
+    out.control.screen=(unsigned char)stage;
+    memcpy(out.control.pad,&local,sizeof local);
     if (InterlockedExchange(&vote_key,0)) { vote=!vote; notice(vote?"Rematch vote sent":"Vote cancelled"); }
-    out.vote=(unsigned char)vote;
-    out.action=(unsigned char)InterlockedExchange(&host_action,0);
+    out.control.vote=(unsigned char)vote;
+    out.control.ballot=stage==RESULTS ? ballots[slot] : 0;
+    out.control.action=(unsigned char)InterlockedExchange(&host_action,0);
     for (unsigned i=0;i<count;i++) {
         Player p=players[i];
         PartyActor a={{p.xyz[0],p.xyz[1],p.xyz[2],*p.pitch,*p.yaw},
                       *p.health,*p.maximum,p.ammo ? *p.ammo : 0,p.weapon};
-        out.actors[i]=a;
+        out.world.actors[i]=a;
     }
-    if (!party_io(peer,&out,sizeof out,1) || !party_io(peer,&all,sizeof all,0) ||
+    if (!party_exchange(&out,&all) ||
         all.leader>=roster.count || !(all.connected&(1u<<slot)) ||
         !(all.connected&(1u<<all.leader))) { detach("Session ended"); return; }
     if (all.leader!=leader) notice(all.leader==slot?"You are now host":"Host changed");
+    else if (connected_mask && connected_mask!=all.connected) notice("A player disconnected");
     leader=all.leader;
-    ping_ms=GetTickCount()-out.stamp;
-    PartyInput *host=&all.input[leader];
+    ping_ms=GetTickCount()-out.control.stamp;
+    PartyControl *host=&all.input[leader];
+    connected_mask=all.connected;
+    for (int i=0;i<roster.count;i++) delays[i]=all.input[i].latency;
+    if (stage==ROUND && async_match) accept_scores(&all.world.scores);
+    if (slot!=leader && async_match) {
+        memcpy(flights,all.world.flights,sizeof flights);
+        flight_stamp=GetTickCount();
+    }
     int same=1,unanimous=1,valid=1;
     for (unsigned i=0;i<roster.count;i++) if (all.connected&(1u<<i)) {
-        PartyInput *q=&all.input[i];
+        PartyControl *q=&all.input[i];
         if (q->step!=tick || q->count>roster.count || q->screen>PAUSE) { detach("Invalid server frame"); return; }
+        if (stage==RESULTS && q->screen==RESULTS && q->ballot<OPTIONS) ballots[i]=q->ballot;
         same &= q->screen==stage;
         valid &= q->count==roster.count;
         unanimous &= q->vote==1;
@@ -731,36 +995,38 @@ static void party_frame(XBOX_GAMEPAD local)
     netplay_view=async_match ? (int)slot+1 : 0;
     netplay_elapsed=async_match && all.elapsed<=6 ? all.elapsed : 0;
     if (async_match && valid) for (unsigned i=0;i<count;i++) {
-        PartyActor a=host->actors[i];
+        PartyActor a=all.world.actors[i];
         Player p=players[i];
         for (int k=0;k<5;k++) if (!isfinite(a.pose[k]) || fabsf(a.pose[k])>(k<3?1e6f:100.f)) {
             detach("Invalid host state"); return;
         }
         if (!isfinite(a.health) || fabsf(a.health)>10000) { detach("Invalid health"); return; }
         if (a.health<0) a.health=0;
-        if (a.health==0 && was_alive[i]) {
+        if (all.deaths[i]>deaths[i]) {
+            deaths[i]=all.deaths[i];
             char message[48];
             snprintf(message,sizeof message,"%.15s was killed",roster.names[i]);
-            notice(message);
-            deaths[i]++;
+            if (!netplay_match_scores.valid) notice(message);
             if (slot!=leader && *p.health>0) pending_death|=1u<<i;
         }
         was_alive[i]=a.health>0;
         confirmed_hp[i]=a.health;
         if (slot==leader) continue;
-        for (int k=0;k<3;k++) p.xyz[k]=a.pose[k];
-        *p.pitch=a.pose[3]; *p.yaw=a.pose[4];
+        /* Party frames have no unacknowledged movement. A full unit of
+         * separation on the same tick is a discontinuity, not input lag. */
+        float gap=0;
+        for (int k=0;k<3;k++) {
+            float delta=a.pose[k]-p.xyz[k];
+            gap+=delta*delta;
+        }
+        int changed=lan_reconcile(&prediction[i],p.xyz,a.pose,GetTickCount(),0,i==slot,
+                                  gap>=1 || consecutive<=2 || a.health<=0 || *p.health<=0);
+        if (i!=slot || changed==2) { *p.pitch=a.pose[3]; *p.yaw=a.pose[4]; }
         if (*p.health>0 && a.health>0 && a.health<=100) *p.health=a.health;
         if (p.ammo && p.weapon && p.weapon==a.weapon && (a.ammo>>16)<=1000 && (a.ammo&65535)<=10000)
             *p.ammo=a.ammo;
     }
-    if (InterlockedExchange(&show_score,0)) {
-        char text[64];
-        if (roster.count==2)
-            snprintf(text,sizeof text,"Deaths %.9s %u  %.9s %u  %lums",roster.names[0],deaths[0],roster.names[1],deaths[1],(unsigned long)ping_ms);
-        else snprintf(text,sizeof text,"Deaths %u / %u / %u / %u    %lums",deaths[0],deaths[1],deaths[2],deaths[3],(unsigned long)ping_ms);
-        notice(text);
-    }
+    scoreboard();
     count=0;
     AcquireSRWLockExclusive(&lock);
     memset(pads,0,sizeof pads);
@@ -788,6 +1054,7 @@ static void party_frame(XBOX_GAMEPAD local)
 void netplay_frame(void)
 {
     pending_death=0;
+    netplay_apply_scores=0;
     XBOX_INPUT_STATE local = {0};
     char out[PACKET] = {'M','E','A',LAN_VERSION}, in[PACKET]={0};
     if (InterlockedExchange(&leave_requested,0)) { detach("Left session"); return; }
@@ -804,6 +1071,7 @@ void netplay_frame(void)
     /* USB reports are consumed on a separate clock. Keep short digital
      * taps visible for three simulation ticks, leaving stick motion alone. */
 
+    lobby_preference(&local.Gamepad);
     XBOX_GAMEPAD raw = local.Gamepad;
     for (int i = 0; i < 2; ++i) {
         local.Gamepad.wButtons |= history[i].wButtons;
@@ -812,7 +1080,9 @@ void netplay_frame(void)
                 local.Gamepad.bAnalogButtons[j] = history[i].bAnalogButtons[j];
     }
     history[tick % 2] = raw;
+    result_choice();
     if (party) { party_frame(local.Gamepad); return; }
+    if (stage==RESULTS) out[131]=(char)ballots[slot];
     memcpy(out+4, &seq, 4);
     memcpy(out+8, &local.Gamepad, 18);
     out[26] = (char)count;
@@ -832,8 +1102,17 @@ void netplay_frame(void)
     }
     out[99]=(char)stage;
     if (async_match) {
+        if (!slot && stage==ROUND) {
+            accept_scores(&netplay_local_scores);
+            memcpy(out+SCORE_OFFSET,&netplay_local_scores,sizeof(LanScores));
+        }
         if (!slot && count==2) for (unsigned i=0;i<count;i++) {
-            if (*players[i].health<=0 && was_alive[i]) deaths[i]++;
+            if (*players[i].health<=0 && was_alive[i]) {
+                deaths[i]++;
+                char msg[48];
+                snprintf(msg,sizeof msg,"%.15s was killed",i==slot ? local_name : remote_name);
+                if (!netplay_match_scores.valid) notice(msg);
+            }
             was_alive[i]=*players[i].health>0;
         }
         out[109]=(char)deaths[0];
@@ -851,22 +1130,29 @@ void netplay_frame(void)
     used=0;
     int received=exchange(out,in);
     if (!received) { detach("Connection closed or invalid packet"); return; }
+    if (stage==RESULTS && remote_stage==RESULTS && received==1 && (unsigned char)in[131]<OPTIONS)
+        ballots[1-slot]=(unsigned char)in[131];
     if (async_match && received==1 && peer_vote!=(in[129]==1)) {
         peer_vote=in[129]==1;
         notice(peer_vote ? "Rematch requested   /   F7 to agree" : "Rematch request withdrawn");
     }
     if (async_match && slot && received==1) {
+        LanScores scores;
+        memcpy(&scores,in+SCORE_OFFSET,sizeof scores);
+        accept_scores(&scores);
         memcpy(flights,in+HEADER,sizeof flights);
         flight_stamp=GetTickCount();
-        deaths[0]=(unsigned char)in[109];
-        deaths[1]=(unsigned char)in[110];
+        for (int i=0;i<2;i++) {
+            unsigned total=(unsigned char)in[109+i];
+            if (total!=(unsigned char)deaths[i]) {
+                char msg[48];
+                snprintf(msg,sizeof msg,"%.15s was killed",i==slot ? local_name : remote_name);
+                if (!netplay_match_scores.valid) notice(msg);
+                deaths[i]+= (unsigned char)(total-deaths[i]);
+            }
+        }
     }
-    if (InterlockedExchange(&show_score,0) && netplay_notice) {
-        char line[64];
-        snprintf(line,sizeof line,"Deaths  %.9s %u  %.9s %u  %lums",local_name,deaths[slot],
-                 remote_name,deaths[1-slot],(unsigned long)ping_ms);
-        netplay_notice(line);
-    }
+    scoreboard();
     if (received==1 && in[26]!=out[26] && stage==remote_stage) {
         if (++mismatches>120) { detach("Player counts diverged"); return; }
     } else if (received==1 && in[26]==out[26]) {
@@ -895,17 +1181,15 @@ void netplay_frame(void)
                     *p.health > 0 && *p.health <= limit && stats.health > 0 && stats.health <= limit)
                     *p.health = stats.health;
                 if (memcmp(out+27+20*i, pose, sizeof pose)) {
-                    /* Predict local motion with the game simulation. Smooth
-                     * small errors, snap teleports and spawn transitions. */
-                    float distance=0;
-                    for (int j=0;j<3;j++) { float d=pose[j]-p.xyz[j]; distance+=d*d; }
-                    float blend=async_match && distance<4 ? (i==slot ? .22f : .55f) : 1.f;
-                    for (int j=0;j<3;j++) p.xyz[j]+=blend*(pose[j]-p.xyz[j]);
-                    if (!async_match || i!=slot || distance>=4) {
+                    DWORD echo;
+                    memcpy(&echo,in+104,sizeof echo);
+                    int changed=lan_reconcile(&prediction[i],p.xyz,pose,GetTickCount(),echo,
+                                              i==slot,!async_match || stats.health<=0 || *p.health<=0);
+                    if (i!=slot || changed==2) {
                         *p.pitch=pose[3];
                         *p.yaw=pose[4];
                     }
-                    ++corrections;
+                    corrections+=changed!=0;
                 }
             }
         }

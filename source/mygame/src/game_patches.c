@@ -7,6 +7,7 @@
  * recompiler from generating the original (--exclude-manual).
  */
 #include <windows.h>
+#include "lan_scores.h"
 #include <stdio.h>
 #include <stdlib.h>
 #define RECOMP_GENERATED_CODE
@@ -253,6 +254,33 @@ void game_patch_000137C0(void)
             }
             netplay_order_four(xyz);
         }
+        /* USA MP_Stats (0x175376) resolves each controller via +0x9c
+         * (0x1142e0). The team thunk at 0x122320 reads the same index.
+         * Only the running match block is eligible, never saved totals. */
+        uint32_t profile=MEM32(0x3888c0), indexes[4]={0}, seen=0;
+        memset(&netplay_local_scores,0,sizeof netplay_local_scores);
+        if (netplay_view && profile==0x3864d8 && MEM8(profile+0x1ed0)==netplay_seats &&
+            (MEM8(profile+0x1ed4)&0x10)) {
+            netplay_local_scores.teams=!!(MEM8(profile+0x1ed4)&0x20);
+            for (int i=0;i<netplay_seats;i++) {
+                uint32_t pc=MEM32(0x3e8d08+4*i);
+                if (pc<0x80000000 || pc>0x83fffb00 || MEM32(pc)!=0x319950) break;
+                uint32_t id=MEM32(pc+0x424);
+                if (id>=4 || (seen&(1u<<id))) break;
+                seen|=1u<<id;
+                indexes[i]=profile+0x1fbc+16*id;
+                LanScore *r=&netplay_local_scores.row[i];
+                r->kills=MEM32(indexes[i]);
+                r->deaths=MEM32(indexes[i]+4);
+                r->points=MEM32(indexes[i]+8);
+                r->score=MEM32(indexes[i]+12);
+                if (netplay_local_scores.teams)
+                    netplay_local_scores.team[i]=MEM8(profile+0x1e91+16*id);
+                if (i+1==netplay_seats) netplay_local_scores.valid=1;
+            }
+            if (netplay_local_scores.teams) for (int i=0;i<2;i++)
+                netplay_local_scores.team_score[i]=MEM32(profile+0x1fac+i*4);
+        }
         netplay_frame();
         /* Use the same set-health call as the game's own player command
          * at 0015C0FD. No address or function ID comes from the wire. */
@@ -270,6 +298,18 @@ void game_patch_000137C0(void)
             PUSH32(esp,0x0015C109u);
             RECOMP_ICALL_SAFE_AT(MEM32(vt+0x50),_icall_esp,0x0015C106u);
             eax=sv_eax; ecx=sv_ecx; edx=sv_edx;
+        }
+        if (netplay_active && netplay_view && netplay_apply_scores && netplay_local_scores.valid &&
+            netplay_match_scores.teams==netplay_local_scores.teams && MEM32(0x3888c0)==profile) {
+            for (int i=0;i<netplay_seats;i++) {
+                const LanScore *r=&netplay_match_scores.row[i];
+                MEM32(indexes[i])=r->kills;
+                MEM32(indexes[i]+4)=r->deaths;
+                MEM32(indexes[i]+8)=r->points;
+                MEM32(indexes[i]+12)=r->score;
+            }
+            if (netplay_local_scores.teams) for (int i=0;i<2;i++)
+                MEM32(profile+0x1fac+i*4)=netplay_match_scores.team_score[i];
         }
         InterlockedExchange(&g_netplay_view, recomp_menu_up() || !netplay_view ? 0 : netplay_view+(netplay_seats==4 ? 4 : 0));
     }

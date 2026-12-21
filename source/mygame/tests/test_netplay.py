@@ -2,8 +2,11 @@ from pathlib import Path
 import os, subprocess, tempfile, time
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as tmp:
+    motion=Path(tmp)/"motion.exe"
+    subprocess.run(["gcc","-std=c11","-I",root/"src",root/"tests/motion_test.c","-o",motion],check=True)
+    subprocess.run([motion],check=True)
     exe = Path(tmp) / "peer.exe"
-    subprocess.run(["gcc", "-std=c11", "-DLAN_TEST_LOOPBACK", "-I", root.parent/"xboxrecomp-0.16.0/src",
+    subprocess.run(["gcc", "-std=c11", "-DLAN_TEST_LOOPBACK", "-I",root/"src","-I", root.parent/"xboxrecomp-0.16.0/src",
                     root/"src/netplay.c", root/"tests/netplay_test.c", "-lws2_32","-lbcrypt", "-o", exe], check=True)
     def launch(mode, test):
         env=dict(os.environ, MOHEA_NET=mode, MOHEA_WINDOWED="0")
@@ -52,7 +55,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if denied.returncode!=2:
             raise RuntimeError("Incorrect password was not rejected")
         for i in range(4):
-            clients.append(subprocess.Popen([exe],env=dict(env,MOHEA_NAME=f"Seat {i}")))
+            clients.append(subprocess.Popen([exe],env=dict(env,TEST_RECONNECT="1",MOHEA_NAME=f"Seat {i}")))
         codes=[client.wait(15) for client in clients]
         if any(codes):
             raise RuntimeError(f"Four-player session failed {codes}")
@@ -67,11 +70,22 @@ with tempfile.TemporaryDirectory() as tmp:
                         root/"src/net_menu.c",root/"tests/discovery_test.c",
                         "-lws2_32","-lbcrypt","-o",browser],check=True)
         for i in range(4):
-            clients.append(subprocess.Popen([browser]))
+            clients.append(subprocess.Popen([browser,"server"]))
         codes=[client.wait(15) for client in clients[-4:]]
         if any(codes):
             raise RuntimeError(f"Server discovery failed {codes}")
         proc.communicate(b"stop\n",timeout=5)
+        (Path(tmp)/"lan_server.ini").write_bytes(config.read_bytes())
+        subprocess.run([browser,"launch"],cwd=tmp,timeout=12,check=True)
+        # Windows locks the executable until the one-session server exits.
+        for _ in range(50):
+            try:
+                server.unlink()
+                break
+            except PermissionError:
+                time.sleep(.05)
+        else:
+            raise RuntimeError("Menu server did not exit after Back")
     finally:
         for child in clients+[proc]:
             if child.poll() is None: child.kill()

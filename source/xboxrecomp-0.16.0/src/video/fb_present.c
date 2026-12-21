@@ -583,6 +583,46 @@ static int fb_show(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
  * corner of the game window, black = transparent. Lives on this window thread (its messages are pumped below). */
 volatile int g_show_fps;
 static HWND s_fps_hwnd;
+static SRWLOCK board_lock=SRWLOCK_INIT;
+static char board_pending[512],board_visible[512];
+
+void recomp_lan_board(const char *text)
+{
+    AcquireSRWLockExclusive(&board_lock);
+    snprintf(board_pending,sizeof board_pending,"%s",text ? text : "");
+    ReleaseSRWLockExclusive(&board_lock);
+}
+
+static void draw_board(HDC dc,RECT rc)
+{
+    int unit=rc.right/48;
+    if (unit<1) unit=1;
+    HBRUSH bg=CreateSolidBrush(RGB(28,19,15)),red=CreateSolidBrush(RGB(127,51,42));
+    FillRect(dc,&rc,bg);
+    RECT line={unit,3*unit,rc.right-unit,3*unit+2};
+    FillRect(dc,&line,red);
+    HFONT font=CreateFontA(-unit*2,unit,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,0,0,
+                            ANTIALIASED_QUALITY,FIXED_PITCH,"Consolas");
+    HFONT previous=(HFONT)SelectObject(dc,font);
+    SetBkMode(dc,TRANSPARENT);
+    SetTextColor(dc,RGB(243,227,189));
+    RECT heading={0,0,rc.right,unit*3};
+    DrawTextA(dc,"MATCH STATISTICS",-1,&heading,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+    int y=unit*4;
+    for (const char *row=board_visible;*row;) {
+        const char *end=strchr(row,'\n');
+        if (!end) break;
+        SetTextColor(dc,*row=='>' ? RGB(255,222,145) :
+                       row==board_visible ? RGB(182,153,123) : RGB(235,230,218));
+        TextOutA(dc,unit*2,y,row,(int)(end-row));
+        y+=unit*3;
+        row=end+1;
+    }
+    SelectObject(dc,previous);
+    DeleteObject(font);
+    DeleteObject(bg);
+    DeleteObject(red);
+}
 static char s_fps_text[24] = "";
 static char s_osd_text[48] = "";              /* a short message (recomp_osd_show), shown for 2.5 s in the same window */
 static volatile DWORD s_osd_until;
@@ -612,6 +652,11 @@ static LRESULT CALLBACK fps_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         const char *txt = osd_active() ? s_osd_text : s_fps_text;
         int n = (int)strlen(txt);
         GetClientRect(h, &rc);
+        if (board_visible[0]) {
+            draw_board(dc,rc);
+            EndPaint(h,&ps);
+            return 0;
+        }
         FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
         f = CreateFontA(-(rc.bottom - 4), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Consolas");
         old = (HFONT)SelectObject(dc, f);
@@ -647,7 +692,10 @@ static void fps_overlay_update(HWND game, double fps, int new_value)
     if (now - last < 150)
         return;
     last = now;
-    if (!(g_show_fps || osd_active()) || IsIconic(game) || GetForegroundWindow() != game) {
+    AcquireSRWLockShared(&board_lock);
+    memcpy(board_visible,board_pending,sizeof board_visible);
+    ReleaseSRWLockShared(&board_lock);
+    if (!(board_visible[0] || g_show_fps || osd_active()) || IsIconic(game) || GetForegroundWindow() != game) {
         if (s_fps_hwnd && IsWindowVisible(s_fps_hwnd))
             ShowWindow(s_fps_hwnd, SW_HIDE);
         return;
@@ -675,7 +723,14 @@ static void fps_overlay_update(HWND game, double fps, int new_value)
         if (h < 20)
             h = 20;
         w = osd_active() ? h * 16 : h * 6;
-        SetWindowPos(s_fps_hwnd, HWND_TOPMOST, p.x + 10, p.y + 8, w, h + 4, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (board_visible[0]) {
+            w=(c.right*4/5)/48*48;
+            int lines=0;
+            for (const char *r=board_visible;*r;r++) lines+=*r=='\n';
+            h=(5+3*lines)*(w/48);
+            SetWindowPos(s_fps_hwnd,HWND_TOPMOST,p.x+(c.right-w)/2,p.y+(c.bottom-h)/2,
+                         w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        } else SetWindowPos(s_fps_hwnd, HWND_TOPMOST, p.x + 10, p.y + 8, w, h + 4, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(s_fps_hwnd, NULL, FALSE);
     }
 }

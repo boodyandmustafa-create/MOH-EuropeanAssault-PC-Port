@@ -59,27 +59,22 @@ def menu(apt, const):
         put(clip,52,string(name),0xffffffff,add(a,words(1,event)))
         return add(a,clip)
 
-    host = button('Host','btnMultiplayer','Join',41)
-    join = button('Join','Host','ServiceRecord',40)
-    constants[0x9c4] = text('Host')
-    constants[0x9a5] = text('Join')
-    for row,offset in enumerate([0x9df8,0x9db8,host,join,0x9d78,0x9d38,0x9cf8]):
-        struct.pack_into('<f',a,offset+36,198.0+29.5*row)
-    # Intro and exit frame display lists.
-    for frame,extra in [(0x3124,[host,join]),(0x328c,[add(a,words(4,41)),add(a,words(4,40))])]:
+    online = button('Online','btnMultiplayer','ServiceRecord',41)
+    constants[0x9c4] = text('Online')
+    constants[0x9a5] = text('Online')
+    for row,offset in enumerate([0x9df8,0x9db8,online,0x9d78,0x9d38,0x9cf8]):
+        struct.pack_into('<f',a,offset+36,204.0+33*row)
+    for frame,extra in [(0x3124,online),(0x328c,add(a,words(4,41)))]:
         n,start = struct.unpack_from('<II',a,frame)
-        put(a,frame,n+2,add(a,a[start:start+n*4]+words(*extra)))
+        put(a,frame,n+1,add(a,a[start:start+n*4]+words(extra)))
 
-    # Register the additional controls with the original focus manager.
     code = bytearray(a[0x237e8:0x238ac])
-    pool = list(range(0xa1f,0xa2c))+[new(text('Host')),new(text('Join'))]
+    pool = list(range(0xa1f,0xa2c))+[new(text('Online'))]
     put(code,4,len(pool),add(a,words(*pool)))
-    # Insert at the end of the array. Directional focus follows neighbors_param.
-    for index in (5,6):
-        block = bytearray(code[0x78:0x90])
-        put(block,8,add(a,words(0xa3a)))
-        put(block,20,add(a,words(new((7,index)),new((8,index+8)))))
-        code[0x90:0x90] = block
+    block = bytearray(code[0x78:0x90])
+    put(block,8,add(a,words(0xa3a)))
+    put(block,20,add(a,words(new((7,5)),new((8,13)))))
+    code[0x90:0x90] = block
     put(a,0x21560,add(a,code))
 
     # Extend the title timeline. A lobby has an entry frame, native focus
@@ -95,7 +90,7 @@ def menu(apt, const):
         struct.pack_into('<6f',clip,16,scale,0,0,scale,x,y)
         put(clip,40,0xffffffff,0,0,string(name),0xffffffff,0)
         return add(a,clip)
-    def update():
+    def update(branch):
         # field.text = extern.LAN... through the same accessor as extern.sku
         code = bytearray()
         def op(opcode,*args):
@@ -104,7 +99,7 @@ def menu(apt, const):
         def push(*items):
             op(0x96,len(items),add(a,words(*(new((8,i)) for i in items))))
         pool = ['text','extern']
-        fields = ['Heading','Address','Status','Help']
+        fields = ['Heading'] if branch else ['Heading','Address','Status','Help','Hints']
         for field in fields:
             pool += ['read'+field,'LAN'+field]
         pool += ['LANReady', 'MP_SplitScreen']
@@ -116,23 +111,24 @@ def menu(apt, const):
             code.append(0x1c)
             push(3+i*2)
             code.extend([0x4e,0x4f])
+        if branch: return code
         # Start Multiplayer once, using the current profile and title instance.
         push(1)
         code.append(0x1c)
-        push(10)
+        push(2+2*len(fields))
         code.extend([0x4e,0x12])
         op(0x9d,14)
-        op(0x96,2,add(a,words(0xa45,new((8,11)))))
+        op(0x96,2,add(a,words(0xa45,new((8,3+2*len(fields))))))
         code.extend([0x3d,0x17])
         return code
 
-    def focus():
-        # Clone the title's active__mainmenu controller with two controls.
+    def focus(names):
+        # Clone the title's active__mainmenu controller with the visible controls.
         clip = bytearray(a[0xa550:0xa590])
         events = bytearray(a[0x21558:0x2157c])
-        code = bytearray(a[0x237e8:0x23830]+a[0x23878:0x238ac])
+        code = bytearray(a[0x237e8:0x23800+24*len(names)]+a[0x23878:0x238ac])
         pool = list(range(0xa1f,0xa2c))
-        pool[1:3] = [new(text('lanStart')),new(text('lanBack'))]
+        pool[1:1+len(names)] = [new(text(name)) for name in names]
         put(code,8,add(a,words(*pool)))
         for off in range(12,len(code)-3,4):
             ptr = read(code,off)
@@ -149,14 +145,30 @@ def menu(apt, const):
         put(clip,52,string('lanControl'),0xffffffff,add(a,words(3,add(a,events))))
         return add(a,clip)
 
-    for role in ['Host','Join']:
+    # Each page has its own timeline and explicit parent. Back never opens a socket.
+    pages = {
+        'Online': [('LAN','Local'),('Dedicated','Dedicated'),('Back','Back')],
+        'Local': [('Host','Host'),('Join','Join'),('Back','Online')],
+        'Dedicated': [('Host','ServerHost'),('Join','ServerJoin'),('Back','Online')],
+    }
+    for role in ('Host','Join','ServerHost','ServerJoin'):
+        pages[role] = [('Start Server' if role=='ServerHost' else 'Host Game' if role=='Host' else 'Join Game',
+                        'Start'+role),('Settings','Edit'+role),('Back','Dedicated' if role.startswith('Server') else 'Local')]
+    callbacks = [('Back',139)]
+    for page,items in pages.items():
         first = len(frames)//8
-        start = button('lanStart','lanBack','lanBack',45,role+' Game','Start'+role)
-        back = button('lanBack','lanStart','lanStart',42,'Back','Back')
-        struct.pack_into('<f',a,start+36,316)
-        struct.pack_into('<f',a,back+36,354)
-        labels = [place(25+i,205,'read'+key,215,y) for i,(key,y) in enumerate(
-                  [('Heading',156),('Address',204),('Status',242),('Help',265)])]
+        callbacks.append((page,first))
+        branch = page in ('Online','Local','Dedicated')
+        if not branch:
+            callbacks.extend([('Start'+page,first),('Edit'+page,first)])
+        names = ['lanStart','lanSecond','lanBack']
+        controls = []
+        for i,(label,action) in enumerate(items):
+            clip = button(names[i],names[i-1],names[(i+1)%len(items)],45-i,label,action)
+            struct.pack_into('<f',a,clip+36,(228+46*i) if branch else (300+34*i))
+            controls.append(clip)
+        fields = [('Heading',156)] if branch else [('Heading',156),('Address',185),('Status',210),('Help',235),('Hints',260)]
+        labels = [place(25+i,205,'read'+key,215,y) for i,(key,y) in enumerate(fields)]
         # Reuse the dimmer and rules from the game's main menu header.
         def decoration(offset,depth,dy):
             rec = bytearray(a[offset:offset+64])
@@ -171,14 +183,13 @@ def menu(apt, const):
         put(logo,52,string('lanLogo'))
         frame(add(a,backdrop),add(a,logo),add(a,a[0x8c00:0x8c40]),decoration(0x19ed8,22,38.75),decoration(0x19f18,23,-31.5),
               decoration(0x19f18,24,197.5))
-        frame(start,back,*labels)
-        frame(focus())
-        frame(script(update()+bytes([0])))
+        frame(*controls,*labels)
+        frame(focus(names))
+        frame(script(update(branch)+bytes([0])))
         frame(script(words(0x81,first+2)+bytes([6,0])))
-        frame(*(add(a,words(4,depth)) for depth in (1,8,22,23,24,25,26,27,28,42,45,48,57)))
+        frame(*(add(a,words(4,depth)) for depth in (1,8,22,23,24,25,26,27,28,29,43,44,45,48,57)))
     put(a,0x91c,len(frames)//8,add(a,frames))
 
-    callbacks = [('Host',445),('Join',451),('StartHost',445),('StartJoin',451),('Back',139)]
     pool = list(range(210))+[new(text(name+'LAN')) for name,_ in callbacks]
     init = bytearray(words(0x88,len(pool),add(a,words(*pool))))
     for index,(name,target) in enumerate(callbacks):
@@ -250,7 +261,7 @@ def lobby_status(a, const, root, seat):
     put(status,52,add(a,b'Connected\0'),add(a,bytes(4)))
     field=add(a,status)
     labels=['text','extern','peerLine','LANPeer']
-    def update():
+    def update(branch):
         code=bytearray(words(0x88,len(labels),add(a,words(*(text(k) for k in labels)))))
         def push(*indices):
             code.append(0x96)
