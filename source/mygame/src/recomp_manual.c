@@ -719,8 +719,8 @@ static FovRole *fov_next_role(void)
         fov_frame_clock();
         zoom_frame();
     }
-    /* Each frame starts with N world views followed by N pairs of
-     * weapon and restore calls. Keep slot zero local for scope input. */
+    /* Each frame starts with N world views followed by weapon and restore
+     * calls for each rendered viewport (only one during online play). Keep slot zero local for scope input. */
     extern int netplay_view, netplay_seats;
     int index=calls;
     if (netplay_view>1 && netplay_view<=netplay_seats && calls<netplay_seats) {

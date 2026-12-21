@@ -235,11 +235,11 @@ void game_patch_000137C0(void)
     extern void netplay_exit_frame(void);
     netplay_exit_frame();
     net_menu_frame();
+    extern volatile LONG g_netplay_view;
     int fps = netplay_active ? 60 : patch_fps();
     if (netplay_active) {
         extern int netplay_view;
         extern int recomp_menu_up(void);
-        extern volatile LONG g_netplay_view;
         extern void netplay_order(volatile float *,volatile float *);
         uint32_t first=MEM32(0x3E8D08), second=MEM32(0x3E8D0C);
         if (first>=0x80000000u && first<0x83fffc00u && second>=0x80000000u && second<0x83fffc00u)
@@ -312,6 +312,8 @@ void game_patch_000137C0(void)
                 MEM32(profile+0x1fac+i*4)=netplay_match_scores.team_score[i];
         }
         InterlockedExchange(&g_netplay_view, recomp_menu_up() || !netplay_view ? 0 : netplay_view+(netplay_seats==4 ? 4 : 0));
+    } else if (g_netplay_view) {
+        InterlockedExchange(&g_netplay_view, 0);
     }
     g_game_frames++;
     {

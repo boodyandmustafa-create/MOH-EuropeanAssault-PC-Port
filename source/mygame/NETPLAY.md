@@ -63,6 +63,8 @@ From the repository root run `python source/mygame/tests/test_netplay.py` with M
 
 ### Local build
 
+For an existing USA checkout generated before the viewport optimization, run `python source/mygame/tools/lan_view.py` once before rebuilding. Fresh generation includes this step. During online play the renderer skips remote viewport setup, scene drawing and weapon passes. All players still run game logic and camera updates. Offline splitscreen retains all views.
+
 The supplied test folders use the USA image. On a fresh checkout run the following commands from the repository root with Python, Capstone, Visual Studio 2022 C++ and CMake installed. The generation helper consolidates the translation steps and four extra indirect calls used during development. It has not been verified end to end on a clean checkout.
 
 ```powershell
