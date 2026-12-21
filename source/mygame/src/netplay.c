@@ -27,7 +27,7 @@ static struct sockaddr_in party_endpoint;
 static unsigned leader;
 int netplay_seats=2;
 unsigned netplay_elapsed;
-static int party,simulation;
+static int party,simulation,async_match;
 static int authoritative(void)
 {
     return party && roster.simulation ? simulation : slot==leader;
@@ -51,6 +51,7 @@ static struct {
     uint32_t acked, frames, action;
     DWORD last, due, last_fire, sent[STAMPS];
     struct { uint32_t weapon, value; DWORD changed; } ammo[PARTY_MAX];
+    struct { float pitch,yaw; DWORD stamp; } sights[PARTY_MAX];
     PartyInput tx;
     PartyStep rx;
     XBOX_GAMEPAD remote[PARTY_MAX],buttons;
@@ -142,6 +143,28 @@ int netplay_aiming(unsigned seat)
 }
 
 
+/* Use the shooter's camera orientation for aimed fire. The authority
+ * still owns the muzzle, projectile, recoil, collision and damage. */
+static void observe_sights(unsigned i, const XBOX_GAMEPAD *pad, float pitch, float yaw)
+{
+    if (!authoritative() || !async_match || i>=PARTY_MAX) return;
+    if (pad->bAnalogButtons[6]<=30 || !isfinite(yaw) || fabsf(yaw)>100.f ||
+        !(fabsf(pitch)<1.57f)) return;
+    flow.sights[i].pitch=pitch;
+    flow.sights[i].yaw=yaw;
+    flow.sights[i].stamp=GetTickCount();
+}
+
+int netplay_shot_angles(unsigned i, float *pitch, float *yaw)
+{
+    if (!async_match || !authoritative() || (!simulation && i==slot) ||
+        i>=PARTY_MAX || !netplay_aiming(i) || !flow.sights[i].stamp ||
+        GetTickCount()-flow.sights[i].stamp>250) return 0;
+    *pitch=flow.sights[i].pitch;
+    *yaw=flow.sights[i].yaw;
+    return 1;
+}
+
 enum Screen { OTHER, SEATS, SETTINGS, LOBBY, ROUND, RESULTS, PAUSE };
 static enum Screen stage;
 
@@ -160,7 +183,7 @@ int netplay_render_view(void)
 static unsigned age, ready, previous, confirm, consecutive, quiet, cancel_mask;
 static DWORD ping_ms, last_rx, last_ping;
 static int stalled;
-static int async_match, local_paused;
+static int local_paused;
 static volatile LONG leave_requested, show_score;
 void (*netplay_pause)(void);
 void (*netplay_notice)(const char *);
@@ -751,6 +774,11 @@ static int receive_packet(char *in)
     if (async_match && remote_stage==ROUND) {
         XBOX_GAMEPAD pad;
         memcpy(&pad,in+8,sizeof pad);
+        if (!slot && in[26]==2) {
+            float angles[2];
+            memcpy(angles,in+27+20+12,sizeof angles);
+            observe_sights(1,&pad,angles[0],angles[1]);
+        }
         lan_trigger_push(&flow.fire[1-slot],pad.bAnalogButtons[7]);
     }
     return 1;
@@ -1280,6 +1308,7 @@ static PartyInput party_sample(XBOX_GAMEPAD local)
         PartyActor a={{p.xyz[0],p.xyz[1],p.xyz[2],*p.pitch,*p.yaw},
                       *p.health,*p.maximum,p.ammo ? *p.ammo : 0,p.weapon};
         out.world.actors[i]=a;
+        if (i==slot) { out.control.pitch=a.pose[3]; out.control.yaw=a.pose[4]; }
     }
     return out;
 }
@@ -1485,8 +1514,10 @@ static void stream_frame(XBOX_GAMEPAD local)
             }
             XBOX_GAMEPAD p;
             memcpy(&p,q->pad,sizeof p);
-            if ((simulation || i!=slot) && q->screen==ROUND)
+            if ((simulation || i!=slot) && q->screen==ROUND) {
+                if (q->count==roster.count) observe_sights(i,&p,q->pitch,q->yaw);
                 lan_trigger_push(&flow.fire[i],p.bAnalogButtons[7]);
+            }
             merge_buttons(&taps[i],&p);
         }
         if (flow.rx.leader>=roster.count) { detach("Invalid leader"); return; }

@@ -246,6 +246,34 @@ uint32_t lan_local_actor(uint32_t fallback)
     return actor>=0x80000000u && actor<0x84000000u ? actor : fallback;
 }
 
+/* Footsteps are short one-shots. Use the native world-to-listener
+ * angle and the same pan field and dirty bit as sub_001AD930. */
+static void online_step_position(uint32_t emitter,uint32_t actor)
+{
+    uint32_t listener=lan_local_actor(0);
+    if (!listener) return;
+    float x=MEMF(actor+0x90)-MEMF(listener+0x90);
+    float y=MEMF(actor+0x94)-MEMF(listener+0x94);
+    float z=MEMF(actor+0x98)-MEMF(listener+0x98);
+    float d2=x*x+y*y+z*z;
+    if (!(d2<24.f*24.f)) {
+        MEM8(emitter+0x44)=1;
+        return;
+    }
+    float gain=.8f/(1.f+d2/36.f);
+    MEMF(emitter+0x10)*=gain;
+    MEMF(emitter+0x1C)*=gain;
+    uint32_t save_a=eax,save_c=ecx,save_d=edx;
+    PUSH32(esp,listener+0x30);
+    PUSH32(esp,actor+0x90);
+    PUSH32(esp,0x00141DFEu);
+    RECOMP_ABI_CALL(0x00141720u,sub_00141720);
+    esp+=8;
+    MEM32(emitter+0x50)=eax&65535;
+    MEM8(emitter+0x78)|=4;
+    eax=save_a; ecx=save_c; edx=save_d;
+}
+
 /* USA emitter registration. The split-screen mixer submits first-person
  * layers for every controller, even after localizing the 3D listener.
  * Only match known submission sites and positive player ownership. */
@@ -263,10 +291,33 @@ void game_listener_emitter(uint32_t sp)
         if (site==0x1437BB) {
             /* Movement and stop cues save the actor in different slots. */
             if (owner!=actor && MEM32(sp+0x24)!=actor) continue;
+            if (MEM32(sp+0x50)==0x11572C && MEM32(sp+0x24)==actor) {
+                uint32_t emitter=MEM32(sp+4);
+                if (!MEM32(emitter+0x48)) online_step_position(emitter,actor);
+                return;
+            }
         } else {
             uint32_t soldier=MEM32(actor+0x1CC);
             if (soldier<0x80000000u || soldier>=0x83FFE000u) continue;
-            if (!owner || owner!=(site==0x14321D ? MEM32(soldier+0x1128) : soldier)) continue;
+            if (site==0x14321D) {
+                if (!owner || owner!=MEM32(soldier+0x1128)) continue;
+                /* Keep the opponent's report audible, without the full-volume
+                 * first-person mix. Both initial and current gain are cached. */
+                float dx=MEMF(actor+0x90)-MEMF(local+0x90);
+                float dy=MEMF(actor+0x94)-MEMF(local+0x94);
+                float dz=MEMF(actor+0x98)-MEMF(local+0x98);
+                float distance=sqrtf(dx*dx+dy*dy+dz*dz);
+                if (!isfinite(distance)) return;
+                float gain=.65f/(1.f+distance/30.f);
+                uint32_t emitter=MEM32(sp+4);
+                MEMF(emitter+0x10)*=gain;
+                MEMF(emitter+0x1C)*=gain;
+                return;
+            }
+            /* Aim and weapon changes use a separate animation object.
+             * Its caller saves the current soldier's embedded interface. */
+            if (owner!=soldier && !(MEM32(sp+0x34)==0x149627 &&
+                                    MEM32(sp+0x50)==soldier+8)) continue;
         }
         /* Use the guest stop flag. Keep registration and cleanup balanced. */
         uint32_t emitter=MEM32(sp+4);
@@ -4803,9 +4854,14 @@ void game_online_shot(uint32_t sp)
     for (int i=0;i<netplay_seats;i++) {
         uint32_t pc=MEM32(0x3E8D08+4*i);
         if (pc<0x80000000u || pc>=0x83fffc00u || owner-pc>=0x100u) continue;
-        if (!netplay_aiming(i)) return;
+        extern int netplay_shot_angles(unsigned, float *, float *);
+        float remote_pitch, remote_yaw;
+        int remote=netplay_shot_angles(i,&remote_pitch,&remote_yaw);
+        if (!remote && !netplay_aiming(i)) return;
         float pitch=shot_f(pc+0x108), kick=shot_f(pc+0x14C);
         float yaw=shot_f(pc+0x110)+1.5707963f;
+        /* The packet was sampled before this shot's recoil was applied. */
+        if (remote) { pitch=remote_pitch; yaw=remote_yaw+1.5707963f; kick=0; }
         if (!(fabsf(pitch)<1.57f && kick>=0 && kick<.5f && isfinite(yaw))) return;
         float c=cosf(pitch-kick);
         float x=c*cosf(yaw), y=c*sinf(yaw), z=sinf(pitch-kick);

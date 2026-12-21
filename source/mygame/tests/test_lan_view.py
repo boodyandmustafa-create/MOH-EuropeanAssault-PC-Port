@@ -240,6 +240,12 @@ int main(void) {
 #include <assert.h>
 #include <stdint.h>
 int netplay_active=1,netplay_view=1,netplay_seats=4,aim;
+static int remote;
+int netplay_shot_angles(unsigned i,float *p,float *y) {
+    if (!remote) return 0;
+    *p=.04f; *y=-1.5707963f;
+    return 1;
+}
 int netplay_aiming(unsigned seat) { return aim==seat; }
 int aim_mode(void) { return 3; }
 static float mem[4096];
@@ -277,6 +283,10 @@ int main(void) {
         game_online_shot(0);
         assert(fabsf(MEMF(0x1004))<.00001f);
         assert(fabsf(MEMF(0x1008)-sinf(.08f))<.00001f);
+        remote=1;
+        game_online_shot(0);
+        assert(fabsf(MEMF(0x1008)-sinf(.04f))<.00001f);
+        remote=0;
     }
 }
 """)
@@ -290,7 +300,8 @@ int main(void) {
 #include <math.h>
 #include <assert.h>
 static struct { float clip_x,clip_y; } s_gpu;
-typedef struct { float hud_anchor_x; } Hud;
+volatile int g_mkb_scoped;
+typedef struct { float hud_anchor_x; int scope_mask; } Hud;
 static float anchor(Hud *pg,float *shift,float width,float l,float r,float t,float b) {
     unsigned ph=0xb4ff95b4u;
     int quarter=width<400;
@@ -311,6 +322,14 @@ int main(void) {
         if (i>=2) assert(pg.hud_anchor_x==cx);
         anchor(&pg,&shift,width,x+10,x+80,y+100,y+170);
         assert(shift>cy);
+        g_mkb_scoped=1;
+        float scale=anchor(&pg,&shift,width,x,cx,y,cy);
+        assert(pg.scope_mask && shift==cy && pg.hud_anchor_x==cx);
+        assert(scale==(i<2 ? -.5f : -1.f));
+        assert(anchor(&pg,&shift,width,cx,x+width,cy,y+240)==scale);
+        assert(shift==cy);
+        g_mkb_scoped=0;
+        assert(anchor(&pg,&shift,width,x,x+width,y,y+240)==0);
     }
 }
 """)
@@ -321,12 +340,17 @@ int main(void) {
     src.write_text("""
 #include <stdint.h>
 #include <assert.h>
-static unsigned g_lan_listener=1;
+#include <math.h>
+static float values[65536];
+#define MEMF(a) values[(a)&65535]
+static unsigned g_lan_listener=1, eax=7,ecx=8,edx=9,esp=256;
+#define PUSH32(sp,v) do { sp-=4; MEM32(sp)=v; } while(0)
+#define RECOMP_ABI_CALL(pc,f) do { eax=0x1234; esp+=4; } while(0)
 static uint32_t mem[65536];
 #define MEM32(a) mem[(a)&65535]
 #define MEM8(a) MEM32(a)
 uint32_t lan_local_actor(uint32_t fallback) { return MEM32(0x3E8D08); }
-""" + function(patches,"void game_listener_emitter(") + """
+""" + function(patches,"static void online_step_position(") + "\n" + function(patches,"void game_listener_emitter(") + """
 int main(void) {
     MEM32(0x3E8D54)=4;
     MEM32(0)=0x1B142B;
@@ -343,12 +367,36 @@ int main(void) {
             MEM32(0x28)=owners[k];
             MEM32(0x24)=k==3 ? actor : 0;
             MEM8(0x544)=0;
+            MEMF(0x510)=MEMF(0x51c)=1;
+            MEMF(actor+0x90)=i*30;
             g_lan_listener=0;
             game_listener_emitter(0);
             assert(!MEM8(0x544));
             g_lan_listener=1;
             game_listener_emitter(0);
-            assert(MEM8(0x544)==(i!=0 && k!=4));
+            assert(MEM8(0x544)==(i!=0 && k>0 && k!=4));
+            float expected=i && !k ? .65f/(1+i) : 1;
+            assert(MEMF(0x510)==expected && MEMF(0x51c)==expected);
+            if (k==3) {
+                MEM8(0x544)=0;
+                MEM32(0x50)=0x11572C;
+                MEM32(0x550)=0;
+                MEMF(actor+0x90)=i==3 ? 55.f : i*4.f;
+                game_listener_emitter(0);
+                assert(MEM8(0x544)==(i==3));
+                assert(MEM32(0x550)==((i==1 || i==2) ? 0x1234 : 0));
+                if (i==1 || i==2) assert(MEMF(0x510)>0 && MEMF(0x510)<.8f);
+                assert(eax==7 && ecx==8 && edx==9 && esp==256);
+                MEM32(0x50)=0;
+            }
+            if (k==1) {
+                MEM8(0x544)=0;
+                MEM32(0x28)=99;
+                MEM32(0x34)=0x149627;
+                MEM32(0x50)=soldier+8;
+                game_listener_emitter(0);
+                assert(MEM8(0x544)==(i!=0));
+            }
         }
     }
 }

@@ -3940,6 +3940,7 @@ static float hud_batch_k(const Nv2aGpuState *st, Nv2aGpuProgram *pg, float *shif
     float k;
     *shift = 0.0f;
     pg->hud_anchor_x=0;
+    pg->scope_mask=0;
     if ((pg->nins != 9 && pg->nins != 3) || !pg->prog || !s_vin_n)
         return 0.0f;
     k = recomp_wide_hud_k();
@@ -3976,12 +3977,26 @@ static float hud_batch_k(const Nv2aGpuState *st, Nv2aGpuProgram *pg, float *shif
             if (p[1]<t) t=p[1];
             if (p[1]>b) b=p[1];
         }
-        if (b-t>160 || r-l>width-4) return 0;
         float base=s_gpu.clip_y>120 ? 240.f : 0.f;
         float side=s_gpu.clip_x>160 ? 320.f : 0.f;
         int absolute=ph==0xb4ff95b4u;
         float y=(t+b)*.5f-(absolute ? base : 0);
         float x=(l+r)*.5f-(absolute ? side : 0);
+        /* The scope may be submitted as separate quadrants. Give all
+         * tiles a common optical centre in campaign 640x480 space. The
+         * ordinary HUD path anchors each tile separately, and the full
+         * screen exclusion previously stretched the tall ones. */
+        extern volatile int g_mkb_scoped;
+        if (g_mkb_scoped && r-l>=width*.2f && b-t>=60.f &&
+            fabsf(x-width*.5f)<=(r-l)*.5f+2.f && fabsf(y-120.f)<=(b-t)*.5f+2.f) {
+            pg->scope_mask=1;
+            pg->hud_anchor_x=side+width*.5f;
+            *shift=base+120.f;
+            /* Quarter views expand equally on both axes. Half views
+             * double only Y. Retain the same 16:10 adjustment as SP. */
+            return quarter ? 2.f*k : k;
+        }
+        if (b-t>160 || r-l>width-4) return 0;
         /* A tall centered reticle is not the lower corner compass.
          * Keep it fixed on both axes for every viewport. */
         int reticle=fabsf(x-width*.5f)<40.f && fabsf(y-120.f)<22.f;

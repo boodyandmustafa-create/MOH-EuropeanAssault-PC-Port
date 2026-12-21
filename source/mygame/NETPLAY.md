@@ -1,4 +1,4 @@
-## Experimental LAN mode - protocol 10
+## Experimental LAN mode - protocol 11
 
 ### Connect from the game menu
 
@@ -42,7 +42,7 @@ For a persistent server running separately, follow these steps.
 3. Fill every configured seat. The first connected player sets up the match. Each PC uses its own profile, character selector and camera. The server sends a shared time step and collects inputs each tick, so the slowest PC limits the group. The elected player supplies actor corrections. This is the default relay mode.
 4. During a four-player round the next connected player takes over if the leader drops and at least two players remain. Empty seats receive neutral input. An incomplete party ends when it leaves gameplay. Start a new session to replace players. A running client can reclaim its own seat during a short socket interruption. The server waits up to 1.8 seconds after detecting a broken stream. TCP failure detection can take longer. Starting a new client mid-round is unsupported.
 
-MOHEA_PASSWORD supplies a default password for menu clients and direct menu hosts. Set MOHEA_SERVER_NAME to name a direct host. The legacy netplay.cmd host path has no password protection. Use a trusted LAN. Session traffic is unencrypted. All participants need matching protocol 10 binaries and menus.
+MOHEA_PASSWORD supplies a default password for menu clients and direct menu hosts. Set MOHEA_SERVER_NAME to name a direct host. The legacy netplay.cmd host path has no password protection. Use a trusted LAN. Session traffic is unencrypted. All participants need matching protocol 11 binaries and menus.
 
 
 ### Network behavior and command line
@@ -103,6 +103,8 @@ Update lan_server.exe as well as every game executable, including any separate s
 
 ENet clients size the input queue from link acknowledgements. The relay reply time in the log also includes waiting for other seats. TCP uses the measured reply time. At 30 Hz the first two trigger samples can represent a short tap. The receiver limits that tap to 65 ms until a third pressed sample confirms sustained fire. On respawn the game waits for both actors to be alive, discards old input history and resets the local physics controller through the native teleport routine. Ordinary position errors are still smoothed.
 
-Aimed bullet direction uses the firing seat's camera angles and recoil. Cosmetic weapon rotation is suppressed while aiming. Use matching game and simulation worker builds. Run `python source/mygame/tests/test_lan_view.py` to check the projectile hook, independent aiming and reticle anchoring alongside the viewport tests.
+Protocol 11 carries each player's pitch and yaw alongside their controller input. For aimed shots the authority uses fresh camera angles from the shooter, without applying the shot's recoil twice. The authority still simulates the projectile from its own muzzle and resolves collisions and damage. This does not rewind moving targets. Protocol 10 clients and servers are incompatible.
+
+Opponent gunfire fades with distance. Opponent footsteps use the local listener's left/right direction, fade with distance and stop at 24 metres. First-person weapon handling and other movement cues stay local. Cosmetic weapon rotation is suppressed while aiming. Use matching game and simulation worker builds. Run `python source/mygame/tests/test_lan_view.py` to check the projectile hook, independent aiming and reticle anchoring alongside the viewport tests.
 
 For a two-client regression run, use separate game folders and a loopback server. Put a bidirectional UDP delay proxy on the joining client's ENet connection. Test 150 ms each way, then cycle through 25, 240, 60 and 180 ms each way every 250 ms. Compare both positions after short movements and after deaths on different floors. Check that a cross-map spawn needs only one physics reset. Compare trigger presses, projectile creation and magazine counts separately. They can differ during jitter because each client still simulates weapons locally.

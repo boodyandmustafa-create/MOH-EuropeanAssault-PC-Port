@@ -104,6 +104,7 @@ typedef struct {
     uint32_t fog_mode;
     float fog_param[2];
     float hud_k;                /* HUD scale: positive for ultrawide X, negative for netplay Y, 0 = off */
+    int scope_mask;             /* preserve the viewport edges of a scoped HUD */
     float hud_anchor_x;         /* quarter viewport campaign-space origin */
     float hud_shift;            /* ... and moved by this fraction of the picture width (edge anchoring, per batch) */
     int weapon;                 /* a first-person weapon draw (inside the stream markers of the weapon pass): lit by nv2a_gpu_weapon_* */

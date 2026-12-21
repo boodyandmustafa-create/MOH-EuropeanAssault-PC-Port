@@ -16,6 +16,7 @@ typedef struct {
     uint32_t step,stamp;
     unsigned char pad[18],screen,count,vote,action,ballot;
     uint32_t latency;
+    float pitch,yaw;
 } PartyControl;
 
 typedef struct {
