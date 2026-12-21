@@ -86,3 +86,9 @@ Run `python source/mygame/tests/test_lan_hd.py C:\path\to\DATA lan_hd` to verify
 To use the original graphics, move lan_hd out of the play folder before launching. Keep generated levels and HUD files private.
 
 The Windows build statically links ENet 1.3.18 from [upstream](https://github.com/lsalzman/enet/tree/v1.3.18). Include [its license](vendor/enet/LICENSE) when distributing the executables.
+
+## Steam Deck and Proton frame pacing
+
+The game detects Wine and Proton at startup. With the 60 FPS setting, it uses the host performance counter and releases the guest CPU during the coarse part of the wait. The OS chooses CPU placement unless you configured pinning. The hitch watchdog still logs stalls but skips suspending threads for stack samples by default. Graphics settings and network protocol are unchanged.
+
+Check play_log.txt for `[PACE] Wine/Proton frame pacing enabled`. To compare against the previous timing path, use Steam launch options `RECOMP_PROTON_PACING=0 %command%`. Remove the option to restore automatic detection. Use `RECOMP_HITCH=1` only when collecting detailed stall diagnostics.

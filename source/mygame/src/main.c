@@ -463,6 +463,8 @@ static LONGLONG hw_now(void)
  * module+offset (our exe, d3d11, the GPU driver, ...). One [HITCH-THREADS] line each. */
 #include <tlhelp32.h>
 #include <psapi.h>
+int g_proton_pacing;
+
 static void hitch_scan(void)
 {
     struct { DWORD id; HANDLE h; ULONG64 c0, d; } th[160];
@@ -754,6 +756,14 @@ static DWORD WINAPI hitch_thread(LPVOID unused)
             unsigned long long rip = 0;
             stalled = 1;
             t0 = beat;
+            /* Suspending every Wine thread can turn a network wait into
+             * another hitch. Keep timing telemetry without stack sampling. */
+            if (g_proton_pacing && !getenv("RECOMP_HITCH")) {
+                fprintf(stderr,"[HITCH] t=%lu game loop silent for %lld ms\n",
+                        (unsigned long)GetTickCount(),ms);
+                ++lines;
+                continue;
+            }
             memset(&cx, 0, sizeof cx);
             cx.ContextFlags = CONTEXT_CONTROL;
             if (SuspendThread(s_hw_target) != (DWORD)-1) {
@@ -1321,9 +1331,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 #endif
 
     diag_run_marker(); /* before rs_startup rotates the log: a run that did not end cleanly keeps its log */
+    {
+        const char *override = getenv("RECOMP_PROTON_PACING");
+        g_proton_pacing = override ? atoi(override)!=0 :
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"wine_get_version") != NULL;
+    }
     rs_startup();      /* recomp_settings.ini -> the environment (frame rate, resolution, fullscreen, Super Accuracy) */
     { extern void netplay_start(void); netplay_start(); }
     rs_install();      /* the Credits item of Options opens the Recomp Settings screen */
+    if (g_proton_pacing)
+        fprintf(stderr,"[PACE] Wine/Proton frame pacing enabled\n");
     diag_sysinfo();    /* hardware, driver and injected-DLL lines at the top of play_log.txt */
 #ifndef RECOMP_PGI
     {

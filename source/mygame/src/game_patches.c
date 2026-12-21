@@ -185,6 +185,9 @@ void game_vblank_callback(void)
 extern int netplay_active;
 extern void netplay_frame(void);
 
+extern int g_proton_pacing;
+extern void xbox_GuestFrameSleep(DWORD ms);
+
 static int patch_fps(void)
 {
     static int n = -1;
@@ -193,6 +196,10 @@ static int patch_fps(void)
         n = e ? atoi(e) : 0;
         if (n <= 60 || n > 1000)
             n = 0;
+        if (!n && g_proton_pacing) {
+            const char *hz=getenv("RECOMP_60FPS");
+            if (hz && *hz=='1') n=60;
+        }
         if (n)
             fprintf(stderr, "[GAME] frame limiter on a %d Hz host clock\n", n);
     }
@@ -384,6 +391,19 @@ loc_000137CC: ;
 
 loc_000137D1: ;
     if (fps) {                         /* PATCH: one tick of the host clock */
+        if (g_proton_pacing && last_tick) {
+            /* Sleep through the coarse portion of the remaining frame.
+             * The original counter and back-edge checks finish the wait. */
+            LARGE_INTEGER freq, now;
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&now);
+            uint64_t deadline = (last_tick+1)/fps * freq.QuadPart
+                + ((last_tick+1)%fps * freq.QuadPart + fps-1)/fps;
+            if (deadline > (uint64_t)now.QuadPart) {
+                uint64_t ms=(deadline-now.QuadPart)*1000/freq.QuadPart;
+                if (ms>=2 && ms<=17) xbox_GuestFrameSleep((DWORD)ms-1);
+            }
+        }
         while (patch_tick(fps) - last_tick < 1) {
             RECOMP_BACK_EDGE(0x000137EAu);
             YieldProcessor();

@@ -606,6 +606,10 @@ void rs_startup(void)
             { "RECOMP_FULLSCREEN", "1" }, { "RECOMP_GPU_RES", "1920x1080" },
         };
         size_t di;
+        extern int g_proton_pacing;
+        /* Leave CPU placement to the host scheduler unless explicitly configured. */
+        if (g_proton_pacing && !getenv("RECOMP_PIN_GAME"))
+            rs_putenv("RECOMP_PIN_GAME", "0");
         for (di = 0; di < sizeof k_def / sizeof k_def[0]; di++)
             if (!getenv(k_def[di][0]))
                 rs_putenv(k_def[di][0], k_def[di][1]);
