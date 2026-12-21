@@ -128,6 +128,18 @@ void netplay_stats(volatile float *health, volatile float *maximum,
 static SRWLOCK lock = SRWLOCK_INIT;
 static XBOX_INPUT_STATE pads[4];
 
+int netplay_take_teleport(unsigned seat,volatile float *xyz)
+{
+    if (seat>=4 || !prediction[seat].teleported || players[seat].xyz!=xyz) return 0;
+    prediction[seat].teleported=0;
+    return 1;
+}
+
+int netplay_aiming(unsigned seat)
+{
+    return netplay_view && seat<netplay_seats && pads[seat].Gamepad.bAnalogButtons[6]>30;
+}
+
 
 enum Screen { OTHER, SEATS, SETTINGS, LOBBY, ROUND, RESULTS, PAUSE };
 static enum Screen stage;
@@ -1194,7 +1206,7 @@ static void party_entry(XBOX_GAMEPAD local)
             return;
         }
         ping_ms=GetTickCount()-entry.request.control.stamp;
-        lan_observe(&entry.pacing,ping_ms,0,0);
+        lan_observe(&entry.pacing,lan_rtt(peer,ping_ms),0,0);
         if (tick==1 || (ping_ms>200 && tick%10==0))
             fprintf(stderr,"[NET] Entry step %u, %lu ms, %u local frames\n",
                     tick,(unsigned long)ping_ms,entry.frames);
@@ -1331,9 +1343,10 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
         /* The authority identifies the last input step it actually used.
          * Compare with our position at that step, preserving newer motion. */
         int local=slot==i;
-        int reset=a.health<=0 || *p.health<=0;
+        int alive=a.health>0 && *p.health>0 && !(pending_death&(1u<<i));
+        int reset=!alive || !prediction[i].spawned;
         uint32_t ack=host->stamp;
-        DWORD then=flow.active && ack && step-ack<WINDOW ? flow.sent[ack%STAMPS] : 0;
+        DWORD then=flow.active && ack && step-ack<STAMPS ? flow.sent[ack%STAMPS] : 0;
         if (!flow.active) {
             float gap=0;
             for (int k=0;k<3;k++) {
@@ -1343,9 +1356,9 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
             reset |= gap>=1.f || consecutive<=2;
         }
         if (!flow.active || !local || reset || (then && GetTickCount()-then<=1800)) {
-            int changed=lan_correction(&prediction[i],p.xyz,a.pose,GetTickCount(),then,local,
-                                       reset,flow.active);
-            if (!local || changed==2) { *p.pitch=a.pose[3]; *p.yaw=a.pose[4]; }
+            int changed=lan_live_pose(&prediction[i],p.xyz,a.pose,GetTickCount(),then,local,
+                                       reset,flow.active,alive);
+            if (alive && (!local || changed==2)) { *p.pitch=a.pose[3]; *p.yaw=a.pose[4]; }
         }
         if (*p.health>0 && a.health>0 && a.health<=100) *p.health=a.health;
         /* A delayed pre-shot magazine must not undo local firing. Allow
@@ -1382,6 +1395,12 @@ static int stream_mode(int enable)
 
 static void merge_buttons(XBOX_GAMEPAD *p,const XBOX_GAMEPAD *tap)
 {
+    /* Preserve a short stick flick followed by neutral between two
+     * samples. Never replace a live nonzero direction with an older one. */
+    if (!p->sThumbLX && !p->sThumbLY) {
+        p->sThumbLX=tap->sThumbLX;
+        p->sThumbLY=tap->sThumbLY;
+    }
     p->wButtons|=tap->wButtons;
     for (int i=0;i<8;i++)
         if (tap->bAnalogButtons[i]>p->bAnalogButtons[i])
@@ -1404,7 +1423,9 @@ static void stream_frame(XBOX_GAMEPAD local)
 {
     DWORD now=GetTickCount();
     if (stage==ROUND && !authoritative() && count==roster.count)
-        for (unsigned i=0;i<count;i++) lan_smooth(&prediction[i],players[i].xyz,now);
+        for (unsigned i=0;i<count;i++)
+            if (*players[i].health>0 && !(pending_death&(1u<<i)))
+                lan_smooth(&prediction[i],players[i].xyz,now);
     DWORD last_reply=flow.last;
     uint32_t applied=flow.acked; /* input used by the frame just simulated */
     ++flow.frames;
@@ -1449,7 +1470,8 @@ static void stream_frame(XBOX_GAMEPAD local)
         if (action==1 || action==2) flow.action=action;
     }
     if (received) {
-        lan_observe(&flow.pacing,now-flow.sent[flow.acked%STAMPS],now-last_reply,received);
+        DWORD elapsed=now-flow.sent[flow.acked%STAMPS];
+        lan_observe(&flow.pacing,lan_rtt(peer,elapsed),now-last_reply,received);
         flow.rx.input[flow.rx.leader].action=(unsigned char)flow.action;
         flow.action=0;
         apply_party_step(flow.rx,flow.acked,flow.sent[flow.acked%STAMPS]);
@@ -1500,7 +1522,8 @@ static void stream_frame(XBOX_GAMEPAD local)
             } else {
                 memset(&flow.fire[i],0,sizeof flow.fire[i]);
             }
-            pads[i].Gamepad.bAnalogButtons[7]=lan_trigger_read(&flow.fire[i],now,20);
+            pads[i].Gamepad.bAnalogButtons[7]=(!simulation && i==slot)
+                ? lan_trigger_read(&flow.fire[i],now,20) : lan_remote_fire(&flow.fire[i],now);
             pads[i].Gamepad.wButtons&=~16;
         }
         pads[i].dwPacketNumber=flow.frames;
@@ -1621,7 +1644,9 @@ void netplay_frame(void)
     if (async_match && stage==ROUND) {
         DWORD now=GetTickCount();
         if (slot && count==2)
-            for (unsigned i=0;i<2;i++) lan_smooth(&prediction[i],players[i].xyz,now);
+            for (unsigned i=0;i<2;i++)
+                if (*players[i].health>0 && !(pending_death&(1u<<i)))
+                    lan_smooth(&prediction[i],players[i].xyz,now);
         if (raw.bAnalogButtons[7]>30) flow.last_fire=now;
         lan_trigger_push(&flow.fire[slot],raw.bAnalogButtons[7]);
         local.Gamepad.bAnalogButtons[7]=lan_trigger_read(&flow.fire[slot],now,20);
@@ -1725,12 +1750,13 @@ void netplay_frame(void)
                 if (stats.maximum == *p.maximum && limit > 1 && limit < 100000 &&
                     *p.health > 0 && *p.health <= limit && stats.health > 0 && stats.health <= limit)
                     *p.health = stats.health;
-                if (memcmp(out+27+20*i, pose, sizeof pose)) {
+                {
                     DWORD echo;
                     memcpy(&echo,in+104,sizeof echo);
-                    int changed=lan_correction(&prediction[i],p.xyz,pose,GetTickCount(),echo,
-                                              i==slot,!async_match || stats.health<=0 || *p.health<=0,async_match);
-                    if (i!=slot || changed==2) {
+                    int changed=lan_live_pose(&prediction[i],p.xyz,pose,GetTickCount(),echo,
+                                              i==slot,!async_match,async_match,
+                                              stats.health>0 && *p.health>0 && !(pending_death&(1u<<i)));
+                    if (prediction[i].spawned && (i!=slot || changed==2)) {
                         *p.pitch=pose[3];
                         *p.yaw=pose[4];
                     }

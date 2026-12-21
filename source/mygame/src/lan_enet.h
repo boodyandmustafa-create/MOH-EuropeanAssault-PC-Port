@@ -18,4 +18,5 @@ int lan_endpoint(SOCKET s,struct sockaddr_in *endpoint);
 void lan_close(SOCKET s);
 int lan_write(SOCKET s,const void *data,int size);
 int lan_read(SOCKET s,void *data,int size,DWORD wait);
+DWORD lan_rtt(SOCKET s,DWORD fallback);
 void lan_timeout(SOCKET s,DWORD ms);

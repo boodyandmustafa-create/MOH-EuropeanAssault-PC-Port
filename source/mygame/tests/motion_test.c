@@ -63,6 +63,45 @@ int main(void)
     lan_smooth(&m,pos,333);
     assert(fabsf(pos[0]-3*first)<.0001f && !m.remaining);
     assert(m.samples[0].xyz[0]==pos[0]);
+    /* A death cancels queued smoothing. Ignore the old ack even if the
+     * new spawn is close enough to look like ordinary movement. */
+    float spawn[3]={.8f,.2f,.5f};
+    lan_record(&m,400,pos);
+    m.remaining=20;
+    m.pending[0]=1;
+    assert(!lan_live_pose(&m,pos,spawn,500,400,1,0,1,0));
+    assert(!m.count && !m.remaining && !m.spawned);
+    assert(lan_live_pose(&m,pos,spawn,550,400,1,0,1,1)==2);
+    assert(!memcmp(pos,spawn,sizeof pos));
+    /* Reproduce a cross-map respawn that the guest resolved as a
+     * launch into the air between two snapshots. */
+    pos[2]=143;
+    m.teleported=0;
+    assert(lan_live_pose(&m,pos,spawn,566,400,1,0,1,1)==2 && m.teleported);
+    assert(!memcmp(pos,spawn,sizeof pos));
+    pos[0]+=.1f;
+    assert(!lan_live_pose(&m,pos,spawn,600,400,1,0,1,1));
+    assert(!m.remaining);
+    /* A small remote step must converge even at a low render rate. */
+    for (int i=0;i<12;i++) {
+        uint32_t t=700+120*i;
+        lan_live_pose(&m,pos,spawn,t,0,0,0,1,1);
+        lan_smooth(&m,pos,t+120);
+    }
+    assert(fabsf(pos[0]-spawn[0])<.002f);
+    LanTrigger remote={0};
+    lan_trigger_push(&remote,255);
+    assert(lan_remote_fire(&remote,100)==255);
+    lan_trigger_push(&remote,255);
+    assert(lan_remote_fire(&remote,133)==255);
+    assert(!lan_remote_fire(&remote,170));
+    lan_trigger_push(&remote,0);
+    assert(!lan_remote_fire(&remote,250));
+    for (unsigned i=0;i<5;i++) {
+        lan_trigger_push(&remote,255);
+        assert(lan_remote_fire(&remote,300+i*33)==255);
+    }
+    assert(lan_remote_fire(&remote,500)==255);
     LanPacing pace={0};
     lan_observe(&pace,200,33,1);
     assert(lan_window(&pace)==8);
@@ -71,6 +110,9 @@ int main(void)
     LanPacing slow={0};
     lan_observe(&slow,600,33,1);
     assert(lan_window(&slow)==20);
+    lan_observe(&slow,40,33,1);
+    for (int i=0;i<50;i++) lan_observe(&slow,300,33,1);
+    assert(lan_window(&slow)>=10 && lan_window(&slow)<=12);
     puts("Burst trigger edges and 200 ms correction pacing passed");
     puts("Motion: delayed turns, dropped frames, wrap, convergence and teleport passed");
 }

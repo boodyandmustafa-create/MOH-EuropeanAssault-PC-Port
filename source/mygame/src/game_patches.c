@@ -311,11 +311,22 @@ void game_patch_000137C0(void)
         netplay_frame();
         /* Use the same set-health call as the game's own player command
          * at 0015C0FD. No address or function ID comes from the wire. */
+        extern int netplay_take_teleport(unsigned,volatile float *);
         extern int netplay_take_death(unsigned,volatile float *);
         for (unsigned seat=0;seat<netplay_seats;seat++) {
             uint32_t obj=MEM32(0x3E8D08+seat*4);
-            if (obj<0x80000000u || obj>=0x83fffc00u ||
-                !netplay_take_death(seat,&MEMF(obj+0x3B0))) continue;
+            if (obj<0x80000000u || obj>=0x83fffbf0u) continue;
+            /* Use the USA teleport routine. It moves the physics controller
+             * at +384 to the feet at +90, clears velocity, and updates both
+             * movement references. Writing only the feet sweeps through walls. */
+            if (netplay_take_teleport(seat,&MEMF(obj+0x90))) {
+                uint32_t save_a=eax, save_c=ecx, save_d=edx;
+                ecx=obj;
+                PUSH32(esp,0x0011F141u);
+                RECOMP_ABI_CALL(0x00119E30u, sub_00119E30);
+                eax=save_a; ecx=save_c; edx=save_d;
+            }
+            if (!netplay_take_death(seat,&MEMF(obj+0x3B0))) continue;
             uint32_t vt=MEM32(obj);
             if (vt<0x2FE5C0u || vt>=0x3554C0u) continue;
             uint32_t sv_eax=eax, sv_ecx=ecx, sv_edx=edx;
@@ -4743,6 +4754,38 @@ static void team_probe(uint32_t sp, uint32_t owner)
     fprintf(stderr, "[TEAM] owner %08X vt %08X d8 %u dist %.1f angle %.1f shot %u def %08X damage %g player_d8 %u\n", owner, MEM32(owner),
             MEM32(owner + 0xD8), (double)dist, (double)ang, cnt[i], row >= 0x80000000u ? MEM32(row) : 0u,
             row >= 0x80000000u ? (double)shot_f(row + 8) : 0.0, MEM32(game_pc_val + 0xD8));
+}
+
+/* The simulation can spawn shots for any seat, including on a worker
+ * without a local camera. Use the shooter's native angles and controller,
+ * never the viewing player's scope state. Leave hip fire and throws alone. */
+void game_online_shot(uint32_t sp)
+{
+    extern int netplay_view, netplay_seats, netplay_aiming(unsigned);
+    if (!netplay_active || !netplay_view || aim_mode()<2) return;
+    float speed=shot_f(sp+0x18);
+    uint32_t owner=MEM32(sp+0x24), dir=MEM32(sp+0x14);
+    uint32_t row=MEM32(sp+0xC);
+    /* MP SMG speed is 5, also used by throws. Check the ballistics
+     * range rather than using the campaign speed threshold alone. */
+    if (row<0x1000u || dir<0x1000u || !(speed>.5f && speed<50.f)) return;
+    float range=shot_f(row+0x14);
+    if (!(range>0 && range<250.f)) return;
+    for (int i=0;i<netplay_seats;i++) {
+        uint32_t pc=MEM32(0x3E8D08+4*i);
+        if (pc<0x80000000u || pc>=0x83fffc00u || owner-pc>=0x100u) continue;
+        if (!netplay_aiming(i)) return;
+        float pitch=shot_f(pc+0x108), kick=shot_f(pc+0x14C);
+        float yaw=shot_f(pc+0x110)+1.5707963f;
+        if (!(fabsf(pitch)<1.57f && kick>=0 && kick<.5f && isfinite(yaw))) return;
+        float c=cosf(pitch-kick);
+        float x=c*cosf(yaw), y=c*sinf(yaw), z=sinf(pitch-kick);
+        if (!(x*shot_f(dir)+y*shot_f(dir+4)+z*shot_f(dir+8)>.96f)) return;
+        MEMF(dir)=x;
+        MEMF(dir+4)=y;
+        MEMF(dir+8)=z;
+        return;
+    }
 }
 
 void game_proj_fix(uint32_t sp)

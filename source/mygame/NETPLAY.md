@@ -63,7 +63,7 @@ From the repository root run `python source/mygame/tests/test_netplay.py` with M
 
 ### Local build
 
-For an existing USA checkout generated before the viewport optimization, run `python source/mygame/tools/lan_view.py` once before rebuilding. Fresh generation includes this step. During online play the renderer skips remote viewport setup, scene drawing and weapon passes. All players still run game logic and camera updates. Offline splitscreen retains all views.
+For an existing USA checkout generated before the online shot and viewport hooks, run `python source/mygame/tools/lan_view.py` once before rebuilding. Fresh generation includes this step. During online play the renderer skips remote viewport setup, scene drawing and weapon passes. All players still run game logic and camera updates. Offline splitscreen retains all views.
 
 The supplied test folders use the USA image. On a fresh checkout run the following commands from the repository root with Python, Capstone, Visual Studio 2022 C++ and CMake installed. The generation helper consolidates the translation steps and four extra indirect calls used during development. It has not been verified end to end on a clean checkout.
 
@@ -98,3 +98,11 @@ Check play_log.txt for `[PACE] Wine/Proton frame pacing enabled`. To compare aga
 Use matching client builds on all PCs and on the optional simulation worker. Setup and character menus poll for replies while continuing to run the local game loop. Direction and button presses are queued in order, then replayed as short presses. The host controls the map and rules. After every seat has loaded, the game consumes local input each frame. The relay orders input by step. Clients target 30 Hz and adjust the number of outstanding updates to the measured round trip and delivery rate (2 to 32). Trigger presses and releases are queued separately. Small position corrections are applied over several local frames. TCP and ENet replies are polled without blocking the render loop. During a stall the last remote input expires after 250 ms without a fresh update. Local movement uses the authority's acknowledged step for corrections. Latency still delays remote actions and hit confirmation.
 
 Update lan_server.exe as well as every game executable, including any separate simulation worker. The updated server supports resuming a stream with multiple pending steps. For diagnostics only, MOHEA_LOCKSTEP=1 on every participant restores the previous synchronous gameplay path. In play_log.txt the streaming path reports local frames, network steps, pending replies and response time.
+
+## Online movement and sights
+
+ENet clients size the input queue from link acknowledgements. The relay reply time in the log also includes waiting for other seats. TCP uses the measured reply time. At 30 Hz the first two trigger samples can represent a short tap. The receiver limits that tap to 65 ms until a third pressed sample confirms sustained fire. On respawn the game waits for both actors to be alive, discards old input history and resets the local physics controller through the native teleport routine. Ordinary position errors are still smoothed.
+
+Aimed bullet direction uses the firing seat's camera angles and recoil. Cosmetic weapon rotation is suppressed while aiming. Use matching game and simulation worker builds. Run `python source/mygame/tests/test_lan_view.py` to check the projectile hook, independent aiming and reticle anchoring alongside the viewport tests.
+
+For a two-client regression run, use separate game folders and a loopback server. Put a bidirectional UDP delay proxy on the joining client's ENet connection. Test 150 ms each way, then cycle through 25, 240, 60 and 180 ms each way every 250 ms. Compare both positions after short movements and after deaths on different floors. Check that a cross-map spawn needs only one physics reset. Compare trigger presses, projectile creation and magazine counts separately. They can differ during jitter because each client still simulates weapons locally.

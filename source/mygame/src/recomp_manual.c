@@ -591,6 +591,11 @@ static double fov_blend_span(void)
 
 static float s_zoom_cur;            /* SCOPE ZOOM, defined below */
 static int scope_up(void);
+static int online_sights(void)
+{
+    extern int netplay_view, netplay_aiming(unsigned);
+    return netplay_view>0 && netplay_aiming((unsigned)netplay_view-1);
+}
 
 /* The game's fov for one call position -> the fov to use: eases jumps, then widens. */
 static float fov_step(FovRole *r, float a1, double now)
@@ -650,7 +655,7 @@ static int scope_up(void)
     extern volatile int g_mkb_aim_held;
     if (to > 1.0f && to < 60.0f)
         return 1;
-    return g_mkb_aim_held && to >= 60.0f && to < 70.0f && game_held_weapon_scoped();
+    return (g_mkb_aim_held || online_sights()) && to >= 60.0f && to < 70.0f && game_held_weapon_scoped();
 }
 int game_scope_up(void) { return scope_up(); }
 float game_zoom_scale(void) { return scope_up() ? s_zoom_cur : 1.0f; }
@@ -993,7 +998,7 @@ void game_runpose_tick(int running, float dt)
     extern volatile int g_mkb_fire_held, g_mkb_aim_held;
     static float s_rp_hold;                     /* seconds the pose stays off after the last fire / aim, so it does not flicker */
     float target, tc;
-    if (g_mkb_fire_held || g_mkb_aim_held || scope_up())
+    if (g_mkb_fire_held || g_mkb_aim_held || online_sights() || scope_up())
         s_rp_hold = 0.25f;                      /* firing or aiming: the gun must be at the muzzle the bullets leave from */
     else if (s_rp_hold > 0.0f)
         s_rp_hold -= dt;
@@ -1781,6 +1786,9 @@ static void gun_sway_view(uint32_t view)
         }
         return;
     }
+    /* Online sights must track the camera. Cosmetic weapon-only rotation
+     * moves the sight off the shot axis, especially on a controller. */
+    if (online_sights()) return;
     /* ret == 0xF463F: the weapon pass */
     if (!g->have || (!s_gs_on && !(s_rp_on > 0 && s_rp_blend > 0.0f)))
         return;

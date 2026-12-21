@@ -142,7 +142,8 @@ int main(void) {
 static uint8_t mem[256];
 #define MEM8(a) mem[a]
 #define MEM32(a) mem[a]
-static int online, movies;
+static int online, movies, shots;
+void game_online_shot(uint32_t sp) { assert(sp==32); shots++; }
 void game_movie_begin(void) { movies++; }
 void game_movie_end(void) { movies--; }
 int game_movie_skip_pressed(void) { return movies; }
@@ -155,6 +156,8 @@ int netplay_result_name(unsigned seat, char *out) {
 }
 int main(void) {
     unsigned esp=32,esi=1,eax=1;
+loc_00183C90: ;
+    assert(shots==1);
 loc_00136DA0: ;
 loc_0007F260: ;
     PUSH32(esp, esi);
@@ -226,3 +229,87 @@ int main(void) {
     subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
     subprocess.run([exe],check=True)
     print("16:10 projection, HUD and menu gate passed")
+
+    patches = (Path(__file__).resolve().parents[1]/"src/game_patches.c").read_text(encoding="utf-8")
+    src.write_text("""
+#include <math.h>
+#include <assert.h>
+#include <stdint.h>
+int netplay_active=1,netplay_view=1,netplay_seats=4,aim;
+int netplay_aiming(unsigned seat) { return aim==seat; }
+int aim_mode(void) { return 3; }
+static float mem[4096];
+static uint32_t owner;
+#define MEMF(addr) mem[((addr)&0x3fff)/4]
+static uint32_t read32(uint32_t addr) {
+    if (addr==0x24) return owner;
+    if (addr==0x14) return 0x1000;
+    if (addr==0xC) return 0x2000;
+    return 0x80000000u+((addr-0x3E8D08)/4)*0x400;
+}
+#define MEM32(addr) read32(addr)
+#define shot_f(addr) MEMF(addr)
+""" + function(patches,"void game_online_shot(") + """
+int main(void) {
+    for (unsigned i=0;i<4;i++) {
+        unsigned actor=0x80000000u+i*0x400;
+        owner=actor+0x30;
+        MEMF(0x18)=5;
+        MEMF(actor+0x110)=-1.5707963f;
+        MEMF(actor+0x108)=.1f;
+        MEMF(actor+0x14C)=.02f;
+        MEMF(0x1000)=1;
+        MEMF(0x1004)=.04f;
+        MEMF(0x1008)=0;
+        MEMF(0x2014)=120;
+        aim=(i+1)%4;
+        game_online_shot(0);
+        assert(MEMF(0x1004)==.04f);
+        aim=i;
+        MEMF(0x2014)=300;
+        game_online_shot(0);
+        assert(MEMF(0x1004)==.04f);
+        MEMF(0x2014)=120;
+        game_online_shot(0);
+        assert(fabsf(MEMF(0x1004))<.00001f);
+        assert(fabsf(MEMF(0x1008)-sinf(.08f))<.00001f);
+    }
+}
+""")
+    subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
+    subprocess.run([exe],check=True)
+    print("Aimed shots, independent seats, recoil and throw exclusion passed")
+
+    pb = (Path(__file__).resolve().parents[2] / "xboxrecomp-0.16.0/src/kernel/nv2a_pb_exec.c").read_text()
+    start=pb.index("        float base=s_gpu.clip_y",pb.index("static float hud_batch_k("))
+    src.write_text("""
+#include <math.h>
+#include <assert.h>
+static struct { float clip_x,clip_y; } s_gpu;
+typedef struct { float hud_anchor_x; } Hud;
+static float anchor(Hud *pg,float *shift,float width,float l,float r,float t,float b) {
+    unsigned ph=0xb4ff95b4u;
+    int quarter=width<400;
+    float k=-.5f;
+""" + pb[start:pb.index("        return k;",start)] + """
+    return k;
+}
+int main(void) {
+    for(int i=0;i<6;i++) {
+        Hud pg={0};
+        float shift;
+        float width=i<2 ? 640 : 320;
+        float x=s_gpu.clip_x=i>=2 && (i&1) ? 320 : 0;
+        float y=s_gpu.clip_y=i==1 || i>=4 ? 240 : 0;
+        float cx=x+width/2,cy=y+120;
+        anchor(&pg,&shift,width,cx-40,cx+40,cy-40,cy+40);
+        assert(shift==cy);
+        if (i>=2) assert(pg.hud_anchor_x==cx);
+        anchor(&pg,&shift,width,x+10,x+80,y+100,y+170);
+        assert(shift>cy);
+    }
+}
+""")
+    subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
+    subprocess.run([exe],check=True)
+    print("Tall reticles stay centered in all online viewports")

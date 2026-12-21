@@ -3982,11 +3982,14 @@ static float hud_batch_k(const Nv2aGpuState *st, Nv2aGpuProgram *pg, float *shif
         int absolute=ph==0xb4ff95b4u;
         float y=(t+b)*.5f-(absolute ? base : 0);
         float x=(l+r)*.5f-(absolute ? side : 0);
-        int dial=(b-t>55 && y>118);
+        /* A tall centered reticle is not the lower corner compass.
+         * Keep it fixed on both axes for every viewport. */
+        int reticle=fabsf(x-width*.5f)<40.f && fabsf(y-120.f)<22.f;
+        int dial=!reticle && b-t>55 && y>118;
         *shift=base+(y<80 ? (base ? 36.f : 0.f) :
                      y>142 || dial ? (base ? 240.f : 204.f) : 120.f);
         if (quarter) {
-            int center=y>=80 && y<=142 && !dial && x>120 && x<200;
+            int center=reticle || (y>=80 && y<=142 && !dial && x>120 && x<200);
             pg->hud_anchor_x=side+(center ? 160.f :
                 x<(side ? 136.f : 184.f) ? (side ? 48.f : 0.f) : (side ? 320.f : 272.f));
         }

@@ -193,6 +193,15 @@ int lan_endpoint(SOCKET id,struct sockaddr_in *endpoint)
     endpoint->sin_port=htons(l->peer->address.port-1);
     return 1;
 }
+/* Ordered relay replies include time waiting for the other players.
+ * ENet ACKs measure this link independently of their queues. */
+DWORD lan_rtt(SOCKET id,DWORD fallback)
+{
+    if (!lan_is_enet(id)) return fallback;
+    Link *l=link_for(id);
+    return l->ready && !l->lost && l->peer ? l->peer->roundTripTime : fallback;
+}
+
 void lan_timeout(SOCKET id,DWORD ms) { link_for(id)->timeout=ms; }
 
 int lan_write(SOCKET id,const void *data,int size)

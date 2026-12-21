@@ -14,6 +14,8 @@ typedef struct {
     float pending[3];
     uint32_t applied;
     unsigned remaining;
+    int spawned;
+    int teleported;
 } LanMotion;
 
 static void lan_record(LanMotion *m, uint32_t stamp, const volatile float *xyz)
@@ -36,6 +38,9 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
             if (m->samples[i].stamp==ack) { reference=m->samples[i].xyz; break; }
         }
     }
+    /* Never compare the new life to an input from before its spawn.
+     * Acknowledgements can repeat while the host is waiting for input. */
+    if (stream && local && !snap && ack && !reference) return 0;
     float delta[3],dist=0;
     for (int k=0;k<3;k++) {
         delta[k]=host[k]-(reference ? reference[k] : xyz[k]);
@@ -46,10 +51,11 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
     if (snap || dist>=4.f || !isfinite(dist)) {
         for (int k=0;k<3;k++) xyz[k]=host[k];
         m->count=m->remaining=0;
+        m->teleported=1;
         return 2;
     }
     m->remaining=0;
-    if (dist<(local ? .0009f : .000025f)) return 0;
+    if (dist<(local ? .0001f : .000001f)) return 0;
     if (dt>50) dt=50;
     float factor=1.f-expf(-(float)dt/(local ? 105.f : 32.f));
     float max_step=(local ? .003f : .012f)*dt;
@@ -70,6 +76,29 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
     return 1;
 }
 
+/* Dead and loading actors may still have the last life's transform.
+ * Wait for both native actors to be alive before copying a spawn. */
+static int lan_live_pose(LanMotion *m, volatile float *xyz, const float *host,
+                         uint32_t now, uint32_t ack, int local, int reset,
+                         int stream, int alive)
+{
+    if (!alive) {
+        memset(m,0,sizeof *m);
+        return 0;
+    }
+    /* A collision impulse can invalidate the current position even
+     * when the old acknowledged sample agreed with the host. */
+    float gap=0;
+    for (int k=0;k<3;k++) {
+        float d=xyz[k]-host[k];
+        gap+=d*d;
+    }
+    if (!isfinite(gap) || gap>64.f) reset=1;
+    if (!m->spawned) reset=1;
+    m->spawned=1;
+    return lan_correction(m,xyz,host,now,ack,local,reset,stream);
+}
+
 static int lan_reconcile(LanMotion *m, volatile float *xyz, const float *host,
                          uint32_t now, uint32_t ack, int local, int snap)
 {
@@ -80,7 +109,7 @@ static void lan_smooth(LanMotion *m, volatile float *xyz, uint32_t now)
 {
     if (!m->remaining) return;
     unsigned dt=now-m->applied;
-    if (dt>100) { m->remaining=0; return; }
+    if (dt>250) { m->remaining=0; return; }
     if (dt>m->remaining) dt=m->remaining;
     for (int k=0;k<3;k++) {
         float d=m->pending[k]*dt/m->remaining;
@@ -97,10 +126,13 @@ static void lan_smooth(LanMotion *m, volatile float *xyz, uint32_t now)
 typedef struct {
     unsigned char value, last, edges[16], count;
     uint32_t changed;
+    unsigned held_samples;
 } LanTrigger;
 
 static void lan_trigger_push(LanTrigger *t, unsigned char v)
 {
+    if (v<=30) t->held_samples=0;
+    else if (t->held_samples<3) ++t->held_samples;
     if ((v>30)!=(t->last>30)) {
         if (t->count==16) { /* discard the oldest complete pair */
             memmove(t->edges,t->edges+2,14);
@@ -124,7 +156,18 @@ static unsigned char lan_trigger_read(LanTrigger *t, uint32_t now, unsigned min_
     return t->value;
 }
 
-/* Bound the input pipeline by the lowest observed round trip and the
+/* At 30 Hz one or two samples can represent a tap. Do not turn
+ * a delayed release into a full burst. A third pressed sample
+ * confirms sustained fire and uses the normal input expiry. */
+static unsigned char lan_remote_fire(LanTrigger *t, uint32_t now)
+{
+    unsigned char v=lan_trigger_read(t,now,20);
+    if (v>30 && !t->count && t->held_samples<3 && now-t->changed>=65)
+        return 0;
+    return v;
+}
+
+/* Bound the input pipeline by the recent round trip and the
  * relay's actual throughput. A slow peer must not inflate its own budget
  * by making our queued updates older. One spare packet absorbs jitter. */
 typedef struct {
@@ -134,7 +177,11 @@ typedef struct {
 
 static void lan_observe(LanPacing *p, unsigned rtt, unsigned elapsed, unsigned replies)
 {
-    if (!p->measured || rtt<p->rtt) p->rtt=rtt;
+    /* A lifetime minimum starves the pipeline after a route change.
+     * Smooth short spikes and cap queuing feedback from long stalls. */
+    if (rtt>1000) rtt=p->measured ? p->rtt : 1000;
+    if (!p->measured) p->rtt=rtt;
+    else p->rtt=(7*p->rtt+rtt+4)/8;
     p->measured=1;
     if (replies && elapsed<1000) {
         unsigned spacing=elapsed/replies;

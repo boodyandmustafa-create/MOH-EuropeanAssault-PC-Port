@@ -14,6 +14,7 @@ extern int netplay_view;
 void netplay_start(void);
 void netplay_frame(void);
 int netplay_take_death(unsigned,volatile float *);
+int netplay_take_teleport(unsigned,volatile float *);
 float netplay_damage(unsigned,float,float);
 void netplay_grenade(uint32_t,volatile float *,volatile float *);
 void netplay_order(volatile float *,volatile float *);
@@ -222,7 +223,7 @@ int main(void)
         netplay_screen("mp_rounddescription");
         if (g_network_menu_input) return 22;
         DWORD start=GetTickCount();
-        unsigned frames=0, corrections=0, flights=0, deaths=0;
+        unsigned frames=0, corrections=0, flights=0, deaths=0, respawns=0;
         do {
             float a[5]={1}, b[5]={2}, hp=player ? 90 : 70, max=100;
             float hp2=100;
@@ -237,6 +238,10 @@ int main(void)
             netplay_grenade(123,pos,&life);
             if (player && life==120 && pos[0]==1) flights++;
             netplay_frame();
+            if (netplay_take_teleport(1,a)) return 96;
+            int warped=netplay_take_teleport(1,b);
+            if (netplay_take_teleport(1,b) || (warped && !player)) return 97;
+            if (warped && deaths) respawns++;
             deaths+=netplay_take_death(1,&hp2);
             if (netplay_take_death(1,&hp2) || netplay_take_death(0,&hp)) return 11;
             if (!xbox_network_input || (++frames>=2 && netplay_view!=player+1)) return 3;
@@ -244,7 +249,7 @@ int main(void)
             if (netplay_damage(0,0,100)!=100 || (!player && netplay_damage(0,70,0)!=0)) return 10;
             Sleep(player ? 45 : 1);
         } while (GetTickCount()-start<1600);
-        if (deaths!=player) return 12;
+        if (deaths!=player || respawns!=player) return 12;
         printf("Async %u: %u updates\n",player,frames);
         if ((!player && frames<50) || (player && (corrections<5 || flights<5))) return 4;
         netplay_screen("mp_stats");
