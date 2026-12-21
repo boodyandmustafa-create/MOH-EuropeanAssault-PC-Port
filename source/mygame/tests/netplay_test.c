@@ -56,6 +56,31 @@ int main(void)
         int independent=getenv("TEST_WORKER")!=NULL;
         int worker=independent && !strcmp(getenv("MOHEA_NET"),"simulation");
         if (netplay_seats!=4 || player>=4) return 20;
+        if (getenv("TEST_ENTRY")) {
+            /* One seat holds the entire server barrier. Other clients must
+             * keep processing local menus and registering controllers. */
+            if (player==3) Sleep(800);
+            DWORD start=GetTickCount();
+            netplay_screen("mp_4photseat");
+            for (frame=1; frame<=100; ++frame) {
+                netplay_frame();
+                if (!xbox_network_input || xbox_network_input(0,&result) ||
+                    result.dwPacketNumber!=frame) return 26;
+                if (frame==90 && (xbox_network_input(1,&result) ||
+                    result.Gamepad.bAnalogButtons[0]!=255)) return 27;
+            }
+            if (GetTickCount()-start>500) return 28;
+            netplay_screen("mp_creategame");
+            for (frame=1;frame<=600;frame++) {
+                netplay_frame();
+                if (!xbox_network_input || xbox_network_input(0,&result)) return 29;
+                if (result.Gamepad.sThumbLX) break; /* synchronized host input */
+                Sleep(5);
+            }
+            if (frame>600) return 30;
+            printf("Seat %u passed delayed menu entry\n", player+1);
+            return 0;
+        }
         netplay_screen("mp_creategame");
         if (!g_network_menu_input) return 21;
         netplay_screen("mp_rounddescription");

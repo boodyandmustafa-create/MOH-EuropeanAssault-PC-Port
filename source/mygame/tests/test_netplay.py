@@ -79,6 +79,15 @@ with tempfile.TemporaryDirectory() as tmp:
         if any(codes):
             raise RuntimeError(f"Four-player session failed {codes}")
         wait_lobby()
+        for i in range(4):
+            entry=dict(env,TEST_ENTRY="1")
+            if i%2:
+                entry["MOHEA_TCP_ONLY"]="1"
+            clients.append(subprocess.Popen([exe],env=entry))
+        codes=[client.wait(15) for client in clients[-4:]]
+        if any(codes):
+            raise RuntimeError(f"Delayed menu entry failed {codes}")
+        wait_lobby()
         # Disconnect the leader during gameplay. All remaining seats
         # must observe the next player's authoritative snapshot.
         for i in range(4):

@@ -39,6 +39,14 @@ static volatile LONG host_action;
 static unsigned action_age;
 static DWORD read_pad(DWORD port, XBOX_INPUT_STATE *state);
 static uint32_t tick;
+/* Before map selection each machine loads its own profile and registers
+ * its virtual controllers. These frames do not require remote input. */
+static struct {
+    PartyInput request;
+    PartyStep reply;
+    unsigned received, frames;
+    int pending, done;
+} entry;
 /* Only retain locally observed players between the look update and the
  * next frame boundary. The network carries values, never guest pointers.
  * Reorder the look updates by the local controller table each frame. */
@@ -835,6 +843,7 @@ static void activate_peer(void)
     memset(&netplay_match_scores,0,sizeof netplay_match_scores);
     used=flight_stamp=0;
     memset(flights,0,sizeof flights);
+    memset(&entry,0,sizeof entry);
     tick=last_sequence=tx=rx=consecutive=quiet=age=ready=previous=confirm=0;
     last_rx=GetTickCount();
     remote_stamp=ping_ms=mismatches=corrections=count=0;
@@ -957,6 +966,7 @@ void netplay_start(void)
     activate_peer();
 }
 
+static int party_resume(PartyInput *out,PartyStep *all);
 static int party_exchange(PartyInput *out,PartyStep *all)
 {
 #ifdef LAN_TEST_LOOPBACK
@@ -968,6 +978,11 @@ static int party_exchange(PartyInput *out,PartyStep *all)
 #endif
         if (party_io(peer,all,sizeof *all,0)) return 1;
     }
+    return party_resume(out,all);
+}
+
+static int party_resume(PartyInput *out,PartyStep *all)
+{
     if (!party_endpoint.sin_port) return 0;
     if (simulation) return 0;
     notice("Connection lost. Reconnecting...");
@@ -1011,6 +1026,82 @@ failed:
 
 /* The console server relays a single ordered frame to every seat. Keep
  * this lockstep path independent from the two-player UDP transport. */
+/* One ordered heartbeat at a time. Never wait for a full round trip on
+ * the render thread during entry. Keep partial TCP reads across frames. */
+static int entry_poll(void)
+{
+    while (entry.received<sizeof entry.reply) {
+        if (GetTickCount()-entry.request.control.stamp>=30000) return -1;
+        if (!lan_is_enet(peer)) {
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(peer,&rd);
+            struct timeval zero={0};
+            int state=select(0,&rd,NULL,NULL,&zero);
+            if (state<=0) return state;
+        }
+        int n=lan_read(peer,(char*)&entry.reply+entry.received,
+                       (int)(sizeof entry.reply-entry.received),0);
+        if (n<0 && WSAGetLastError()==WSAEWOULDBLOCK) return 0;
+        if (n<=0) return -1;
+        entry.received+=(unsigned)n;
+    }
+    return 1;
+}
+
+static void party_entry(XBOX_GAMEPAD local)
+{
+    int state=0;
+    ++entry.frames;
+    if (!entry.pending) {
+        entry.request.control.step=tick;
+        entry.request.control.screen=(unsigned char)stage;
+        entry.request.control.stamp=GetTickCount();
+        entry.received=0;
+        entry.pending=1;
+        if (!party_io(peer,&entry.request,sizeof entry.request,1)) state=-1;
+    }
+    if (!state) state=entry_poll();
+    if (state<0) {
+        fprintf(stderr,"[NET] Entry transport failed at step %u (%u bytes, error %d)\n",
+                tick,entry.received,WSAGetLastError());
+        if (!party_resume(&entry.request,&entry.reply)) { detach("Entry disconnected"); return; }
+        state=1;
+    }
+    if (state==1) {
+        PartyStep *r=&entry.reply;
+        if (r->leader>=roster.count || !(r->connected&(1u<<r->leader)) ||
+            (!simulation && (!(r->connected&(1u<<slot)) || r->input[slot].step!=tick))) {
+            detach("Invalid entry response");
+            return;
+        }
+        ping_ms=GetTickCount()-entry.request.control.stamp;
+        if (tick==1 || (ping_ms>200 && tick%10==0))
+            fprintf(stderr,"[NET] Entry step %u, %lu ms, %u local frames\n",
+                    tick,(unsigned long)ping_ms,entry.frames);
+        /* Wait for all profiles, including the simulation worker, before
+         * switching to shared host input. An early host must not stall. */
+        if (stage==SETTINGS && entry.request.control.screen==SETTINGS &&
+            r->world_screen==SETTINGS) {
+            int ready_for_setup=1;
+            for (unsigned i=0;i<roster.count;i++)
+                if (r->input[i].screen!=SETTINGS) ready_for_setup=0;
+            if (ready_for_setup) {
+                entry.done=1;
+                fprintf(stderr,"[NET] All seats reached setup at step %u\n",tick);
+            }
+        }
+        entry.pending=0;
+    }
+    count=used=0;
+    AcquireSRWLockExclusive(&lock);
+    memset(pads,0,sizeof pads);
+    if (stage==OTHER) pads[0].Gamepad=local;
+    else if (stage==SEATS) { ++age; lobby_input(); }
+    for (int i=0;i<netplay_seats;i++) pads[i].dwPacketNumber=entry.frames;
+    ReleaseSRWLockExclusive(&lock);
+}
+
 static void party_frame(XBOX_GAMEPAD local)
 {
     PartyInput out={0};
@@ -1136,7 +1227,11 @@ void netplay_frame(void)
     XBOX_INPUT_STATE local = {0};
     char out[PACKET] = {'M','E','A',LAN_VERSION}, in[PACKET]={0};
     if (InterlockedExchange(&leave_requested,0)) { detach("Left session"); return; }
-    uint32_t seq = htonl(++tick);
+    if (party && !entry.done && !entry.pending && stage!=OTHER && stage!=SEATS &&
+        (stage!=SETTINGS || !entry.frames))
+        entry.done=1;
+    if (!party || !entry.pending) ++tick;
+    uint32_t seq = htonl(tick);
     _Static_assert(sizeof(XBOX_GAMEPAD) == 18, "Xbox gamepad wire layout");
     if (xbox_InputPollLocal(0, &local) != ERROR_SUCCESS)
         memset(&local, 0, sizeof local);
@@ -1163,13 +1258,15 @@ void netplay_frame(void)
         /* The local worker has its own initialized game profile. Once at
          * the multiplayer screen only server-delivered pads are used. */
         memset(&local,0,sizeof local);
-        if (stage==OTHER && tick>=900) {
-            unsigned phase=tick%600;
+        unsigned clock=entry.done ? tick : entry.frames+1;
+        if (stage==OTHER && clock>=900) {
+            unsigned phase=clock%600;
             if (phase>=300 && phase<320) local.Gamepad.wButtons=16;
             if (phase>=450 && phase<470) local.Gamepad.wButtons=2;
             if (phase<20) local.Gamepad.bAnalogButtons[0]=255;
         }
     }
+    if (party && !entry.done) { party_entry(local.Gamepad); return; }
     if (party) { party_frame(local.Gamepad); return; }
     if (stage==RESULTS) out[131]=(char)ballots[slot];
     memcpy(out+4, &seq, 4);
