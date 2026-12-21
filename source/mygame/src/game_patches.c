@@ -246,6 +246,35 @@ uint32_t lan_local_actor(uint32_t fallback)
     return actor>=0x80000000u && actor<0x84000000u ? actor : fallback;
 }
 
+/* USA emitter registration. The split-screen mixer submits first-person
+ * layers for every controller, even after localizing the 3D listener.
+ * Only match known submission sites and positive player ownership. */
+void game_listener_emitter(uint32_t sp)
+{
+    if (!g_lan_listener || MEM32(sp)!=0x1B142B) return;
+    uint32_t local=lan_local_actor(0);
+    if (!local) return;
+    uint32_t site=MEM32(sp+0x1c);
+    if (site!=0x14321D && site!=0x149F83 && site!=0x1437BB) return;
+    uint32_t owner=MEM32(sp+0x28);
+    for (unsigned i=0;i<4 && i<MEM32(0x3E8D54);++i) {
+        uint32_t actor=MEM32(0x3E8D08+i*4);
+        if (actor==local || actor<0x80000000u || actor>=0x83FFF000u) continue;
+        if (site==0x1437BB) {
+            /* Movement and stop cues save the actor in different slots. */
+            if (owner!=actor && MEM32(sp+0x24)!=actor) continue;
+        } else {
+            uint32_t soldier=MEM32(actor+0x1CC);
+            if (soldier<0x80000000u || soldier>=0x83FFE000u) continue;
+            if (!owner || owner!=(site==0x14321D ? MEM32(soldier+0x1128) : soldier)) continue;
+        }
+        /* Use the guest stop flag. Keep registration and cleanup balanced. */
+        uint32_t emitter=MEM32(sp+4);
+        MEM8(emitter+0x44)=1;
+        return;
+    }
+}
+
 void game_patch_000137C0(void)
 {
     static uint64_t last_tick;

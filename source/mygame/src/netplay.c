@@ -50,6 +50,7 @@ static struct {
     int active, remaining, have;
     uint32_t acked, frames, action;
     DWORD last, due, last_fire, sent[STAMPS];
+    struct { uint32_t weapon, value; DWORD changed; } ammo[PARTY_MAX];
     PartyInput tx;
     PartyStep rx;
     XBOX_GAMEPAD remote[PARTY_MAX],buttons;
@@ -1283,6 +1284,34 @@ static PartyInput party_sample(XBOX_GAMEPAD local)
     return out;
 }
 
+/* The guest simulates every weapon. Remember native changes separately
+ * from our own corrections so a delayed pre-reload snapshot cannot undo
+ * the transfer between reserve and magazine. Echo is in our clock domain. */
+static void reconcile_ammo(unsigned i, Player p, uint32_t weapon, uint32_t value,
+                           int local, int reset, DWORD echo)
+{
+    if (!p.ammo || !p.weapon) return;
+    DWORD now=GetTickCount();
+    {
+        uint32_t current=*p.ammo;
+        if (reset || !flow.ammo[i].weapon) flow.ammo[i].changed=0;
+        else if (flow.ammo[i].weapon!=p.weapon || current!=flow.ammo[i].value)
+            flow.ammo[i].changed=now;
+        flow.ammo[i].weapon=p.weapon;
+        flow.ammo[i].value=current;
+        if (flow.ammo[i].changed) {
+            DWORD age=now-flow.ammo[i].changed;
+            /* Remote animation can precede its matching snapshot by a few frames. */
+            if (age<100) return;
+            if (local && age<1800 && (!echo || (LONG)(echo-flow.ammo[i].changed)<100)) return;
+            if (local && age<500 && flow.last_fire && now-flow.last_fire<500+2*ping_ms) return;
+        }
+    }
+    if (weapon!=p.weapon || (value>>16)>1000 || (value&65535)>10000) return;
+    *p.ammo=value;
+    flow.ammo[i].value=value;
+}
+
 static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
 {
     if (all.leader>=roster.count || (!simulation && !(all.connected&(1u<<slot))) ||
@@ -1361,12 +1390,7 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
             if (alive && (!local || changed==2)) { *p.pitch=a.pose[3]; *p.yaw=a.pose[4]; }
         }
         if (*p.health>0 && a.health>0 && a.health<=100) *p.health=a.health;
-        /* A delayed pre-shot magazine must not undo local firing. Allow
-         * the authority to repair a mismatch once inputs have settled. */
-        int firing=flow.active && local && (flow.send_fire.count || flow.send_fire.last>30 ||
-            (flow.last_fire && GetTickCount()-flow.last_fire<500+2*ping_ms));
-        if ((!firing || reset) && p.ammo && p.weapon && p.weapon==a.weapon && (a.ammo>>16)<=1000 && (a.ammo&65535)<=10000)
-            *p.ammo=a.ammo;
+        reconcile_ammo(i,p,a.weapon,a.ammo,flow.active && local,!flow.active || reset,then);
     }
     return same;
 }
@@ -1739,10 +1763,10 @@ void netplay_frame(void)
                 if (async_match && confirmed_hp[i]>0 && stats.health==0 && *p.health>0)
                     pending_death |= 1u<<i;
                 confirmed_hp[i]=stats.health;
-                if (!(async_match && i==slot && flow.last_fire && GetTickCount()-flow.last_fire<500+2*ping_ms) &&
-                    p.ammo && p.weapon && p.weapon == stats.weapon &&
-                    (stats.ammo >> 16) <= 1000 && (stats.ammo & 65535) <= 10000)
-                    *p.ammo = stats.ammo;
+                DWORD ammo_echo;
+                memcpy(&ammo_echo,in+104,sizeof ammo_echo);
+                reconcile_ammo(i,p,stats.weapon,stats.ammo,async_match && i==slot,
+                               !async_match || stats.health<=0 || *p.health<=0 || !prediction[i].spawned,ammo_echo);
                 /* Never resurrect a corpse or bypass the guest death event. */
                 /* The USA Death Match build reports 0 for the optional cap
                  * even when both soldiers spawn with 100 health. */
@@ -1783,6 +1807,7 @@ void netplay_frame(void)
         async_match=1;
         memset(flow.fire,0,sizeof flow.fire);
         flow.last_fire=0;
+        memset(flow.ammo,0,sizeof flow.ammo);
         memcpy(latest,in,PACKET);
         have_latest=1;
         fprintf(stderr,"[NET] asynchronous match at %u\n",tick);

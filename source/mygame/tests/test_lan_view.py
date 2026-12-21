@@ -147,6 +147,8 @@ void game_online_shot(uint32_t sp) { assert(sp==32); shots++; }
 void game_movie_begin(void) { movies++; }
 void game_movie_end(void) { movies--; }
 int game_movie_skip_pressed(void) { return movies; }
+static unsigned emitter_sp;
+void game_listener_emitter(uint32_t sp) { emitter_sp=sp; }
 #define PUSH32(a,b) ((void)0)
 uint32_t lan_local_actor(uint32_t fallback) { return online ? 42 : fallback; }
 int netplay_result_name(unsigned seat, char *out) {
@@ -156,6 +158,8 @@ int netplay_result_name(unsigned seat, char *out) {
 }
 int main(void) {
     unsigned esp=32,esi=1,eax=1;
+loc_001B0B00: ;
+    assert(emitter_sp==esp);
 loc_00183C90: ;
     assert(shots==1);
 loc_00136DA0: ;
@@ -313,3 +317,42 @@ int main(void) {
     subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
     subprocess.run([exe],check=True)
     print("Tall reticles stay centered in all online viewports")
+
+    src.write_text("""
+#include <stdint.h>
+#include <assert.h>
+static unsigned g_lan_listener=1;
+static uint32_t mem[65536];
+#define MEM32(a) mem[(a)&65535]
+#define MEM8(a) MEM32(a)
+uint32_t lan_local_actor(uint32_t fallback) { return MEM32(0x3E8D08); }
+""" + function(patches,"void game_listener_emitter(") + """
+int main(void) {
+    MEM32(0x3E8D54)=4;
+    MEM32(0)=0x1B142B;
+    MEM32(4)=0x500;
+    for (unsigned i=0;i<4;i++) {
+        unsigned actor=0x81001000+0x1000*i, soldier=actor+0x300;
+        MEM32(0x3E8D08+4*i)=actor;
+        MEM32(actor+0x1CC)=soldier;
+        MEM32(soldier+0x1128)=actor+0x600;
+        unsigned sites[]={0x14321D,0x149F83,0x1437BB,0x1437BB,0x143540};
+        unsigned owners[]={actor+0x600,soldier,actor,0,actor};
+        for (int k=0;k<5;k++) {
+            MEM32(0x1c)=sites[k];
+            MEM32(0x28)=owners[k];
+            MEM32(0x24)=k==3 ? actor : 0;
+            MEM8(0x544)=0;
+            g_lan_listener=0;
+            game_listener_emitter(0);
+            assert(!MEM8(0x544));
+            g_lan_listener=1;
+            game_listener_emitter(0);
+            assert(MEM8(0x544)==(i!=0 && k!=4));
+        }
+    }
+}
+""")
+    subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
+    subprocess.run([exe],check=True)
+    print("Emitter ownership passed for local, remote, world and offline sounds")

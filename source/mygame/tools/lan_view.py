@@ -92,6 +92,7 @@ def install_presentation(gen):
     # Use the original callback exits (both restore ESI). The movie
     # player is synchronous and has one return site at 0x13738B.
     edits = {
+        0x1B0B00: "\n    { extern void game_listener_emitter(uint32_t); game_listener_emitter(esp); }",
         0x183C90: "\n    { extern void game_online_shot(uint32_t); game_online_shot(esp); }",
         0x136DA0: "\n    { extern void game_movie_begin(void); game_movie_begin(); }",
         0x13738B: "\n    { extern void game_movie_end(void); game_movie_end(); }",
