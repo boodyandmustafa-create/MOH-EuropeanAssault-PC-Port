@@ -39,13 +39,15 @@ static volatile LONG host_action;
 static unsigned action_age;
 static DWORD read_pad(DWORD port, XBOX_INPUT_STATE *state);
 static uint32_t tick;
-/* Before map selection each machine loads its own profile and registers
- * its virtual controllers. These frames do not require remote input. */
+/* The network step counter advances only on sends. USB, animations and
+ * the ready countdown use local frames even during a long round trip. */
 static struct {
     PartyInput request;
     PartyStep reply;
     unsigned received, frames;
-    int pending, done;
+    int pending, done, shared, sent;
+    unsigned pulse, queued, repeat;
+    XBOX_GAMEPAD previous, queue[32], replay[PARTY_MAX];
 } entry;
 /* Only retain locally observed players between the look update and the
  * next frame boundary. The network carries values, never guest pointers.
@@ -358,6 +360,15 @@ void netplay_screen(const char *name)
         if (best) notice(best<0 ? "Map vote tied" : maps[best]);
     }
     stage=next;
+    if (party && entry.done && (next==SETTINGS || next==LOBBY || next==SEATS)) {
+        /* Re-enter setup after results without resetting the wire sequence. */
+        entry.done=0;
+        async_match=netplay_view=netplay_transition=consecutive=0;
+        memset(history,0,sizeof history);
+    }
+    entry.shared=entry.sent=0;
+    entry.pulse=entry.queued=entry.repeat=0;
+    memset(&entry.previous,0,sizeof entry.previous);
     /* The USA game reports gameplay during Create Game. In that mode
      * Right can issue a squad order and Up can prime a grenade. */
     InterlockedExchange(&g_network_menu_input, next==SETTINGS || next==LOBBY);
@@ -1049,11 +1060,47 @@ static int entry_poll(void)
     return 1;
 }
 
+/* Preserve short taps and their order while waiting. Convert a held
+ * direction to discrete repeats. Confirm and Back require a fresh press. */
+static void queue_menu_press(XBOX_GAMEPAD pad)
+{
+    if (simulation || (stage==SETTINGS && slot) ||
+        (stage!=SETTINGS && stage!=LOBBY && stage!=ROUND)) return;
+    if (stage==ROUND && count) return;
+    if (pad.sThumbLX>16000) pad.wButtons|=8;
+    if (pad.sThumbLX<-16000) pad.wButtons|=4;
+    if (pad.sThumbLY>16000) pad.wButtons|=1;
+    if (pad.sThumbLY<-16000) pad.wButtons|=2;
+    XBOX_GAMEPAD press={0};
+    press.wButtons=pad.wButtons & ~entry.previous.wButtons;
+    if ((pad.wButtons&15)!=(entry.previous.wButtons&15)) entry.repeat=0;
+    else if ((pad.wButtons&15) && ++entry.repeat>=24 && !entry.queued) {
+        press.wButtons|=pad.wButtons&15;
+        entry.repeat=16;
+    }
+    int active=press.wButtons!=0;
+    for (unsigned i=0;i<8;i++) {
+        if (pad.bAnalogButtons[i]>32 && entry.previous.bAnalogButtons[i]<=32) {
+            press.bAnalogButtons[i]=pad.bAnalogButtons[i];
+            active=1;
+        }
+    }
+    entry.previous=pad;
+    if (!active || entry.queued>=32) return;
+    entry.queue[entry.queued++]=press;
+}
+
 static void party_entry(XBOX_GAMEPAD local)
 {
     int state=0;
     ++entry.frames;
-    if (!entry.pending) {
+    queue_menu_press(local);
+    if (!entry.pending && !entry.pulse) {
+        memset(&entry.request,0,sizeof entry.request);
+        entry.sent=entry.queued!=0;
+        if (entry.sent) memcpy(entry.request.control.pad,entry.queue,sizeof local);
+        entry.request.control.count=(unsigned char)count;
+        entry.request.control.latency=ping_ms;
         entry.request.control.step=tick;
         entry.request.control.screen=(unsigned char)stage;
         entry.request.control.stamp=GetTickCount();
@@ -1061,7 +1108,7 @@ static void party_entry(XBOX_GAMEPAD local)
         entry.pending=1;
         if (!party_io(peer,&entry.request,sizeof entry.request,1)) state=-1;
     }
-    if (!state) state=entry_poll();
+    if (!state && entry.pending) state=entry_poll();
     if (state<0) {
         fprintf(stderr,"[NET] Entry transport failed at step %u (%u bytes, error %d)\n",
                 tick,entry.received,WSAGetLastError());
@@ -1079,16 +1126,33 @@ static void party_entry(XBOX_GAMEPAD local)
         if (tick==1 || (ping_ms>200 && tick%10==0))
             fprintf(stderr,"[NET] Entry step %u, %lu ms, %u local frames\n",
                     tick,(unsigned long)ping_ms,entry.frames);
-        /* Wait for all profiles, including the simulation worker, before
-         * switching to shared host input. An early host must not stall. */
-        if (stage==SETTINGS && entry.request.control.screen==SETTINGS &&
-            r->world_screen==SETTINGS) {
-            int ready_for_setup=1;
-            for (unsigned i=0;i<roster.count;i++)
-                if (r->input[i].screen!=SETTINGS) ready_for_setup=0;
-            if (ready_for_setup) {
-                entry.done=1;
-                fprintf(stderr,"[NET] All seats reached setup at step %u\n",tick);
+        int same=entry.request.control.screen==stage && r->world_screen==stage;
+        int loaded=r->world_count==roster.count;
+        for (unsigned i=0;i<roster.count;i++) {
+            if (r->input[i].step!=tick) { detach("Invalid menu step"); return; }
+            same &= r->input[i].screen==stage;
+            loaded &= r->input[i].count==roster.count;
+        }
+        connected_mask=r->connected;
+        leader=r->leader;
+        if (same && stage==ROUND && loaded) {
+            entry.done=1;
+            memset(history,0,sizeof history);
+            fprintf(stderr,"[NET] All players loaded at step %u\n",tick);
+        } else if (same && (stage==SETTINGS || stage==LOBBY || stage==ROUND)) {
+            if (!entry.shared)
+                fprintf(stderr,"[NET] Shared menu %d at step %u\n",stage,tick);
+            entry.shared=1;
+            if (entry.sent && entry.queued) {
+                --entry.queued;
+                memmove(entry.queue,entry.queue+1,entry.queued*sizeof local);
+            }
+            memset(entry.replay,0,sizeof entry.replay);
+            XBOX_GAMEPAD empty={0};
+            for (unsigned i=0;i<roster.count;i++) {
+                if (i && stage==SETTINGS) continue;
+                memcpy(&entry.replay[i],r->input[i].pad,sizeof local);
+                if (memcmp(&entry.replay[i],&empty,sizeof local)) entry.pulse=7;
             }
         }
         entry.pending=0;
@@ -1098,6 +1162,14 @@ static void party_entry(XBOX_GAMEPAD local)
     memset(pads,0,sizeof pads);
     if (stage==OTHER) pads[0].Gamepad=local;
     else if (stage==SEATS) { ++age; lobby_input(); }
+    else if (entry.shared && !entry.done) {
+        /* Deliver four USB frames followed by three neutral frames. */
+        if (entry.pulse>3)
+            for (int i=0;i<netplay_seats;i++) pads[i].Gamepad=entry.replay[i];
+        if (entry.pulse) --entry.pulse;
+        ++age;
+        lobby_input();
+    }
     for (int i=0;i<netplay_seats;i++) pads[i].dwPacketNumber=entry.frames;
     ReleaseSRWLockExclusive(&lock);
 }
@@ -1227,10 +1299,10 @@ void netplay_frame(void)
     XBOX_INPUT_STATE local = {0};
     char out[PACKET] = {'M','E','A',LAN_VERSION}, in[PACKET]={0};
     if (InterlockedExchange(&leave_requested,0)) { detach("Left session"); return; }
-    if (party && !entry.done && !entry.pending && stage!=OTHER && stage!=SEATS &&
-        (stage!=SETTINGS || !entry.frames))
+    if (party && !entry.done && !entry.pending &&
+        ((stage==ROUND && !entry.frames) || stage==RESULTS || stage==PAUSE))
         entry.done=1;
-    if (!party || !entry.pending) ++tick;
+    if (!party || entry.done || (!entry.pending && !entry.pulse)) ++tick;
     uint32_t seq = htonl(tick);
     _Static_assert(sizeof(XBOX_GAMEPAD) == 18, "Xbox gamepad wire layout");
     if (xbox_InputPollLocal(0, &local) != ERROR_SUCCESS)
@@ -1252,7 +1324,7 @@ void netplay_frame(void)
             if (history[i].bAnalogButtons[j] > local.Gamepad.bAnalogButtons[j])
                 local.Gamepad.bAnalogButtons[j] = history[i].bAnalogButtons[j];
     }
-    history[tick % 2] = raw;
+    history[(party && !entry.done ? entry.frames : tick) % 2] = raw;
     result_choice();
     if (simulation) {
         /* The local worker has its own initialized game profile. Once at

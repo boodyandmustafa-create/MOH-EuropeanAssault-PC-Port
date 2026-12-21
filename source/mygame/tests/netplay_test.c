@@ -24,6 +24,12 @@ static unsigned player, frame;
 static XBOX_GAMEPAD sample(unsigned p)
 {
     XBOX_GAMEPAD pad = {0};
+    if (getenv("TEST_ENTRY")) {
+        if (frame==12) pad.wButtons=8;
+        if (frame==22) pad.wButtons=4;
+        if (frame==35) pad.bAnalogButtons[0]=255;
+        return pad;
+    }
     if (getenv("TEST_LOBBY")) {
         if (frame==50 || (p && frame==70) || (!p && frame==80)) pad.bAnalogButtons[0]=255;
         if (p && frame==60) pad.bAnalogButtons[1]=255;
@@ -71,13 +77,39 @@ int main(void)
             }
             if (GetTickCount()-start>500) return 28;
             netplay_screen("mp_creategame");
-            for (frame=1;frame<=600;frame++) {
+            /* A paused peer cannot stall rendering or swallow rapid map taps. */
+            if (player==3) Sleep(650);
+            unsigned last=0, presses=0;
+            const unsigned expected[]={8,4,16};
+            for (frame=1;frame<=1200;frame++) {
+                DWORD before=GetTickCount();
                 netplay_frame();
+                if (GetTickCount()-before>250) return 31;
                 if (!xbox_network_input || xbox_network_input(0,&result)) return 29;
-                if (result.Gamepad.sThumbLX) break; /* synchronized host input */
-                Sleep(5);
+                unsigned buttons=result.Gamepad.wButtons |
+                    (result.Gamepad.bAnalogButtons[0] ? 16 : 0);
+                if (buttons && buttons!=last) {
+                    if (presses>=3 || buttons!=expected[presses++]) return 32;
+                }
+                last=buttons;
+                if (presses==3 && !buttons) break;
+                Sleep(4);
             }
-            if (frame>600) return 30;
+            if (frame>1200) return 30;
+            netplay_screen("mp_stats");
+            netplay_frame();
+            netplay_screen("mp_creategame");
+            if (player==3) Sleep(500);
+            start=GetTickCount();
+            for (frame=1;frame<=50;frame++) netplay_frame();
+            if (!xbox_network_input || GetTickCount()-start>300) return 33;
+            for (;frame<650;frame++) {
+                netplay_frame();
+                if (!xbox_network_input || xbox_network_input(0,&result)) return 34;
+                if (result.Gamepad.wButtons==8) break;
+                Sleep(4);
+            }
+            if (frame==650) return 35;
             printf("Seat %u passed delayed menu entry\n", player+1);
             return 0;
         }

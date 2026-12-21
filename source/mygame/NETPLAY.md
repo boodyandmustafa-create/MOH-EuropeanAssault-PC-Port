@@ -92,3 +92,7 @@ The Windows build statically links ENet 1.3.18 from [upstream](https://github.co
 The game detects Wine and Proton at startup. With the 60 FPS setting, it uses the host performance counter and releases the guest CPU during the coarse part of the wait. The OS chooses CPU placement unless you configured pinning. The hitch watchdog still logs stalls but skips suspending threads for stack samples by default. Graphics settings and network protocol are unchanged.
 
 Check play_log.txt for `[PACE] Wine/Proton frame pacing enabled`. To compare against the previous timing path, use Steam launch options `RECOMP_PROTON_PACING=0 %command%`. Remove the option to restore automatic detection. Use `RECOMP_HITCH=1` only when collecting detailed stall diagnostics.
+
+## Dedicated menu timing
+
+Use matching client builds on all PCs and on the optional simulation worker. The dedicated relay protocol is unchanged. Setup and character menus poll for replies while continuing to run the local game loop. Direction and button presses are queued in order, then replayed as short presses. The host controls the map and rules. The game switches to synchronized simulation after all seats load their actors. During a match the dedicated server still waits for each player's input.
