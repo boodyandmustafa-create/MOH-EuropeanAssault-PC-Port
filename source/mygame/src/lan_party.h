@@ -15,9 +15,13 @@ typedef struct {
 typedef struct {
     uint32_t step,stamp;
     unsigned char pad[18],screen,count,vote,action,ballot;
+    /* Protocol 11 padding, zero on older peers. Timed input flags and
+     * the number of native movement ticks since the last command. */
+    unsigned char timing;
     uint32_t latency;
     float pitch,yaw;
 } PartyControl;
+_Static_assert(sizeof(PartyControl)==44,"party input wire layout");
 
 typedef struct {
     PartyActor actors[PARTY_MAX];

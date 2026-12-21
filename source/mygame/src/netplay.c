@@ -27,19 +27,27 @@ static struct sockaddr_in party_endpoint;
 static unsigned leader;
 int netplay_seats=2;
 unsigned netplay_elapsed;
+unsigned netplay_sim_ticks=1;
 static int party,simulation,async_match;
 static int authoritative(void)
 {
     return party && roster.simulation ? simulation : slot==leader;
 }
-enum ExitPhase { EXIT_IDLE, EXIT_PAUSE, EXIT_UNLOAD, EXIT_BACK, EXIT_TITLE };
+enum ExitPhase { EXIT_IDLE, EXIT_PAUSE, EXIT_UNLOAD, EXIT_BACK, EXIT_TITLE, EXIT_RESULTS };
 static enum ExitPhase leaving;
-static unsigned leave_age, title_age;
+static unsigned leave_age;
+static int exit_view;
+static void exit_phase(enum ExitPhase phase)
+{
+    if (phase == leaving) return; /* The guest probes the same archive repeatedly. */
+    leaving = phase;
+    leave_age = 0;
+}
 static int back_down;
 
 int netplay_exit_pending(void) { return leaving!=EXIT_IDLE; }
 int netplay_exit_pause(void) { return leaving==EXIT_PAUSE; }
-void netplay_exit_unloading(void) { leaving=EXIT_UNLOAD; }
+void netplay_exit_unloading(void) { exit_phase(EXIT_UNLOAD); }
 int netplay_transition;
 static volatile LONG host_action;
 static unsigned action_age;
@@ -56,6 +64,10 @@ static struct {
     PartyStep rx;
     XBOX_GAMEPAD remote[PARTY_MAX],buttons;
     LanTrigger send_fire, fire[PARTY_MAX];
+    int sent_moving, was_moving;
+    unsigned travel_ticks;
+    LanDrive drive[PARTY_MAX];
+    unsigned char direct_serial, direct_down;
     LanPacing pacing;
 } flow;
 /* The network step counter advances only on sends. USB, animations and
@@ -147,9 +159,20 @@ int netplay_aiming(unsigned seat)
  * still owns the muzzle, projectile, recoil, collision and damage. */
 static void observe_sights(unsigned i, const XBOX_GAMEPAD *pad, float pitch, float yaw)
 {
-    if (!authoritative() || !async_match || i>=PARTY_MAX) return;
-    if (pad->bAnalogButtons[6]<=30 || !isfinite(yaw) || fabsf(yaw)>100.f ||
-        !(fabsf(pitch)<1.57f)) return;
+    int remote=simulation || i!=slot;
+    if (!async_match || i>=PARTY_MAX || (remote && !authoritative())) return;
+    flow.sights[i].stamp=0;
+    if (!isfinite(yaw) || fabsf(yaw)>100.f || !(fabsf(pitch)<1.57f)) return;
+    /* The mouse modifies the local camera outside the virtual pad. Replaying
+     * the stick alone leaves the host's shooter looking in the old direction,
+     * so even a correct shot sample fails the native forward-cone check.
+     * Apply only the sender's rotation, never their position or health. */
+    if (i>=count || !players[i].health || !(*players[i].health>0)) return;
+    if (remote) {
+        *players[i].pitch=pitch;
+        *players[i].yaw=yaw;
+    }
+    if (pad->bAnalogButtons[6]<=30) return;
     flow.sights[i].pitch=pitch;
     flow.sights[i].yaw=yaw;
     flow.sights[i].stamp=GetTickCount();
@@ -157,7 +180,7 @@ static void observe_sights(unsigned i, const XBOX_GAMEPAD *pad, float pitch, flo
 
 int netplay_shot_angles(unsigned i, float *pitch, float *yaw)
 {
-    if (!async_match || !authoritative() || (!simulation && i==slot) ||
+    if (!async_match || ((simulation || i!=slot) && !authoritative()) ||
         i>=PARTY_MAX || !netplay_aiming(i) || !flow.sights[i].stamp ||
         GetTickCount()-flow.sights[i].stamp>250) return 0;
     *pitch=flow.sights[i].pitch;
@@ -174,9 +197,8 @@ static enum Screen stage;
  * netplay_view remains the gameplay-ready signal for timing and scores. */
 int netplay_render_view(void)
 {
+    if (leaving) return exit_view;
     if (!netplay_active || netplay_player < 1 || netplay_player > netplay_seats)
-        return 0;
-    if (stage != LOBBY && stage != ROUND && stage != PAUSE && !netplay_view)
         return 0;
     return netplay_player + (netplay_seats == 4 ? 4 : 0);
 }
@@ -422,9 +444,15 @@ void netplay_screen(const char *name)
     if (leaving) {
         if (leaving!=EXIT_TITLE && !strcmp(name,"title")) {
             fprintf(stderr,"[NET] Returning through title\n");
-            leaving=EXIT_TITLE;
-        } else if (leaving==EXIT_UNLOAD && !strncmp(name,"mp_",3) && strcmp(name,"mp_pause"))
-            leaving=EXIT_BACK;
+            exit_phase(EXIT_TITLE);
+        } else if (!strcmp(name,"mp_rounddescription")) {
+            /* The map started loading before the disconnect. */
+            exit_phase(EXIT_PAUSE);
+        } else if (!strcmp(name,"mp_stats")) {
+            exit_phase(EXIT_RESULTS);
+        } else if (!strncmp(name,"mp_",3) && strcmp(name,"mp_pause")) {
+            exit_phase(EXIT_BACK);
+        }
         return;
     }
     if (!netplay_active) return;
@@ -718,13 +746,17 @@ static void detach(const char *reason)
     if (netplay_board) netplay_board(NULL);
     board_until=0;
     netplay_transition=0;
-    leaving=EXIT_IDLE;
+    exit_view=netplay_render_view();
     if (stage!=OTHER)
-        leaving=stage==ROUND ? EXIT_PAUSE : EXIT_BACK;
-    leave_age=title_age=0;
+        exit_phase(stage==ROUND ? EXIT_PAUSE : stage==RESULTS ? EXIT_RESULTS : EXIT_BACK);
     InterlockedExchange(&g_network_menu_input,0);
     netplay_active=netplay_view=netplay_player=0;
-    xbox_network_input=NULL;
+    /* Keep the same virtual controllers connected. A single poll of real
+     * pads here can open the controller-disconnected dialog mid-unload. */
+    AcquireSRWLockExclusive(&lock);
+    memset(pads,0,sizeof pads);
+    ReleaseSRWLockExclusive(&lock);
+    if (!leaving) xbox_network_input=NULL;
     count=0;
     current=NULL;
     _putenv("MOHEA_NET=");
@@ -734,19 +766,28 @@ static void detach(const char *reason)
 
 /* The native menu stack owns profile and controller cleanup. Unwind it
  * locally with separated Back presses until the title loads. Never send
- * Back to the title itself. Bound the handoff if a movie fails to load. */
+ * Back to the title itself. A slow unload is not proof of a menu return. */
 void netplay_exit_frame(void)
 {
     if (!leaving) return;
-    if (++leave_age>=600 || (leaving==EXIT_TITLE && ++title_age>=12)) {
+    ++leave_age;
+    if (leaving==EXIT_TITLE && leave_age>=30) {
         xbox_network_input=NULL;
-        leaving=EXIT_IDLE;
+        exit_phase(EXIT_IDLE);
+        exit_view=0;
+        stage=OTHER;
         return;
     }
+    /* A cached setup screen may not trigger a new file lookup. Continue
+     * unwinding it instead of exposing the offline menu after a timeout. */
+    if (leaving==EXIT_UNLOAD && leave_age>=300) exit_phase(EXIT_BACK);
+    XBOX_INPUT_STATE discarded;
+    xbox_InputPollLocal(0,&discarded);
     AcquireSRWLockExclusive(&lock);
     memset(pads,0,sizeof pads);
     if (leave_age%30>=10 && leave_age%30<17) {
         if (leaving==EXIT_PAUSE) pads[0].Gamepad.wButtons=16;
+        if (leaving==EXIT_RESULTS) pads[0].Gamepad.bAnalogButtons[0]=255;
         if (leaving==EXIT_BACK) pads[0].Gamepad.bAnalogButtons[1]=255;
     }
     ++tick;
@@ -774,12 +815,12 @@ static int receive_packet(char *in)
     if (async_match && remote_stage==ROUND) {
         XBOX_GAMEPAD pad;
         memcpy(&pad,in+8,sizeof pad);
-        if (!slot && in[26]==2) {
+        if (!slot && count==2 && in[26]==2) {
             float angles[2];
             memcpy(angles,in+27+20+12,sizeof angles);
             observe_sights(1,&pad,angles[0],angles[1]);
         }
-        lan_trigger_push(&flow.fire[1-slot],pad.bAnalogButtons[7]);
+        lan_trigger_snapshot(&flow.fire[1-slot],pad.bAnalogButtons[7],(unsigned char)in[131]);
     }
     return 1;
 }
@@ -1448,12 +1489,7 @@ static int stream_mode(int enable)
 
 static void merge_buttons(XBOX_GAMEPAD *p,const XBOX_GAMEPAD *tap)
 {
-    /* Preserve a short stick flick followed by neutral between two
-     * samples. Never replace a live nonzero direction with an older one. */
-    if (!p->sThumbLX && !p->sThumbLY) {
-        p->sThumbLX=tap->sThumbLX;
-        p->sThumbLY=tap->sThumbLY;
-    }
+    /* Button edges accumulate, axes always belong to the newest command. */
     p->wButtons|=tap->wButtons;
     for (int i=0;i<8;i++)
         if (tap->bAnalogButtons[i]>p->bAnalogButtons[i])
@@ -1475,12 +1511,26 @@ static int stream_flush(void)
 static void stream_frame(XBOX_GAMEPAD local)
 {
     DWORD now=GetTickCount();
+    int moving=local.sThumbLX || local.sThumbLY;
+    /* The native physics step can advance several 60 Hz ticks at once.
+     * Use that exact duration instead of quantized socket arrival times. */
+    unsigned elapsed_input=netplay_sim_ticks;
+    if (flow.was_moving) flow.travel_ticks+=elapsed_input;
+    flow.was_moving=moving;
+    for (unsigned i=0;i<roster.count;i++) lan_drive_tick(&flow.drive[i],elapsed_input);
+    if (stage==ROUND && !authoritative() && count==roster.count)
+        lan_moving(&prediction[slot],moving,now);
     if (stage==ROUND && !authoritative() && count==roster.count)
         for (unsigned i=0;i<count;i++)
             if (*players[i].health>0 && !(pending_death&(1u<<i)))
                 lan_smooth(&prediction[i],players[i].xyz,now);
     DWORD last_reply=flow.last;
     uint32_t applied=flow.acked; /* input used by the frame just simulated */
+    /* Received does not imply simulated. A burst may leave several
+     * commanded movement ticks to play out. Don't reconcile a local
+     * camera against a pose that predates its acknowledged input. */
+    if (authoritative()) for (unsigned i=0;i<roster.count;i++)
+        if (flow.drive[i].credit>2) applied=0;
     ++flow.frames;
     netplay_elapsed=0; /* use the local clock, never multiply by network delay */
     XBOX_GAMEPAD taps[PARTY_MAX]={0};
@@ -1515,8 +1565,11 @@ static void stream_frame(XBOX_GAMEPAD local)
             XBOX_GAMEPAD p;
             memcpy(&p,q->pad,sizeof p);
             if ((simulation || i!=slot) && q->screen==ROUND) {
-                if (q->count==roster.count) observe_sights(i,&p,q->pitch,q->yaw);
+                if (count==roster.count && q->count==roster.count) observe_sights(i,&p,q->pitch,q->yaw);
                 lan_trigger_push(&flow.fire[i],p.bAnalogButtons[7]);
+                if ((q->timing&(LAN_TIMED|LAN_TAP))==(LAN_TIMED|LAN_TAP) &&
+                    p.bAnalogButtons[7]>30) lan_trigger_push(&flow.fire[i],0);
+                lan_drive_receive(&flow.drive[i],p.sThumbLX,p.sThumbLY,q->timing);
             }
             merge_buttons(&taps[i],&p);
         }
@@ -1541,16 +1594,43 @@ static void stream_frame(XBOX_GAMEPAD local)
     }
     if (now-flow.last>10000) goto lost;
     if (stage==ROUND) {
+        /* Observe one more local sample before classifying a new press.
+         * Otherwise a single tap sent right on the deadline can turn
+         * into an automatic burst while its release waits in transit.
+         * Local firing and already-held triggers never wait for this. */
+        int first_press=flow.send_fire.last<=30 && local.bAnalogButtons[7]>30 &&
+                        !flow.send_fire.count;
         lan_trigger_push(&flow.send_fire,local.bAnalogButtons[7]);
         if (!simulation) lan_trigger_push(&flow.fire[slot],local.bAnalogButtons[7]);
         merge_buttons(&flow.buttons,&local);
-        if (!flow.remaining && tick-flow.acked<lan_window(&flow.pacing) && (LONG)(now-flow.due)>=0) {
+        if (moving && !flow.sent_moving) {
+            flow.buttons.sThumbLX=local.sThumbLX;
+            flow.buttons.sThumbLY=local.sThumbLY;
+        }
+        /* Send a stop or new press up to one frame early without changing
+         * the 30 Hz rate. A whole flick between sends gets one sample. */
+        int urgent=(flow.sent_moving && !moving) || flow.send_fire.count;
+        if (!first_press && !flow.remaining && tick-flow.acked<lan_window(&flow.pacing) &&
+            (LONG)(now-flow.due)>=(urgent ? -16 : 0)) {
             XBOX_GAMEPAD sendpad=local;
             merge_buttons(&sendpad,&flow.buttons);
+            if (!moving && !flow.sent_moving) {
+                sendpad.sThumbLX=flow.buttons.sThumbLX;
+                sendpad.sThumbLY=flow.buttons.sThumbLY;
+            }
+            flow.sent_moving=sendpad.sThumbLX || sendpad.sThumbLY;
             sendpad.bAnalogButtons[7]=lan_trigger_read(&flow.send_fire,now,0);
             memset(&flow.buttons,0,sizeof flow.buttons);
             ++tick;
             flow.tx=party_sample(sendpad);
+            unsigned duration=flow.travel_ticks;
+            if (duration>LAN_DURATION) duration=LAN_DURATION;
+            flow.tx.control.timing=(unsigned char)(LAN_TIMED|duration);
+            flow.travel_ticks=0;
+            if (sendpad.bAnalogButtons[7]>30 && flow.send_fire.count && flow.send_fire.edges[0]<=30) {
+                flow.tx.control.timing|=LAN_TAP;
+                lan_trigger_read(&flow.send_fire,now,0);
+            }
             flow.tx.control.stamp=applied;
             flow.sent[tick%STAMPS]=now;
             if (!simulation && slot<count) lan_record(&prediction[slot],now,players[slot].xyz);
@@ -1573,9 +1653,18 @@ static void stream_frame(XBOX_GAMEPAD local)
             if (!simulation && i==slot) pads[i].Gamepad=local;
             else if ((connected_mask&(1u<<i)) && now-flow.last<250) {
                 pads[i].Gamepad=flow.remote[i];
+                LanDrive *d=&flow.drive[i];
+                if (now-flow.last>100 && d->credit<=0) {
+                    pads[i].Gamepad.sThumbLX=pads[i].Gamepad.sThumbLY=0;
+                } else if (d->timed) {
+                    int advancing=lan_drive_read(d);
+                    pads[i].Gamepad.sThumbLX=advancing ? d->x : 0;
+                    pads[i].Gamepad.sThumbLY=advancing ? d->y : 0;
+                }
                 merge_buttons(&pads[i].Gamepad,&taps[i]);
             } else {
                 memset(&flow.fire[i],0,sizeof flow.fire[i]);
+                memset(&flow.drive[i],0,sizeof flow.drive[i]);
             }
             pads[i].Gamepad.bAnalogButtons[7]=(!simulation && i==slot)
                 ? lan_trigger_read(&flow.fire[i],now,20) : lan_remote_fire(&flow.fire[i],now);
@@ -1663,10 +1752,13 @@ void netplay_frame(void)
         (stage==LOBBY && !start_match && !(ready & (1u<<slot))));
     back_down=back;
     if (leave) { detach("Left session"); return; }
+    /* Sample the local camera at the same point as the outgoing aim.
+     * At projectile creation the weapon may already have kicked. */
+    if (async_match && !simulation && count==netplay_seats && slot<count)
+        observe_sights(slot,&local.Gamepad,*players[slot].pitch,*players[slot].yaw);
+    lobby_preference(&local.Gamepad);
     /* USB reports are consumed on a separate clock. Keep short digital
      * taps visible for three simulation ticks, leaving stick motion alone. */
-
-    lobby_preference(&local.Gamepad);
     XBOX_GAMEPAD raw = local.Gamepad;
     for (int i = 0; i < 2; ++i) {
         local.Gamepad.wButtons |= history[i].wButtons;
@@ -1699,12 +1791,18 @@ void netplay_frame(void)
     if (async_match && stage==ROUND) {
         DWORD now=GetTickCount();
         if (slot && count==2)
+            lan_moving(&prediction[slot],raw.sThumbLX || raw.sThumbLY,now);
+        if (slot && count==2)
             for (unsigned i=0;i<2;i++)
                 if (*players[i].health>0 && !(pending_death&(1u<<i)))
                     lan_smooth(&prediction[i],players[i].xyz,now);
         if (raw.bAnalogButtons[7]>30) flow.last_fire=now;
         lan_trigger_push(&flow.fire[slot],raw.bAnalogButtons[7]);
         local.Gamepad.bAnalogButtons[7]=lan_trigger_read(&flow.fire[slot],now,20);
+        int pressed=local.Gamepad.bAnalogButtons[7]>30;
+        if (pressed && !flow.direct_down) ++flow.direct_serial;
+        flow.direct_down=(unsigned char)pressed;
+        out[131]=(char)flow.direct_serial;
     }
     if (stage==RESULTS) out[131]=(char)ballots[slot];
     memcpy(out+4, &seq, 4);
@@ -1849,7 +1947,9 @@ void netplay_frame(void)
     memcpy(&pads[1-slot].Gamepad, in+8, 18);
     if (async_match && stage==ROUND && remote_stage==ROUND) {
         LanTrigger *remote=&flow.fire[1-slot];
-        if (GetTickCount()-last_rx>250) memset(remote,0,sizeof *remote);
+        DWORD silent=GetTickCount()-last_rx;
+        if (silent>100) pads[1-slot].Gamepad.sThumbLX=pads[1-slot].Gamepad.sThumbLY=0;
+        if (silent>250) memset(remote,0,sizeof *remote);
         pads[1-slot].Gamepad.bAnalogButtons[7]=lan_trigger_read(remote,GetTickCount(),20);
     }
     if (async_match) {

@@ -1601,9 +1601,35 @@ static void DoAction(const ws &k)
 
 static ws ReportUrl() { Opt *o = OptByKey(L"report"); return o ? o->def : L"https://github.com/"; }
 
+static HANDLE g_setup;
+static bool OnlineMenusReady()
+{
+    return Exists(g_dir+L"lan_menu.viv") && Exists(g_dir+L"lan_host\\leave.big") &&
+           Exists(g_dir+L"lan_host\\menu-v2.ready");
+}
 static void PlayGame()
 {
-    if (!g_ready) return;
+    if (!g_ready || g_setup) return;
+    const bool online=Exists(g_dir+L"launcher\\setup\\OnlineSetup.exe");
+    if (online && g_ver!=1) {
+        MessageBoxW(g_hwnd,L"This online alpha needs the USA Xbox release.",L"Online Alpha",MB_OK|MB_ICONWARNING);
+        return;
+    }
+    if (online && !OnlineMenusReady()) {
+        ws tool=g_dir+L"launcher\\setup\\OnlineSetup.exe";
+        ws args=L"\""+tool+L"\"";
+        STARTUPINFOW si={sizeof si};
+        PROCESS_INFORMATION pi={};
+        if (!CreateProcessW(tool.c_str(),args.data(),NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,g_dir.c_str(),&si,&pi)) {
+            MessageBoxW(g_hwnd,L"Missing online setup helper. Extract the entire ZIP.",L"Online Alpha",MB_OK|MB_ICONERROR);
+            return;
+        }
+        CloseHandle(pi.hThread);
+        g_setup=pi.hProcess;
+        Toast(L"Preparing online menus and maps...");
+        SetTimer(g_hwnd,8,250,NULL);
+        return;
+    }
     SaveIni();
     ws exe = g_dir + L"MOHEuropeanAssault.exe";
     STARTUPINFOW si = { sizeof si };
@@ -1835,6 +1861,20 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_TIMER:
+        if (wp==8 && g_setup) {
+            if (WaitForSingleObject(g_setup,0)==WAIT_TIMEOUT) {
+                if (GetTickCount()>=g_toastUntil) Toast(L"Preparing online menus and maps...");
+                return 0;
+            }
+            KillTimer(hw,8);
+            DWORD code=1;
+            GetExitCodeProcess(g_setup,&code);
+            CloseHandle(g_setup);
+            g_setup=NULL;
+            if (!code && OnlineMenusReady()) PlayGame();
+            else MessageBoxW(hw,L"Check your extracted USA game files and available space. See online_setup_error.txt.",L"Online setup failed",MB_OK|MB_ICONERROR);
+            return 0;
+        }
         if (wp == 7) { KillTimer(hw, 7); g_toast.clear(); InvalidateRect(hw, NULL, FALSE); }
         return 0;
     case WM_DPICHANGED: {

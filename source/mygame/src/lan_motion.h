@@ -14,9 +14,23 @@ typedef struct {
     float pending[3];
     uint32_t applied;
     unsigned remaining;
+    uint32_t stopped;
+    int moving, settling;
     int spawned;
     int teleported;
 } LanMotion;
+
+/* A position measured while the stick was still down cannot tell us
+ * where the player stopped. Wait for the matching neutral command. */
+static void lan_moving(LanMotion *m,int moving,uint32_t now)
+{
+    if (m->moving && !moving) {
+        m->stopped=now;
+        m->settling=1;
+        m->pending[0]=m->pending[1]=0;
+    }
+    m->moving=moving;
+}
 
 static void lan_record(LanMotion *m, uint32_t stamp, const volatile float *xyz)
 {
@@ -46,19 +60,32 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
         delta[k]=host[k]-(reference ? reference[k] : xyz[k]);
         dist+=delta[k]*delta[k];
     }
+    int idle=local && m->settling && !m->moving;
+    if (local && m->settling && !snap && dist<4.f) {
+        /* Keep gravity, knockbacks and large discontinuities authoritative.
+         * Ignore in-flight horizontal error for at most one history window. */
+        if (now-m->stopped<1800 && (!ack || (int32_t)(ack-m->stopped)<(idle ? 80 : 0))) {
+            delta[0]=delta[1]=0;
+            dist=delta[2]*delta[2];
+        } else if (m->moving) m->settling=0;
+        else if (dist<.0064f) { m->remaining=0; return 0; }
+    }
     unsigned dt=m->last ? now-m->last : 17;
     m->last=now;
     if (snap || dist>=4.f || !isfinite(dist)) {
         for (int k=0;k<3;k++) xyz[k]=host[k];
-        m->count=m->remaining=0;
+        m->settling=m->count=m->remaining=0;
         m->teleported=1;
         return 2;
     }
     m->remaining=0;
+    /* Sub-frame differences in the motion of a running actor are not
+     * evidence of a collision. Correct sustained discrepancies only. */
+    if (stream && local && m->moving && dist<.01f) return 0;
     if (dist<(local ? .0001f : .000001f)) return 0;
     if (dt>50) dt=50;
-    float factor=1.f-expf(-(float)dt/(local ? 105.f : 32.f));
-    float max_step=(local ? .003f : .012f)*dt;
+    float factor=1.f-expf(-(float)dt/(idle ? 36.f : local ? 155.f : 32.f));
+    float max_step=(idle ? .005f : local ? .003f : .012f)*dt;
     if (factor*factor*dist>max_step*max_step) factor=max_step/sqrtf(dist);
     if (stream) {
         /* Replace unsmoothed error with the latest measurement. Do not
@@ -121,18 +148,59 @@ static void lan_smooth(LanMotion *m, volatile float *xyz, uint32_t now)
     m->remaining-=dt;
 }
 
+/* A relay can deliver five commands together, or leave the last stick
+ * value on screen for several frames. Spend the sender's movement time
+ * once. Predict up to two frames while waiting for the next command.
+ * Only the native controller moves the actor, so collisions still apply. */
+enum { LAN_TIMED=128, LAN_TAP=64, LAN_DURATION=63 };
+typedef struct {
+    int16_t x,y;
+    int credit, active, timed, advancing;
+} LanDrive;
+
+static void lan_drive_receive(LanDrive *d,int16_t x,int16_t y,unsigned timing)
+{
+    if (!(timing&LAN_TIMED)) { memset(d,0,sizeof *d); return; }
+    d->timed=1;
+    int moving=x || y;
+    if (moving && (!d->active || (int64_t)d->x*x+(int64_t)d->y*y<=0))
+        d->credit=0;
+    if (moving) { d->x=x; d->y=y; }
+    if (moving || d->active) {
+        d->credit+=(int)(timing&LAN_DURATION);
+        /* A 300 ms delivery gap already spans 18 simulation ticks. */
+        if (d->credit>24) d->credit=24;
+    }
+    d->active=moving;
+}
+
+static void lan_drive_tick(LanDrive *d,unsigned elapsed)
+{
+    if (!d->advancing) return;
+    d->credit-=(int)elapsed;
+    if (d->credit< -6) d->credit= -6;
+    d->advancing=0;
+}
+
+static int lan_drive_read(LanDrive *d)
+{
+    d->advancing=d->active ? d->credit> -2 : d->credit>0;
+    return d->advancing;
+}
+
 /* Trigger edges must survive both 30 Hz sampling and multiple network
  * updates consumed in one frame. Keep a short, bounded transition queue. */
 typedef struct {
     unsigned char value, last, edges[16], count;
     uint32_t changed;
-    unsigned held_samples;
+    unsigned seen, frames;
 } LanTrigger;
 
 static void lan_trigger_push(LanTrigger *t, unsigned char v)
 {
-    if (v<=30) t->held_samples=0;
-    else if (t->held_samples<3) ++t->held_samples;
+    /* The native game uses a higher threshold than the network. A
+     * light squeeze must cross both thresholds on the same frame. */
+    if (v>30 || (v>20 && t->last>30)) v=255;
     if ((v>30)!=(t->last>30)) {
         if (t->count==16) { /* discard the oldest complete pair */
             memmove(t->edges,t->edges+2,14);
@@ -144,27 +212,46 @@ static void lan_trigger_push(LanTrigger *t, unsigned char v)
     t->last=v;
 }
 
-/* Keep each transition visible to USB polling for at least 20 ms.
- * At low frame rates a single frame already covers that interval. */
+/* GetTickCount can advance 31 ms during a single 60 Hz frame. The
+ * guest can miss a one-frame press entirely. Keep a press visible for
+ * two controller frames as well as the poll interval. The send queue
+ * (min_ms=0) serializes edges without adding presentation delay. */
 static unsigned char lan_trigger_read(LanTrigger *t, uint32_t now, unsigned min_ms)
 {
-    if (t->count && (!t->changed || now-t->changed>=min_ms)) {
+    int visible=t->value<=30 || t->frames>=2;
+    if (t->count && (!min_ms || !t->frames || (visible && now-t->changed>=min_ms))) {
         t->value=t->edges[0];
         memmove(t->edges,t->edges+1,--t->count);
         t->changed=now;
+        t->frames=0;
     }
+    if (t->frames<2) ++t->frames;
     return t->value;
 }
 
-/* At 30 Hz one or two samples can represent a tap. Do not turn
- * a delayed release into a full burst. A third pressed sample
- * confirms sustained fire and uses the normal input expiry. */
+/* Direct play can skip an entire press when a newer sequenced UDP
+ * snapshot overtakes the TCP copy. A modulo counter restores the lost
+ * transitions, never more than one queue's worth, even across wrap. */
+static void lan_trigger_snapshot(LanTrigger *t,unsigned char v,unsigned char serial)
+{
+    if (t->seen) {
+        unsigned missed=(unsigned char)(serial-(t->seen-1));
+        if (missed && missed<=8) {
+            for (unsigned n=0;n<missed;n++) {
+                if (t->last>30) lan_trigger_push(t,0);
+                lan_trigger_push(t,255);
+            }
+        }
+    }
+    t->seen=1u+serial;
+    lan_trigger_push(t,v);
+}
+
+/* A reliable round packet can explicitly finish a very short tap.
+ * A held trigger remains held until release or input expiry. */
 static unsigned char lan_remote_fire(LanTrigger *t, uint32_t now)
 {
-    unsigned char v=lan_trigger_read(t,now,20);
-    if (v>30 && !t->count && t->held_samples<3 && now-t->changed>=65)
-        return 0;
-    return v;
+    return lan_trigger_read(t,now,20);
 }
 
 /* Bound the input pipeline by the recent round trip and the

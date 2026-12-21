@@ -13,8 +13,9 @@ with tempfile.TemporaryDirectory() as tmp:
     src.write_text("""
 #include <stdint.h>
 #include <assert.h>
-volatile long g_netplay_view, g_lan_listener;
-#define MEM32(addr) (ebp + 1)
+volatile long g_netplay_view, g_lan_listener, g_lan_actor_order, g_online_return;
+static int invalid;
+#define MEM32(addr) (invalid ? 0 : ebp + 1)
 #define MEMF(addr) (rects[((addr)-0x3C2FD0)/4])
 static float rects[5*28];
 static unsigned render(uint32_t ebx, unsigned rotation) {
@@ -39,15 +40,24 @@ int main(void) {
         for (int view = -1; view <= 9; view++) {
             g_netplay_view = view;
             unsigned expected = (1u << seats) - 1;
+            if (seats > 1 && view) expected = 0;
             if (seats == 2 && view >= 1 && view <= 2) expected = 1u << (view-1);
             if (seats == 4 && view >= 5 && view <= 8) expected = 1u << (view-5);
             for (unsigned r=0; r<seats; r++) {
                 g_lan_listener = 0;
                 assert(render(seats,r) == expected);
-                if (expected != (1u << seats) - 1) {
+                if (expected && expected != (1u << seats) - 1) {
                     unsigned slot = (unsigned)view - (seats==4 ? 5 : 1);
                     assert(g_lan_listener == 1 + (slot + seats - r) % seats);
+                    if (seats==4) for (unsigned i=0;i<4;i++)
+                        assert(((g_lan_actor_order>>(4*i))&15)==1+(i+4-r)%4);
                 } else assert(!g_lan_listener);
+                g_online_return = 1;
+                assert(render(seats,r) == 0);
+                g_online_return = 0;
+                invalid = 1;
+                assert(render(seats,r) == (view && seats>1 ? 0 : expected));
+                invalid = 0;
             }
         }
     }
@@ -61,7 +71,7 @@ int main(void) {
     exe = gen / "viewport.exe"
     subprocess.run(["gcc", "-std=c11", "-O2", src, "-o", exe], check=True)
     subprocess.run([exe], check=True)
-    print("Viewport selection passed for all seats, shared and mismatched layouts")
+    print("Viewport selection passed for all seats, invalid layouts and disconnects")
 
     # Replay the same nearest-player result through all seven sound hooks.
     sites = [0x141B9C,0x141C68,0x141D11,0x141DE7,0x148B95,0x1496FD,0x14988A]
@@ -100,38 +110,66 @@ int main(void) {
     print("Audio queries passed for all listeners and missing actors")
 
     gpu = (Path(__file__).resolve().parents[2] / "xboxrecomp-0.16.0/src/kernel/nv2a_gpu.c").read_text()
-    start = gpu.index("static void expand_bloom_uv(")
-    src.write_text("#include <assert.h>\n" + gpu[start:gpu.index("\n}", start)+2] + """
+    start = gpu.index("static int online_rect(")
+    src.write_text("#include <assert.h>\n#include <math.h>\n" + gpu[start:gpu.index("static float s_wide_fixed", start)] + """
 int main(void) {
     const int views[] = {1,2,5,6,7,8};
+    for (int q=0;q<2;q++) {
+        unsigned width=q ? 319 : 640;
+        float src[12][4]={0},dst[12][4];
+        for (int i=0;i<4;i++) {
+            src[3*i][0]=(i&1)*width;
+            src[3*i][1]=119.5f+(i>=2 ? 1 : -1)*(q ? 119.5f : 240.f);
+            for (int j=0;j<3;j++) src[3*i+1][j]=128.f/255;
+            src[3*i+1][3]=1;
+            src[3*i+2][0]=i&1;
+            src[3*i+2][1]=i>>1;
+        }
+        float aspects[]={16.f/9.f,1.6f,4.f/3.f};
+        for (int a=0;a<3;a++) {
+            assert(online_scope_quad(src,dst,width,239,aspects[a]));
+            assert(fabsf(dst[0][1]+dst[6][1]-239)<.001f);
+            assert(fabsf((dst[6][1]-dst[0][1])*2-480*aspects[a]*.75f)<.001f);
+            assert(dst[0][1]<dst[6][1]);
+        }
+        src[1][1]=.43f;
+        assert(!online_scope_quad(src,dst,width,239,1.6f));
+    }
     for (unsigned k=0;k<6;k++) {
         int view=views[k];
-        float x=view==6 || view==8 ? 321 : 0;
-        float y=view==2 || view>=7 ? 241 : 0;
-        float w=view<=2 ? 640 : 319;
-        float src[8][4]={0}, dst[8][4]={0};
-        for (int i=0;i<4;i++) {
-            src[2*i+1][0]=x+(i&1)*w;
-            src[2*i+1][1]=y+(i>>1)*239;
+        for (int normalized=0;normalized<=1;normalized++)
+        for (int gap=0;gap<=1;gap++)
+        for (int count=4;count<=6;count+=2) {
+            float x=view==6 || view==8 ? 320+gap : 0;
+            float y=view==2 || view>=7 ? 240+gap : 0;
+            float w=view<=2 ? 640 : 320-gap;
+            float src[12][4]={0}, dst[12][4]={0};
+            int idx[]={0,1,2,3,2,1};
+            for (int i=0;i<count;i++) {
+                src[2*i+1][0]=(x+(idx[i]&1)*w)/(normalized ? 640.f : 1.f);
+                src[2*i+1][1]=(y+(idx[i]>>1)*(240-gap))/(normalized ? 480.f : 1.f);
+            }
+            assert(online_rect(view,src,count,2,1,normalized)==view);
+            expand_online_rect(view,src,dst,count,2,1,normalized);
+            for (int i=0;i<count;i++) {
+                assert(dst[2*i+1][0]==(idx[i]&1)*(normalized ? 1 : 640));
+                assert(dst[2*i+1][1]==(idx[i]>>1)*(normalized ? 1 : 480));
+                assert(dst[2*i][0]==0 && dst[2*i][1]==0);
+            }
+            dst[7][1]=123;
+            expand_online_rect(0,src,dst,count,2,1,normalized);
+            expand_online_rect(view==1 ? 2:1,src,dst,count,2,1,normalized);
+            assert(dst[7][1]==123);
+            src[1][0]+=1;
+            expand_online_rect(view,src,dst,count,2,1,normalized);
+            assert(dst[7][1]==123);
         }
-        expand_bloom_uv(view,src,dst,2,1);
-        for (int i=0;i<4;i++) {
-            assert(dst[2*i+1][0]==(i&1)*640);
-            assert(dst[2*i+1][1]==(i>>1)*480);
-            assert(dst[2*i][0]==0 && dst[2*i][1]==0);
-        }
-        dst[7][1]=123;
-        expand_bloom_uv(0,src,dst,2,1);
-        assert(dst[7][1]==123);
-        src[1][0]+=1;
-        expand_bloom_uv(view,src,dst,2,1);
-        assert(dst[7][1]==123);
     }
 }
 """)
     subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
     subprocess.run([exe],check=True)
-    print("Bloom sampling passed for all six online views and unrelated draws")
+    print("Scope mask geometry, screen overlays, feedback and bloom sampling passed for all six online views and unrelated draws")
 
     # Exercise the two native sorted results rows and both actor-zero sound
     # fallbacks without distributing any Xbox data.
@@ -249,7 +287,8 @@ int netplay_shot_angles(unsigned i,float *p,float *y) {
 int netplay_aiming(unsigned seat) { return aim==seat; }
 int aim_mode(void) { return 3; }
 static float mem[4096];
-static uint32_t owner;
+static uint32_t owner,rotated;
+volatile long g_lan_actor_order;
 #define MEMF(addr) mem[((addr)&0x3fff)/4]
 static uint32_t read32(uint32_t addr) {
     if (addr==0x24) return owner;
@@ -259,10 +298,16 @@ static uint32_t read32(uint32_t addr) {
 }
 #define MEM32(addr) read32(addr)
 #define shot_f(addr) MEMF(addr)
-""" + function(patches,"void game_online_shot(") + """
+""" + function(patches,"uint32_t game_online_actor(") + "\n" + function(patches,"void game_online_shot(") + """
 int main(void) {
     for (unsigned i=0;i<4;i++) {
         unsigned actor=0x80000000u+i*0x400;
+        for (rotated=0;rotated<4;rotated++) {
+            g_lan_actor_order=0;
+            for (unsigned j=0;j<4;j++) g_lan_actor_order|=(j+1)<<(((j+rotated)%4)*4);
+            assert(game_online_actor((i+rotated)%4)==actor);
+        }
+        g_lan_actor_order=0;
         owner=actor+0x30;
         MEMF(0x18)=5;
         MEMF(actor+0x110)=-1.5707963f;

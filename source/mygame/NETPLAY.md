@@ -23,7 +23,7 @@ Use **Settings** on a Host or Join page. Choose Next Field, Save or Cancel with 
 | Match | Tab displays kills, deaths, score and timing. A and B mark teams when available. Dedicated timing includes the wait for other players. |
 | Results | Tab shows final statistics. F5 and F6 cycle map votes with previews from the local loading archives and F7 toggles a rematch vote. The host makes the final choice in the game's map menu. |
 
-Use matching version 10 builds on all machines. The browser discovers local hosts and accepts direct IPv4 addresses. For optional directory discovery, open Dedicated > Join > Settings and enter a DNS hostname in Directory DNS. The browser queries up to 16 IPv4 addresses returned by that name on the dedicated discovery port. The administrator maintains the DNS records. No public list, port forwarding or NAT traversal is provided. Mode and map are chosen after the party fills.
+Use matching protocol 11 builds on all machines. The browser discovers local hosts and accepts direct IPv4 addresses. For optional directory discovery, open Dedicated > Join > Settings and enter a DNS hostname in Directory DNS. The browser queries up to 16 IPv4 addresses returned by that name on the dedicated discovery port. The administrator maintains the DNS records. No public list, port forwarding or NAT traversal is provided. Mode and map are chosen after the party fills.
 
 ### Independent simulation on Windows
 
@@ -65,6 +65,10 @@ From the repository root run `python source/mygame/tests/test_netplay.py` with M
 
 For an existing USA checkout generated before the online shot and viewport hooks, run `python source/mygame/tools/lan_view.py` once before rebuilding. Fresh generation includes this step. During online play the renderer skips remote viewport setup, scene drawing and weapon passes. All players still run game logic and camera updates. Offline splitscreen retains all views.
 
+Leaving a lobby or losing the connection keeps the local seat assigned while the game unloads. Scene rendering stops on the first disconnected frame. Both display paths hold the last frame until the main menu returns. Slow loads may take several seconds. The title includes Online even for direct connections.
+
+The Windows release launcher runs `launcher/setup/OnlineSetup.exe` on first use and when the generated menus need an update. Build the helper with `python -m PyInstaller --onedir --windowed --name OnlineSetup source/mygame/tools/setup_online.py` and copy the contents of `dist/OnlineSetup` into `launcher/setup`. To refresh an existing extracted installation manually, run the helper with the game installation as the working directory.
+
 The supplied test folders use the USA image. On a fresh checkout run the following commands from the repository root with Python, Capstone, Visual Studio 2022 C++ and CMake installed. The generation helper consolidates the translation steps and four extra indirect calls used during development. It has not been verified end to end on a clean checkout.
 
 ```powershell
@@ -101,10 +105,20 @@ Update lan_server.exe as well as every game executable, including any separate s
 
 ## Online movement and sights
 
-ENet clients size the input queue from link acknowledgements. The relay reply time in the log also includes waiting for other seats. TCP uses the measured reply time. At 30 Hz the first two trigger samples can represent a short tap. The receiver limits that tap to 65 ms until a third pressed sample confirms sustained fire. On respawn the game waits for both actors to be alive, discards old input history and resets the local physics controller through the native teleport routine. Ordinary position errors are still smoothed.
+ENet clients size the input queue from link acknowledgements. The relay reply time in the log also includes waiting for other seats. TCP uses the measured reply time. On respawn the game waits for both actors to be alive, discards old input history and resets the local physics controller through the native teleport routine. Ordinary position errors are still smoothed.
 
-Protocol 11 carries each player's pitch and yaw alongside their controller input. For aimed shots the authority uses fresh camera angles from the shooter, without applying the shot's recoil twice. The authority still simulates the projectile from its own muzzle and resolves collisions and damage. This does not rewind moving targets. Protocol 10 clients and servers are incompatible.
+Gameplay samples trigger transitions separately from button state. Each press stays visible to the guest controller for at least two frames and 20 ms. Local firing begins immediately. The relay sender waits one local sample to distinguish a tap from a held trigger and carries a completed tap in one command. A held trigger stays down until release or the 250 ms input timeout. Direct matches include a rolling press count in the round packet so a later snapshot can recover a missing tap. Weapon cooldowns, semi-automatic actions, reloads and projectile creation remain in the native simulation.
+
+In relay matches, the byte before latency in PartyControl now carries an input timing flag, a tap flag and six bits for the number of 60 Hz movement ticks. The receiver can predict two ticks ahead and limits the backlog to 24 ticks. Movement axes come from the latest command. After releasing the stick, local horizontal smoothing ignores pre-stop acknowledgements and allows the actor to settle. Large position changes still trigger the existing physics reset. Both endpoints should run the updated build. Packet sizes are unchanged.
+
+The online scope is identified by its textured mask and optical centre. The renderer compensates for the different two-player and four-player viewport scales using the output aspect ratio. Weapon zoom and ordinary HUD elements use their existing paths.
+
+Protocol 11 carries each player's pitch and yaw alongside their controller input. The authority applies each living remote player's facing before the next simulation step. This includes mouse turns that never appear in the controller stick data. For aimed shots it uses fresh camera angles from the shooter without applying the shot's recoil twice. The authority still simulates the projectile from its own muzzle and resolves collisions and damage. This does not rewind moving targets. Protocol 10 clients and servers are incompatible.
 
 Opponent gunfire fades with distance. Opponent footsteps use the local listener's left/right direction, fade with distance and stop at 24 metres. First-person weapon handling and other movement cues stay local. Cosmetic weapon rotation is suppressed while aiming. Use matching game and simulation worker builds. Run `python source/mygame/tests/test_lan_view.py` to check the projectile hook, independent aiming and reticle anchoring alongside the viewport tests.
+
+Four-player matches can assign controllers in a different order from the actor table. The renderer reads all four camera rectangles before discarding remote views. Only a complete set of distinct quadrants updates the controller assignment used for poses, ammunition, damage and scores. The renderer also expands the local blood and flash overlays and the source rectangle used by screen feedback.
+
+For a long-range check, use an unobstructed lane. Start the remote actor facing away, turn with the shooter's mouse alone, then fire aimed shots. Compare the authority's projectile directions and health with the receiving client's health. Repeat with the roles reversed. In four-player games, check which magazine empties and which player takes damage. Verify that a close grenade flash and a damage tint cover the local frame and leave distant players' screens clear.
 
 For a two-client regression run, use separate game folders and a loopback server. Put a bidirectional UDP delay proxy on the joining client's ENet connection. Test 150 ms each way, then cycle through 25, 240, 60 and 180 ms each way every 250 ms. Compare both positions after short movements and after deaths on different floors. Check that a cross-map spawn needs only one physics reset. Compare trigger presses, projectile creation and magazine counts separately. They can differ during jitter because each client still simulates weapons locally.

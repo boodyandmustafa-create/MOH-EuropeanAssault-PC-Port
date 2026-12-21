@@ -39,10 +39,66 @@ def install(gen):
             }
         }
     }"""
+    previous = hook
+    marker4 = "                    if (ebx == 4 && w >= 318"
+    hook = hook.replace("            uint32_t index =", """            static unsigned order, seen;
+            if (!ebp) order = seen = 0;
+            uint32_t index =""").replace(marker4, """                    /* Publish a complete controller-to-actor permutation only. */
+                    if (ebx == 4 && ebp < 4 && w >= 318 && w <= 322) {
+                        extern volatile long g_lan_actor_order;
+                        unsigned seat = (x > 160) + 2 * (y > 120);
+                        order |= (ebp + 1u) << (seat * 4);
+                        seen |= 1u << seat;
+                        if (ebp == 3 && seen == 15) g_lan_actor_order = (long)order;
+                    }
+""" + marker4)
+    mapped = hook
+    hook = marker + """
+    {
+        extern volatile long g_online_return, g_netplay_view;
+        long view = g_netplay_view;
+        /* Never submit a scene while the native menu stack unwinds.
+         * The simulation and the movie player run outside this loop. */
+        if (g_online_return) goto loc_00080CD4;
+        if (view && ebx > 1) {
+            /* During a map change the guest can temporarily disagree
+             * with the roster. Wait for a known local rectangle. */
+            if (!((ebx == 2 && view >= 1 && view <= 2) ||
+                  (ebx == 4 && view >= 5 && view <= 8)))
+                goto loc_00080CD4;
+            static unsigned order, seen;
+            if (!ebp) order = seen = 0;
+            uint32_t index = MEM32(eax + 0x39E8);
+            if (index < 1 || index > 11) goto loc_00080CD4;
+            uint32_t rect = 0x3C2FD0 + index * 0x70;
+            float x = MEMF(rect + 0x40), y = MEMF(rect + 0x44);
+            float w = MEMF(rect + 0x58), h = MEMF(rect + 0x5C);
+            if (!(h >= 236 && h <= 242)) goto loc_00080CD4;
+            if (ebx == 2) {
+                if (w != 640 || view != 1 + (y > 120)) goto loc_00080CD4;
+            } else {
+                if (!(w >= 318 && w <= 322) || ebp >= 4) goto loc_00080CD4;
+                extern volatile long g_lan_actor_order;
+                unsigned seat = (x > 160) + 2 * (y > 120);
+                order |= (ebp + 1u) << (seat * 4);
+                seen |= 1u << seat;
+                if (ebp == 3 && seen == 15) g_lan_actor_order = (long)order;
+                if (view != 5 + seat) goto loc_00080CD4;
+            }
+            extern volatile long g_lan_listener;
+            g_lan_listener = (long)ebp + 1;
+        }
+    }"""
     if hook in body:
         return
+    if mapped in body:
+        chunk.write_text(body.replace(mapped,hook))
+        return
+    if previous in body:
+        chunk.write_text(body.replace(previous,hook))
+        return
     # Upgrade the version that only skipped remote scene passes.
-    old = hook.replace("                    extern volatile long g_lan_listener;\n                    g_lan_listener=(long)ebp+1;\n", "")
+    old = previous.replace("                    extern volatile long g_lan_listener;\n                    g_lan_listener=(long)ebp+1;\n", "")
     if old in body:
         chunk.write_text(body.replace(old,hook))
         return

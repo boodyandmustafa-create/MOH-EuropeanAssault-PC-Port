@@ -36,6 +36,7 @@ static XBOX_GAMEPAD sample(unsigned p)
         if (p && frame==60) pad.bAnalogButtons[1]=255;
         return pad;
     }
+    if (getenv("TEST_STREAM")) pad.bAnalogButtons[6]=255;
     pad.wButtons = (frame+p) & 31;
     pad.sThumbLX = (SHORT)(p ? (-12-(int)p)*(int)frame : 21*(int)frame);
     pad.sThumbRY = (SHORT)(frame*7);
@@ -52,6 +53,39 @@ DWORD xbox_InputPollLocal(DWORD port, XBOX_INPUT_STATE *state)
 
 void netplay_screen(const char *name);
 int netplay_render_view(void);
+int netplay_exit_pending(void);
+int netplay_exit_pause(void);
+void netplay_exit_unloading(void);
+void netplay_exit_frame(void);
+int netplay_key(unsigned vk);
+extern int netplay_active;
+static int check_exit(unsigned view)
+{
+    if (netplay_active || !netplay_exit_pending() || !xbox_network_input) return 100;
+    netplay_screen("mp_rounddescription");
+    if (!netplay_exit_pause()) return 101;
+    netplay_exit_unloading();
+    netplay_screen("mp_pause");
+    /* Unload slower than the old 600 frame deadline, then probe a stale title. */
+    for (int i=0;i<750;i++) {
+        netplay_exit_frame();
+        if (netplay_render_view()!=view || !xbox_network_input) return 102;
+    }
+    netplay_screen("title");
+    netplay_exit_frame();
+    netplay_screen("mp_offlinemain_lobby");
+    int back=0;
+    for (int i=0;i<60;i++) {
+        XBOX_INPUT_STATE pad;
+        netplay_exit_frame();
+        if (!xbox_network_input || xbox_network_input(0,&pad)) return 103;
+        back |= pad.Gamepad.bAnalogButtons[1];
+    }
+    if (!back) return 104;
+    netplay_screen("title");
+    for (int i=0;i<30;i++) netplay_exit_frame();
+    return netplay_exit_pending() || xbox_network_input || netplay_render_view() ? 105 : 0;
+}
 int netplay_result_name(unsigned, char *);
 
 int main(void)
@@ -59,7 +93,7 @@ int main(void)
     XBOX_INPUT_STATE result;
     player = strcmp(getenv("MOHEA_NET"), "host") != 0;
     netplay_start();
-    if (netplay_render_view()) return 90;
+    if (!netplay_render_view()) return 90;
     if (getenv("TEST_PARTY")) {
         extern int netplay_seats,netplay_player;
         player=netplay_player-1;
@@ -75,10 +109,14 @@ int main(void)
             netplay_screen("mp_rounddescription");
             if (netplay_render_view()!=player+5) return 92;
             DWORD started=GetTickCount();
-            unsigned updates=0, last=0;
+            unsigned updates=0, last=0, angles=0, local_sight=0;
             float hp[4]={100,100,100,100},max=100,xyz[4][5]={{0}};
             for (frame=1;GetTickCount()-started<2750;frame++) {
                 if (frame==28 && player==3) Sleep(600);
+                /* A native mouse turn changes only the local camera, not
+                 * the stick. Make every seat face a different direction. */
+                xyz[player][3]=.125f*player;
+                xyz[player][4]=.75f*player;
                 for (int i=0;i<4;i++) {
                     netplay_track(xyz[i],xyz[i]+3,xyz[i]+4);
                     netplay_stats(&hp[i],&max,NULL,0);
@@ -87,6 +125,25 @@ int main(void)
                 netplay_frame();
                 if (!xbox_network_input || netplay_view!=player+1 || netplay_elapsed) return 40;
                 if (GetTickCount()-before>200 && !getenv("TEST_STREAM_DROP")) return 41;
+                extern int netplay_shot_angles(unsigned,float *,float *);
+                if (!player) {
+                    for (unsigned i=1;i<4;i++) {
+                        float pitch,yaw;
+                        if (netplay_shot_angles(i,&pitch,&yaw) &&
+                            pitch==.125f*i && yaw==.75f*i &&
+                            xyz[i][3]==pitch && xyz[i][4]==yaw) angles|=1u<<i;
+                    }
+                    if (xyz[0][3]!=0 || xyz[0][4]!=0) return 96;
+                }
+                /* Recoil between the input sample and projectile creation
+                 * must not change the pre-shot camera ray. */
+                float pitch,yaw;
+                xyz[player][3]+=.02f;
+                if (netplay_shot_angles(player,&pitch,&yaw)) {
+                    if (pitch!=.125f*player || yaw!=.75f*player) return 98;
+                    local_sight=1;
+                }
+                xyz[player][3]=.125f*player;
                 if (xbox_network_input(player,&result)) return 42;
                 if (result.Gamepad.sThumbLX!=sample(player).sThumbLX &&
                     !getenv("TEST_STREAM_DROP")) return 43;
@@ -97,6 +154,8 @@ int main(void)
                 Sleep(10);
             }
             if (updates<18 || frame<90) return 45;
+            if (!player && angles!=14 && !getenv("TEST_STREAM_DROP")) return 97;
+            if (!local_sight && !getenv("TEST_STREAM_DROP")) return 99;
             netplay_screen("mp_stats");
             for (int j=0;j<150;j++) {
                 netplay_frame();
@@ -215,7 +274,9 @@ int main(void)
             }
         }
         puts("Ready, cancel and host confirmation passed");
-        return 0;
+        if (!netplay_key(VK_F10)) return 106;
+        netplay_frame();
+        return check_exit(player+1);
     }
     if (getenv("TEST_ASYNC")) {
         netplay_screen("mp_creategame");
@@ -257,7 +318,7 @@ int main(void)
         if (netplay_view || !xbox_network_input) return 5;
         if (player) return 0;
         netplay_frame();
-        return xbox_network_input!=NULL;
+        return check_exit(player+1);
     }
     for (frame=1; frame<=1200; ++frame) {
         float a[5] = {frame+player,2,3,4,5}, b[5] = {6,7,8,9,10+player};
@@ -279,9 +340,11 @@ int main(void)
         if (frame == 100+player) netplay_screen("mp_creategamedeathmatch");
         if (frame == 200+player) netplay_screen("mp_offlinemain_lobby");
         if (!!g_network_menu_input != (frame>=100+player)) return 23;
-        if (netplay_render_view() != (frame>=200+player ? player+1 : 0)) return 93;
+        if (netplay_render_view() != player+1) return 93;
         netplay_frame();
-        if (!xbox_network_input) return getenv("TEST_DESYNC") ? 2 : 1;
+        if (!netplay_active)
+            return getenv("TEST_DESYNC") && !check_exit(player+1) ? 2 : 1;
+        if (!xbox_network_input) return 1;
         if (!getenv("TEST_DESYNC") && netplay_view != 0) return 1;
         if (!getenv("TEST_DESYNC") && (a[0] != frame || b[4] != 10 || hp != 70 || ammo != 0x200060+(player && frame%7==0))) return 1;
         for (unsigned p=0; p<2; ++p) {

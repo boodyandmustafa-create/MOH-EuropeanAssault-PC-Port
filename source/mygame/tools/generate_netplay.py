@@ -112,10 +112,11 @@ with tempfile.TemporaryDirectory() as tmp:
     chunk.write_text(chunk.read_text().replace(marker, marker + """
     {
         extern float netplay_damage(unsigned,float,float);
+        extern uint32_t game_online_actor(unsigned);
         extern int netplay_active;
         extern int netplay_seats;
         if (netplay_active) for (int i=0;i<netplay_seats;i++)
-            if (esi==MEM32(0x3E8D08+4*i)) {
+            if (esi==game_online_actor(i)) {
                 xmm0.f[0]=netplay_damage(i,MEMF(esi+0x3B0),xmm0.f[0]);
                 break;
             }

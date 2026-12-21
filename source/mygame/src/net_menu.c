@@ -674,10 +674,11 @@ int net_menu_command(const char *name)
 
 const char *net_menu_value(const char *key)
 {
+    extern int netplay_active;
     static int resumed;
     if (!strcmp(key,"LANEditing")) return editing==2 ? "1" : "0";
     if (!strcmp(key,"LANReady")) {
-        if (!enter_setup) return "0";
+        if (!enter_setup || !netplay_active) return "0";
         enter_setup = 0;
         resumed = 1;
         fprintf(stderr,"[LAN] entering player setup in place\n");
@@ -685,7 +686,7 @@ const char *net_menu_value(const char *key)
     }
     if (!strcmp(key,"LANResume")) {
         fprintf(stderr,"[LAN] selecting player setup (%d)\n",resumed);
-        if (resumed) return "0";
+        if (resumed || !netplay_active) return "0";
         resumed = 1;
         return "1";
     }

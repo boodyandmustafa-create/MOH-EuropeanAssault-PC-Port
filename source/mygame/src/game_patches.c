@@ -237,6 +237,20 @@ volatile uint32_t g_game_frames;
 
 volatile LONG g_lan_listener;
 
+/* The split renderer resolves controller assignment even when the guest
+ * rotates actor order. Each nibble contains a one-based actor index. */
+volatile LONG g_lan_actor_order;
+uint32_t game_online_actor(unsigned seat)
+{
+    extern int netplay_seats;
+    if (seat>=4) return 0;
+    if (netplay_seats==4) {
+        unsigned entry=((unsigned)g_lan_actor_order>>(seat*4))&15;
+        if (entry && entry<=4) seat=entry-1;
+    }
+    return MEM32(0x3E8D08+4*seat);
+}
+
 /* Only for local presentation. The game rotates actor order in four-seat matches. */
 uint32_t lan_local_actor(uint32_t fallback)
 {
@@ -335,18 +349,17 @@ void game_patch_000137C0(void)
 #ifdef _WIN32
     extern int netplay_exit_pending(void);
     extern volatile LONG g_online_return;
-    g_online_return=netplay_exit_pending();
 #endif
     net_menu_frame();
 #ifdef _WIN32
     extern volatile LONG g_online_audio;
-    g_online_audio = !!netplay_active;
+    g_online_audio = netplay_active || netplay_exit_pending();
 #endif
     extern volatile LONG g_netplay_view;
+    extern int netplay_render_view(void);
     int fps = netplay_active ? 60 : patch_fps();
     if (netplay_active) {
         extern int netplay_view;
-        extern int netplay_render_view(void);
         extern void netplay_order(volatile float *,volatile float *);
         uint32_t first=MEM32(0x3E8D08), second=MEM32(0x3E8D0C);
         if (first>=0x80000000u && first<0x83fffc00u && second>=0x80000000u && second<0x83fffc00u)
@@ -356,7 +369,7 @@ void game_patch_000137C0(void)
             extern void netplay_order_four(volatile float **);
             volatile float *xyz[4]={0};
             for (int i=0;i<4;i++) {
-                uint32_t pc=MEM32(0x3E8D08+4*i);
+                uint32_t pc=game_online_actor(i);
                 if (pc>=0x80000000u && pc<0x83fffc00u) xyz[i]=&MEMF(pc+0x90);
             }
             netplay_order_four(xyz);
@@ -370,7 +383,7 @@ void game_patch_000137C0(void)
             (MEM8(profile+0x1ed4)&0x10)) {
             netplay_local_scores.teams=!!(MEM8(profile+0x1ed4)&0x20);
             for (int i=0;i<netplay_seats;i++) {
-                uint32_t pc=MEM32(0x3e8d08+4*i);
+                uint32_t pc=game_online_actor(i);
                 if (pc<0x80000000 || pc>0x83fffb00 || MEM32(pc)!=0x319950) break;
                 uint32_t id=MEM32(pc+0x424);
                 if (id>=4 || (seen&(1u<<id))) break;
@@ -394,7 +407,7 @@ void game_patch_000137C0(void)
         extern int netplay_take_teleport(unsigned,volatile float *);
         extern int netplay_take_death(unsigned,volatile float *);
         for (unsigned seat=0;seat<netplay_seats;seat++) {
-            uint32_t obj=MEM32(0x3E8D08+seat*4);
+            uint32_t obj=game_online_actor(seat);
             if (obj<0x80000000u || obj>=0x83fffbf0u) continue;
             /* Use the USA teleport routine. It moves the physics controller
              * at +384 to the feet at +90, clears velocity, and updates both
@@ -429,11 +442,12 @@ void game_patch_000137C0(void)
             if (netplay_local_scores.teams) for (int i=0;i<2;i++)
                 MEM32(profile+0x1fac+i*4)=netplay_match_scores.team_score[i];
         }
-        InterlockedExchange(&g_netplay_view, netplay_render_view());
-    } else if (g_netplay_view) {
-        InterlockedExchange(&g_netplay_view, 0);
     }
-    if (!g_netplay_view) g_lan_listener=0;
+    /* netplay_frame can detach synchronously. Publish the return guard
+     * before the first guest render on that very same frame. */
+    InterlockedExchange(&g_online_return, netplay_exit_pending());
+    InterlockedExchange(&g_netplay_view, netplay_render_view());
+    if (!g_netplay_view) g_lan_listener=g_lan_actor_order=0;
     g_game_frames++;
     {
         extern void game_sampler_note_thread(void);
@@ -547,6 +561,8 @@ loc_0001380D: ;
         extern unsigned netplay_elapsed;
         if (netplay_active && netplay_view && netplay_elapsed) eax=netplay_elapsed;
         if (netplay_active && eax>6) eax=6;
+        extern unsigned netplay_sim_ticks;
+        if (netplay_active) netplay_sim_ticks=eax;
         last_tick = now;
         MEM32(0x38DC6C) = MEM32(0x38DC8C);
         POP32(esp, esi);
@@ -4852,16 +4868,16 @@ void game_online_shot(uint32_t sp)
     float range=shot_f(row+0x14);
     if (!(range>0 && range<250.f)) return;
     for (int i=0;i<netplay_seats;i++) {
-        uint32_t pc=MEM32(0x3E8D08+4*i);
+        uint32_t pc=game_online_actor(i);
         if (pc<0x80000000u || pc>=0x83fffc00u || owner-pc>=0x100u) continue;
         extern int netplay_shot_angles(unsigned, float *, float *);
-        float remote_pitch, remote_yaw;
-        int remote=netplay_shot_angles(i,&remote_pitch,&remote_yaw);
-        if (!remote && !netplay_aiming(i)) return;
+        float sample_pitch, sample_yaw;
+        int sampled=netplay_shot_angles(i,&sample_pitch,&sample_yaw);
+        if (!sampled && !netplay_aiming(i)) return;
         float pitch=shot_f(pc+0x108), kick=shot_f(pc+0x14C);
         float yaw=shot_f(pc+0x110)+1.5707963f;
-        /* The packet was sampled before this shot's recoil was applied. */
-        if (remote) { pitch=remote_pitch; yaw=remote_yaw+1.5707963f; kick=0; }
+        /* The camera was sampled before this shot's recoil was applied. */
+        if (sampled) { pitch=sample_pitch; yaw=sample_yaw+1.5707963f; kick=0; }
         if (!(fabsf(pitch)<1.57f && kick>=0 && kick<.5f && isfinite(yaw))) return;
         float c=cosf(pitch-kick);
         float x=c*cosf(yaw), y=c*sinf(yaw), z=sinf(pitch-kick);

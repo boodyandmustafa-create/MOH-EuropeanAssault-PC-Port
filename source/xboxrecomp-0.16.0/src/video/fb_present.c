@@ -51,6 +51,7 @@ static volatile LONG s_fb_running;
 static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
 static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
 static HWND          s_hwnd;          /* for a presenter on another thread */
+extern volatile LONG g_online_return;
 /* GetTickCount of the last frame the executor put on screen itself, from the
  * GPU (nv2a_gpu_present); while recent, this thread draws nothing, so its
  * GDI blit does not fight the swap chain for the window. */
@@ -164,7 +165,7 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
     LONG next;
     uint32_t bpp, x, y;
 
-    if (!s_fb_running || !fb_va || !pitch)
+    if (g_online_return || !s_fb_running || !fb_va || !pitch)
         return;
     if (getenv("RECOMP_FB_VA"))
         return;                       /* pinned: leave the old path alone */
@@ -876,7 +877,9 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
-        if (gpu_shown_recently()) {
+        /* A slow unload can outlast the GPU-present heartbeat. Keep
+         * pumping window messages without displaying guest menu buffers. */
+        if (g_online_return || gpu_shown_recently()) {
             /* The executor presents from the GPU: nothing to draw here. */
         } else if (s_present_idx >= 0 && s_rgb) {
             /* A finished frame, published by the flip. Copied into s_rgb so

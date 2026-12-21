@@ -51,7 +51,8 @@ int main(void)
     lan_trigger_push(&rx,255);
     lan_trigger_push(&rx,0);
     assert(lan_trigger_read(&rx,300,20)==255);
-    assert(lan_trigger_read(&rx,367,20)==0);
+    assert(lan_trigger_read(&rx,332,20)==255);
+    assert(lan_trigger_read(&rx,347,20)==0);
     memset(&m,0,sizeof m);
     float pos[3]={0}, target[3]={.3f,0,0};
     lan_record(&m,100,pos);
@@ -94,7 +95,8 @@ int main(void)
     assert(lan_remote_fire(&remote,100)==255);
     lan_trigger_push(&remote,255);
     assert(lan_remote_fire(&remote,133)==255);
-    assert(!lan_remote_fire(&remote,170));
+    /* A delayed third sample must not manufacture a release. */
+    assert(lan_remote_fire(&remote,170)==255);
     lan_trigger_push(&remote,0);
     assert(!lan_remote_fire(&remote,250));
     for (unsigned i=0;i<5;i++) {
@@ -102,6 +104,69 @@ int main(void)
         assert(lan_remote_fire(&remote,300+i*33)==255);
     }
     assert(lan_remote_fire(&remote,500)==255);
+    /* Deliver the same ten ticks of movement normally and in two bursts.
+     * The actual number of active controller frames should agree. */
+    for (int burst=0;burst<2;burst++) {
+        LanDrive d={0};
+        int frames=0;
+        for (int f=0;f<25;f++) {
+            lan_drive_tick(&d,1);
+            if (!f) lan_drive_receive(&d,31000,0,LAN_TIMED);
+            if (burst && f==7)
+                for (int i=0;i<4;i++) lan_drive_receive(&d,31000,0,LAN_TIMED|2);
+            if (!burst && f && f<10 && !(f%2))
+                lan_drive_receive(&d,31000,0,LAN_TIMED|2);
+            if (f==10) lan_drive_receive(&d,0,0,LAN_TIMED|2);
+            if (lan_drive_read(&d)) ++frames;
+        }
+        assert(frames==10 && !d.advancing);
+        lan_drive_receive(&d,0,0,0);
+        assert(!d.timed);
+    }
+    /* A delayed batch covers 300 ms. Every commanded tick should
+     * eventually reach the controller, with no extra tick on release. */
+    LanDrive burst_drive={0};
+    lan_drive_receive(&burst_drive,32000,0,LAN_TIMED);
+    for (unsigned i=0;i<9;i++) lan_drive_receive(&burst_drive,32000,0,LAN_TIMED|2);
+    lan_drive_receive(&burst_drive,0,0,LAN_TIMED);
+    for (unsigned i=0;i<18;i++) {
+        assert(lan_drive_read(&burst_drive));
+        lan_drive_tick(&burst_drive,1);
+    }
+    assert(!lan_drive_read(&burst_drive));
+    LanTrigger serial={0};
+    lan_trigger_snapshot(&serial,0,254);
+    lan_trigger_snapshot(&serial,0,0); /* two whole taps overtaken, with wrap */
+    lan_trigger_snapshot(&serial,0,0);
+    assert(lan_remote_fire(&serial,100)==255);
+    assert(lan_remote_fire(&serial,116)==255);
+    assert(!lan_remote_fire(&serial,122));
+    assert(lan_remote_fire(&serial,144)==255);
+    assert(lan_remote_fire(&serial,160)==255);
+    assert(!lan_remote_fire(&serial,166));
+    assert(!serial.count);
+    lan_trigger_snapshot(&serial,51,1);
+    assert(lan_remote_fire(&serial,188)==255);
+    assert(lan_remote_fire(&serial,204)==255);
+    lan_trigger_snapshot(&serial,29,1);
+    assert(lan_remote_fire(&serial,210)==255);
+    lan_trigger_snapshot(&serial,0,1);
+    assert(!lan_remote_fire(&serial,232));
+
+    memset(&m,0,sizeof m);
+    float here[3]={1,0,0}, late[3]={.75f,0,0};
+    m.spawned=1;
+    lan_moving(&m,1,50);
+    lan_record(&m,100,here);
+    assert(lan_live_pose(&m,here,late,140,100,1,0,1,1));
+    lan_moving(&m,0,141);
+    lan_smooth(&m,here,180);
+    assert(here[0]==1);
+    assert(!lan_live_pose(&m,here,late,200,100,1,0,1,1));
+    lan_record(&m,230,here);
+    assert(lan_live_pose(&m,here,late,250,230,1,0,1,1));
+    lan_smooth(&m,here,300);
+    assert(here[0]<1.f && here[0]>.75f);
     LanPacing pace={0};
     lan_observe(&pace,200,33,1);
     assert(lan_window(&pace)==8);

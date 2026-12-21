@@ -250,7 +250,10 @@ def connected_menu(apt, const):
     code += push(0xa45,ref(2))+bytes([0x3d,0x17,0])
     action = add(a,words(1,add(a,code)))
     put(a,0x3174,5,add(a,a[0x7624:0x7634]+words(action)))
-    return a,c
+    # The frontend can reuse this archive after a lobby disconnect. Add
+    # Online to the same timeline after installing the one-shot resume
+    # action, so returning to the title still permits a new connection.
+    return menu(a,c)
 
 
 
@@ -278,7 +281,7 @@ def lobby_status(a, const, root, seat):
     put(status,52,add(a,b'Connected\0'),add(a,bytes(4)))
     field=add(a,status)
     labels=['text','extern','peerLine','LANPeer']
-    def update(branch,parent=None):
+    def update():
         code=bytearray(words(0x88,len(labels),add(a,words(*(text(k) for k in labels)))))
         def push(*indices):
             code.append(0x96)
