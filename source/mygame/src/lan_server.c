@@ -75,6 +75,50 @@ static SOCKET resume_seat(SOCKET listener,const unsigned char *ticket,uint32_t t
     return INVALID_SOCKET;
 }
 
+/* In a live round an absent client no longer owns an input barrier.
+ * Poll only complete ticket requests. Partial connections cannot pause play. */
+typedef struct { SOCKET socket; DWORD started; } ReturnRequest;
+
+static void poll_return(SOCKET listener,ReturnRequest *pending,SOCKET *seats,
+                        unsigned char tickets[][16],int count,unsigned vacant,uint32_t tick)
+{
+    if (!vacant) return;
+    if (pending->socket==INVALID_SOCKET) {
+        fd_set rd;
+        FD_ZERO(&rd);
+        FD_SET(listener,&rd);
+        struct timeval zero={0};
+        if (select(0,&rd,NULL,NULL,&zero)!=1) return;
+        pending->socket=accept(listener,NULL,NULL);
+        pending->started=GetTickCount();
+    }
+    SOCKET s=pending->socket;
+    if (s==INVALID_SOCKET) return;
+    PartyResume req;
+    u_long available=0;
+    if (!ioctlsocket(s,FIONREAD,&available) && available<sizeof req &&
+        GetTickCount()-pending->started<500) return;
+    pending->socket=INVALID_SOCKET;
+    if (available>=sizeof req && recv(s,(char*)&req,sizeof req,0)==sizeof req && !req.step) {
+        for (int i=0;i<count;i++) {
+            if (!(vacant&(1u<<i)) || seats[i]!=INVALID_SOCKET ||
+                memcmp(req.ticket,tickets[i],sizeof req.ticket)) continue;
+            int ms=3000,yes=1;
+            setsockopt(s,IPPROTO_TCP,TCP_NODELAY,(char*)&yes,sizeof yes);
+            setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+            setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&ms,sizeof ms);
+            unsigned char ack=3;
+            if (party_io(s,&ack,1,1) && party_io(s,&tick,sizeof tick,1)) {
+                seats[i]=s;
+                printf("Seat %d rejoined at step %u\n",i+1,tick);
+                return;
+            }
+            break;
+        }
+    }
+    closesocket(s);
+}
+
 int main(int argc,char **argv)
 {
     char path[MAX_PATH],name[16],password[128];
@@ -257,7 +301,8 @@ int main(int argc,char **argv)
         }
         LanOwner owners[PARTY_MAX]={0};
         uint32_t deaths[PARTY_MAX]={0};
-        unsigned alive=0;
+        unsigned alive=0, vacant=0;
+        ReturnRequest pending={INVALID_SOCKET,0};
         ULONGLONG previous=GetTickCount64()*60/1000;
         for (uint32_t tick=1;!quit;tick++) {
             PartyStep frame={0};
@@ -265,19 +310,35 @@ int main(int argc,char **argv)
             int connected=0;
             report_seats(&roster,seats);
             int k=InterlockedExchange(&kick,0);
-            if (k && k<=count) drop(seats,k-1);
+            if (k && k<=count) {
+                vacant&=~(1u<<(k-1));
+                drop(seats,k-1);
+            }
+            if (last.world_screen==4 && vacant) {
+                poll_return(listener,&pending,seats,tickets,count,vacant,tick);
+                for (int i=0;i<count;i++)
+                    if (seats[i]!=INVALID_SOCKET) vacant&=~(1u<<i);
+            }
             for (int i=0;i<count;i++) {
                 PartyInput packet;
                 PartyControl *input=&packet.control;
                 if (seats[i]==INVALID_SOCKET) continue;
                 if (!party_io(seats[i],&packet,sizeof packet,0)) {
                     drop(seats,i);
+                    if (last.world_screen==4 && (last.input[i].timing&PARTY_STREAM) && i!=last.leader) {
+                        vacant|=1u<<i;
+                        continue;
+                    }
                     seats[i]=resume_seat(listener,tickets[i],tick,&last);
                     if (seats[i]==INVALID_SOCKET) continue;
                     printf("Seat %d resumed at step %u\n",i+1,tick);
                     if (!party_io(seats[i],&packet,sizeof packet,0)) { drop(seats,i); continue; }
                 }
-                if (input->action==3) { drop(seats,i); continue; }
+                if (input->action==3) {
+                    if (last.world_screen==4 && i!=last.leader) vacant|=1u<<i;
+                    drop(seats,i);
+                    continue;
+                }
                 if (input->step!=tick || input->count>count || input->screen>6 || input->vote>1 || input->action>2) {
                     memset(input,0,sizeof *input);
                     drop(seats,i);
@@ -292,7 +353,8 @@ int main(int argc,char **argv)
                 }
                 frame.connected|=1u<<i;
             }
-            if (connected<2 || (connected<count && frame.input[frame.leader].screen!=4)) break;
+            if (!connected || (connected==1 && frame.leader!=0) ||
+                (connected<count && frame.input[frame.leader].screen!=4)) break;
             if (simulation) {
                 PartyInput state;
                 if (!party_io(worker,&state,sizeof state,0) || state.control.step!=tick ||
@@ -361,8 +423,17 @@ int main(int argc,char **argv)
                     if (!lan_is_enet(seats[i])) shutdown(seats[i],SD_BOTH);
                 }
             }
+            if ((frame.world_screen==4 && frame.world_count==count) !=
+                (last.world_screen==4 && last.world_count==count)) {
+                int ms=frame.world_screen==4 && frame.world_count==count ? 3000 : 30000;
+                for (int i=0;i<count;i++) if (seats[i]!=INVALID_SOCKET && i!=frame.leader) {
+                    if (lan_is_enet(seats[i])) lan_timeout(seats[i],ms);
+                    else setsockopt(seats[i],SOL_SOCKET,SO_RCVTIMEO,(char*)&ms,sizeof ms);
+                }
+            }
             last=frame;
         }
+        if (pending.socket!=INVALID_SOCKET) closesocket(pending.socket);
         for (int i=0;i<count;i++) drop(seats,i);
         if (worker!=INVALID_SOCKET) closesocket(worker);
         puts("Session ended");

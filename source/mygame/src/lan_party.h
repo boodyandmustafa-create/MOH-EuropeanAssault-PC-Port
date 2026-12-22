@@ -23,7 +23,8 @@ static inline LanLobby *lan_lobby_map(const char *event, HANDLE *owner)
     else CloseHandle(h);
     return l;
 }
-enum { FLIGHTS=4 };
+/* Stream clients can miss snapshots. Lockstep clients require exact replay. */
+enum { FLIGHTS=4, PARTY_STREAM=128 };
 typedef struct { uint32_t kind; float pos[3], life; } Flight;
 typedef struct {
     float pose[5],health,limit;

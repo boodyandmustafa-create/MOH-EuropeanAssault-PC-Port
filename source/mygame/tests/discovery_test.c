@@ -26,6 +26,7 @@ void netplay_name(char *s) { strcpy(s,"TestPlayer"); }
 void netplay_remote_name(const char *s) { if (!strcmp(s,"TestPlayer")) attached=1; }
 void netplay_attach(SOCKET s,int host) { netplay_active=1; lan_close(s); WSACleanup(); }
 const char *netplay_label(const char *s) { return NULL; }
+void netplay_title_active(void) {}
 int netplay_key(unsigned key) { return 0; }
 int net_menu_command(const char *);
 const char *net_menu_value(const char *);

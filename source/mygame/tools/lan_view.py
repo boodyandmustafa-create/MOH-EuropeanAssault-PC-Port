@@ -196,6 +196,28 @@ def install_presentation(gen):
             MEM32(edi+4)=(uint32_t)points;
         }
     }"""
+    # Actor name getter. EAX is the zero-based seat returned by the
+    # actor's controller lookup. Keep the profile untouched, even if
+    # several seats share the same local profile.
+    edits[0x12146C] = """
+    {
+        extern int netplay_result_name(unsigned, char *);
+        extern uint32_t xbox_HeapAlloc(uint32_t, uint32_t);
+        static uint32_t names;
+        char label[16];
+        if (eax<4 && netplay_result_name(eax,label)) {
+            if (!names) names=xbox_HeapAlloc(4*16,16);
+            if (names) {
+                eax=names+eax*16;
+                for (unsigned j=0;j<16;j++) {
+                    MEM8(eax+j)=label[j];
+                    if (!label[j]) break;
+                }
+                esp+=4;
+                return;
+            }
+        }
+    }"""
     for site in (0x1754D5, 0x1757A8):
         edits[site] = """
     {

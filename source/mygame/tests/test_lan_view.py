@@ -235,10 +235,31 @@ int netplay_result_row(unsigned seat,int *score,int *points) {
 }
 int netplay_result_name(unsigned seat, char *out) {
     if (!online) return 0;
-    strcpy(out,seat ? "Second" : "First");
+    strcpy(out,seat==3 ? "FifteenLetters!" : seat==2 ? "Third" : seat ? "Second" : "First");
     return 1;
 }
+static unsigned eax,esp;
+uint32_t xbox_HeapAlloc(uint32_t size,uint32_t align) {
+    assert(size==64 && align==16);
+    return 128;
+}
+static void actor_name(void) {
+loc_0012146C: ;
+    eax=99;
+}
 int main(void) {
+    actor_name();
+    assert(eax==99 && esp==0);
+    online=1;
+    for (int i=0;i<4;i++) {
+        eax=i;
+        actor_name();
+        assert(eax==128+i*16 && esp==4*(i+1));
+    }
+    assert(!strcmp((char*)mem+128,"First") && !strcmp((char*)mem+144,"Second"));
+    assert(!strcmp((char*)mem+160,"Third") && !strcmp((char*)mem+176,"FifteenLetters!"));
+    eax=4; actor_name(); assert(eax==99);
+    online=0;
     unsigned esp=32,esi=1,eax=1;
     begin(1);
     assert(repeat(1) && repeat(1)); /* offline */
@@ -367,6 +388,7 @@ int main(void) {
     subprocess.run([exe],check=True)
     print("Remote body draw, local exclusion and exact restoration passed")
 
+    settings = (Path(__file__).resolve().parents[1]/"src/recomp_settings.c").read_text(encoding="utf-8")
     manual = (Path(__file__).resolve().parents[1]/"src/recomp_manual.c").read_text(encoding="utf-8")
     src.write_text("""
 #include <math.h>
@@ -374,25 +396,52 @@ int main(void) {
 #define WIDE_MIN_ASPECT 1.80f
 #define WIDE_MAX_ASPECT 4.f
 static int menu,g_netplay_view;
-static float target,presented;
+#include <windows.h>
+static float s_wide_fixed=0, s_client_asp=1.6f, presented;
+static int s_wide_auto,s_asp=1,s_asp_run=1;
+static volatile LONG s_aspect_selection;
+static void wide_read(void) {}
 static int recomp_menu_up(void) { return menu; }
-static float recomp_wide_target(void) { return target; }
+
 static void recomp_wide_frame(float a) { presented=a; }
 static float recomp_present_aspect(float fallback) { return presented; }
 static int wide_gate(void) { return !menu; }
 static void recomp_wide_set_gate(int (*f)(void)) { }
 """ + function(gpu,"static float gameplay_aspect(") + """
+""" + function(gpu,"void recomp_wide_select(") + """
+""" + function(gpu,"float recomp_wide_target(void)") + """
+""" + function(settings,"static void a_asp(") + """
+""" + function(settings,"static int  p_asp(") + """
 """ + function(gpu,"float recomp_wide_hud_k(void)") + """
+""" + function(manual,"static int online_camera_projection(") + """
 """ + function(manual,"static float wide_view_factor(") + """
 int main(void) {
     float native=16.f/9.f;
-    target=gameplay_aspect(1280.f/800.f);
+    for (int seat=1;seat<=2;seat++) for (int weapon=0;weapon<=1;weapon++) {
+        float horizontal=tanf((weapon?67.5f:90.f)*.00872664626f)*4.f/3.f;
+        float h=atanf(horizontal), v=atanf(horizontal/(native*2));
+        assert(!online_camera_projection(0,&h,&v));
+        assert(online_camera_projection(seat,&h,&v));
+        assert(fabsf(tanf(h)/tanf(v)-native)<.00001f);
+        assert(fabsf(tanf(h)-tanf((weapon?52.5f:70.f)*.00872664626f)*4.f/3.f)<.00001f);
+        assert(!online_camera_projection(seat,&h,&v));
+        assert(!online_camera_projection(5,&h,&v));
+    }
+    assert(recomp_wide_target()==0);
+    a_asp(-1);
+    assert(p_asp());
+    a_asp(-1);
+    assert(s_asp==4 && !p_asp());
+    float target=recomp_wide_target();
     assert(target==1.6f);
     assert(fabsf(native*wide_view_factor(native)-1.6f)<.00001f);
     assert(presented==target);
     assert(fabsf(recomp_wide_hud_k()*target-native)<.00001f);
     g_netplay_view=2;
     assert(fabsf(recomp_wide_hud_k()+.45f)<.00001f);
+    a_asp(1); a_asp(1);
+    assert(!p_asp() && recomp_wide_target()==0);
+    a_asp(-1); a_asp(-1);
     menu=1;
     assert(wide_view_factor(native)==1.f && presented==0);
     assert(gameplay_aspect(native)==0 && gameplay_aspect(4.f/3.f)==0);

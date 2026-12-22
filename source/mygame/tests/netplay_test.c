@@ -68,6 +68,8 @@ int netplay_render_view(void);
 int netplay_exit_pending(void);
 int netplay_exit_pause(void);
 void netplay_exit_unloading(void);
+static int pause_visible;
+int recomp_menu_up(void) { return pause_visible; }
 void netplay_exit_frame(void);
 int netplay_key(unsigned vk);
 extern int netplay_active;
@@ -76,6 +78,13 @@ static int check_exit(unsigned view)
     if (netplay_active || !netplay_exit_pending() || !xbox_network_input) return 100;
     netplay_screen("mp_rounddescription");
     if (!netplay_exit_pause()) return 101;
+    pause_visible=1;
+    for (int i=0;i<115;i++) {
+        XBOX_INPUT_STATE pad;
+        netplay_exit_frame();
+        if (xbox_network_input(0,&pad) || (pad.Gamepad.wButtons&16)) return 107;
+    }
+    pause_visible=0;
     netplay_exit_unloading();
     netplay_screen("mp_pause");
     /* Unload slower than the old 600 frame deadline, then probe a stale title. */
@@ -94,7 +103,8 @@ static int check_exit(unsigned view)
         back |= pad.Gamepad.bAnalogButtons[1];
     }
     if (!back) return 104;
-    netplay_screen("title");
+    extern void netplay_title_active(void);
+    netplay_title_active();
     for (int i=0;i<30;i++) netplay_exit_frame();
     return netplay_exit_pending() || xbox_network_input || netplay_render_view() ? 105 : 0;
 }
@@ -111,6 +121,34 @@ int main(void)
         player=netplay_player-1;
         int independent=getenv("TEST_WORKER")!=NULL;
         int worker=independent && !strcmp(getenv("MOHEA_NET"),"simulation");
+        if (getenv("TEST_MENU_REJOIN")) {
+            extern int netplay_disconnected(void);
+            extern unsigned netplay_test_seats(void),netplay_test_step(void);
+            extern void netplay_retry(void);
+            if (netplay_seats!=2) return 120;
+            netplay_screen("mp_rounddescription");
+            float xyz[2][5]={{0}}, hp[2]={100,100},max=100;
+            unsigned offline=0,continued=0,restored=0;
+            for(frame=1;frame<=420;frame++) {
+                for(int i=0;i<2;i++) {
+                    netplay_track(xyz[i],xyz[i]+3,xyz[i]+4);
+                    netplay_stats(&hp[i],&max,NULL,123);
+                }
+                if(player && frame==65) netplay_key(VK_F10);
+                if(player && frame==285) netplay_retry();
+                netplay_frame();
+                if(!netplay_active || netplay_render_view()!=player+1) return 121;
+                if(player && frame>65 && frame<285 && !netplay_disconnected()) return 122;
+                if(!player && netplay_test_seats()==1) {
+                    if(!offline) offline=netplay_test_step();
+                    continued=netplay_test_step()-offline;
+                }
+                if(frame>310 && netplay_test_seats()==3 && !netplay_disconnected()) restored++;
+                Sleep(10);
+            }
+            fprintf(stderr,"Menu rejoin seat %d solo steps %u restored frames %u\n",player,continued,restored);
+            return restored<50 || (!player && continued<35) ? 123 : 0;
+        }
         if (netplay_seats!=4 || player>=4) return 20;
         char label[16];
         if (netplay_result_name(4,label)) return 94;

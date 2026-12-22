@@ -736,6 +736,8 @@ static int s_csel, s_ctop, s_ccol;   /* controls page: row, first visible row, 0
 static HWND s_hwnd;
 extern int netplay_active, netplay_player;
 extern int netplay_key(unsigned vk);
+extern int netplay_disconnected(void);
+extern void netplay_retry(void);
 static HWND s_catch;                 /* window mode: a near-invisible window under the panel that closes it on a click outside */
 
 /* ---- the rows --------------------------------------------------------------- */
@@ -976,8 +978,17 @@ static void t_res(char *o, size_t n)  { snprintf(o, n, "%s", s_res_list[s_res]);
 static void a_res(int d)              { s_res = (s_res + d + s_res_n) % s_res_n; }
 static int  p_res(void)               { return s_res != s_res_run; }
 static void t_asp(char *o, size_t n)  { snprintf(o, n, "%s", k_asp_names[s_asp]); }
-static void a_asp(int d)              { s_asp = (s_asp + d + 5) % 5; }
-static int  p_asp(void)               { return s_asp != s_asp_run; }
+static void a_asp(int d)
+{
+    extern void recomp_wide_select(int mode);
+    s_asp = (s_asp + d + 5) % 5;
+    if (s_asp_run && s_asp)
+        recomp_wide_select(s_asp == s_asp_run ? 0 : s_asp);
+}
+static int  p_asp(void)
+{
+    return (!s_asp) != (!s_asp_run);
+}
 static void t_full(char *o, size_t n) { snprintf(o, n, "%s", s_full ? "On" : "Off"); }
 static void a_full(int d)             { (void)d; s_full = !s_full; }
 static int  p_full(void)              { return s_full != s_full_run; }
@@ -995,7 +1006,7 @@ static int  p_tdump(void)             { return s_tdump != s_tdump_run; }
 static void t_lang(char *o, size_t n) { snprintf(o, n, "%s", s_lang_list[s_lang]); if (o[0] >= 'a' && o[0] <= 'z') o[0] -= 32; }
 static void a_lang(int d)             { s_lang = (s_lang + d + s_lang_n) % s_lang_n; }
 static int  p_lang(void)              { return s_lang != s_lang_run; }
-static int  p_any(void)               { return p_fps() || p_res() || p_full() || p_split() || p_tdump() || p_sdump() || p_lang(); }
+static int  p_any(void)               { return p_asp() || p_fps() || p_res() || p_full() || p_split() || p_tdump() || p_sdump() || p_lang(); }
 static void t_apply(char *o, size_t n){ snprintf(o, n, "%s", p_any() ? "Press A / Enter" : "Nothing to apply"); }
 static void a_apply(int d);
 
@@ -1127,7 +1138,7 @@ static const RsRow k_rows[] = {
     { "Language",            "restart; packs in the languages folder", t_lang, a_lang, p_lang },
     { "Frame rate",          "restart",          t_fps,  a_fps,  p_fps  },
     { "Resolution",          "restart",          t_res,  a_res,  p_res  },
-    { "Aspect ratio",        "restart; 4:3 and 16:9 are the game's own shapes. 21:9 widens the view (the HUD stays in 16:9 shape at the screen edges, menus stay 16:9). Auto follows your window or monitor. With a 16:9 resolution the width is made to fit", t_asp, a_asp, p_asp },
+    { "Aspect ratio",        "16:10, 16:9, 21:9 and Auto apply during gameplay. Menus stay 16:9. Switching to or from 4:3 requires a restart.", t_asp, a_asp, p_asp },
     { "Fullscreen",          "restart",          t_full, a_full, p_full },
     { "Split-screen pads",   "restart; keyboard and mouse = player 1, each gamepad = the next player", t_split, a_split, p_split },
     /* the cheats group: the game's own cheat codes go here, after this one */
@@ -1205,7 +1216,8 @@ static void rs_build_cats(void)
         }
 }
 
-static int rs_n(void)                { rs_build_cats(); return s_cat < 0 ? RS_NCAT + 1 : s_cat_n[s_cat]; }
+static int s_reconnect_menu;
+static int rs_n(void) { rs_build_cats(); return s_reconnect_menu ? 2 : s_cat < 0 ? RS_NCAT + 1 : s_cat_n[s_cat]; }
 static const RsRow *rs_rowp(int i)   { return &k_rows[s_cat_idx[s_cat][i]]; }
 
 /* ---- the window ----------------------------------------------------------- */
@@ -1277,7 +1289,11 @@ static void rs_change(int dir)
 {
     const RsRow *r;
     if (s_cat < 0) {
-        if (s_sel < RS_NCAT)
+        if (s_reconnect_menu) {
+            if (s_sel==0) netplay_retry();
+            else netplay_key(VK_F10);
+            PostMessage(s_hwnd,WM_CLOSE,0,0);
+        } else if (s_sel < RS_NCAT)
             rs_open_cat(s_sel);
         else if (s_apply_row >= 0)
             k_rows[s_apply_row].adj(1);
@@ -1864,11 +1880,11 @@ static void rs_paint(HWND hw)
         DeleteObject(br);
         tx.left = W / 12; tx.right = W; tx.top = bar.top; tx.bottom = bar.bottom;
         SelectObject(mem, fbig);
-        rs_text(mem, s_cat < 0 ? (netplay_active ? "LAN MATCH" : "RECOMP SETTINGS") : k_cat_def[s_cat].name, &tx, DT_LEFT | DT_VCENTER, RGB(240, 232, 215));
+        rs_text(mem, s_reconnect_menu ? "DISCONNECTED" : s_cat < 0 ? (netplay_active ? "LAN MATCH" : "RECOMP SETTINGS") : k_cat_def[s_cat].name, &tx, DT_LEFT | DT_VCENTER, RGB(240, 232, 215));
         if (netplay_active && s_cat<0) {
             RECT info={ W/12,bar.bottom,W,H*27/100 };
             SelectObject(mem,fsmall);
-            rs_text(mem,netplay_player==1 ?
+            rs_text(mem,s_reconnect_menu ? "Reconnect to the current round while the host is playing." : netplay_player==1 ?
                 "Esc   Resume      Tab   Deaths and ping      F7   Vote      F8   Rematch      F9   Change map" :
                 "Esc   Resume      Tab   Deaths and ping      F7   Vote rematch",
                 &info,DT_LEFT|DT_VCENTER,RGB(225,210,180));
@@ -1926,9 +1942,10 @@ static void rs_paint(HWND hw)
         if (is_cat) {                 /* the list of categories: a name, how many rows it holds, an arrow */
             RECT whole = row;
             whole.left += 24;
-            rs_text(mem, k_cat_def[i].name, &whole, DT_LEFT | DT_VCENTER,
+            rs_text(mem, s_reconnect_menu ? (i ? "Return to main menu" : "Reconnect") : k_cat_def[i].name, &whole, DT_LEFT | DT_VCENTER,
                     i == s_sel ? RGB(255, 245, 225) : RGB(205, 200, 188));
-            snprintf(buf, sizeof buf, "%d", s_cat_n[i]);
+            if (s_reconnect_menu) buf[0]=0;
+            else snprintf(buf, sizeof buf, "%d", s_cat_n[i]);
             tag = row; tag.right -= 20;
             SelectObject(mem, fsmall);
             rs_text(mem, buf, &tag, DT_RIGHT | DT_VCENTER, RGB(120, 118, 108));
@@ -2508,6 +2525,7 @@ static void rs_open(int over_credits, int window, const char *why)
      * F1 and Y reopen at once (a key held through the close is not a new press, see the hotkey thread). */
     if (s_open || (over_credits && GetTickCount() - s_closed_tick <= 3000))
         return;
+    s_reconnect_menu=netplay_disconnected();
     InterlockedExchange(&s_open, 1);
     s_inject_b = over_credits;
     s_win_mode = window;

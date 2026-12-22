@@ -58,6 +58,24 @@ with tempfile.TemporaryDirectory() as tmp:
     server = Path(tmp) / "lan_server.exe"
     subprocess.run(["gcc","-std=c11","-DLAN_TEST_LOOPBACK",root/"src/lan_server.c",
                     *transport,"-lws2_32","-lbcrypt","-o",server],check=True)
+    # Hold a two-player seat open beyond the ordinary in-flight window.
+    cfg=Path(tmp)/"rejoin.ini"
+    cfg.write_text("[Server]\nName=TestPlayer\nPlayers=2\nPassword=LAN test\n")
+    relay=subprocess.Popen([server,cfg],stdin=subprocess.PIPE)
+    peers=[]
+    try:
+        time.sleep(.4)
+        for i in range(2):
+            env=dict(os.environ,TEST_PARTY="1",TEST_MENU_REJOIN="1",MOHEA_NET="server:127.0.0.1")
+            env.pop("MOHEA_LOCKSTEP",None)
+            peers.append(subprocess.Popen([exe],env=env))
+            time.sleep(.12)
+        codes=[p.wait(15) for p in peers]
+        if any(codes): raise RuntimeError(f"Menu reconnect failed {codes}")
+    finally:
+        for p in peers+[relay]:
+            p.kill()
+            p.wait()
     for size in ("2","3","4"):
         peers=[subprocess.Popen([browser,"host",size],cwd=tmp)]
         try:

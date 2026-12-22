@@ -213,10 +213,28 @@ static void test_visual(void)
     for (unsigned i=2;i<40;i++) {
         float z=i<20 ? .1f*(i/2) : .1f*((39-i)/2);
         float offset=lan_height_step(&height,4,1,.016*i,z);
-        assert(fabsf(offset)<=.12f && height.z>=0 && height.z<=.9f+.00001f);
+        assert(fabsf(offset)<=.32f && height.z>=0 && height.z<=.9f+.00001f);
     }
     assert(lan_height_step(&height,4,1,.64,3)==0);
     assert(lan_height_step(&height,4,2,.66,3.3f)==0);
+    /* No reversal snap when a noisy remote height crosses the filtered pose. */
+    LanHeight arc={0};
+    float jitter=0, previous=0;
+    for(int i=0;i<60;i++) {
+        float z=(i&1) ? .16f : 0.f;
+        lan_height_step(&arc,1,1,i/60.,z);
+        if(i>12) jitter+=fabsf(arc.z-previous);
+        previous=arc.z;
+    }
+    assert(jitter<.15f);
+    /* Recorded delayed jump. Both filter stages must start at world
+     * height even on a raised platform, including after a respawn. */
+    float delayed[]={0,.71f,.76f,.85f,.92f,.95f,.92f,.87f,.88f,.93f,.99f};
+    for(int i=0;i<11;i++) {
+        float z=23.f+delayed[i], last=arc.z;
+        lan_height_step(&arc,2,2,i/60.,z);
+        if(i) assert(arc.z>=last && arc.z-last<.2f);
+    }
     LanStride stride={0};
     for (int i=0;i<90;i++) {
         float sx=(i&1) ? .12f : 0,sy=0;

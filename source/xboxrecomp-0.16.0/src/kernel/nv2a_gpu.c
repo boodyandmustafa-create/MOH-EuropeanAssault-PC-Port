@@ -1362,13 +1362,24 @@ static void wide_read(void)
     s_wide_fixed = gameplay_aspect(a);
 }
 
+/* Zero restores the startup setting, including custom ratios. */
+static volatile LONG s_aspect_selection;
+void recomp_wide_select(int mode)
+{
+    InterlockedExchange(&s_aspect_selection,mode);
+}
+
 /* The configured gameplay shape: 0 = plain 16:9. */
 float recomp_wide_target(void)
 {
     float a;
     if (s_wide_fixed < 0.0f)
         wide_read();
-    if (!s_wide_auto)
+    LONG mode=s_aspect_selection;
+    if (mode==4) return 1.6f;
+    if (mode==2) return 21.f/9.f;
+    if (mode==1) return 0.f;
+    if (mode!=3 && !s_wide_auto)
         return s_wide_fixed;
     a = s_client_asp;
     if (a <= 0.0f) {
@@ -4514,6 +4525,7 @@ void nv2a_gpu_present_stop(void) {}
 void nv2a_gpu_hud_bar(float x, float y, float h, float aspect, float fill)
 { (void)x; (void)y; (void)h; (void)aspect; (void)fill; }
 void nv2a_gpu_hud_hitmark(int kind) { (void)kind; }
+void recomp_wide_select(int mode) { (void)mode; }
 float recomp_wide_target(void) { return 0.0f; }
 void recomp_wide_frame(float asp) { (void)asp; }
 float recomp_present_aspect(float dflt) { return dflt; }

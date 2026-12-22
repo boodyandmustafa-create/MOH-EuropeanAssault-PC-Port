@@ -717,6 +717,8 @@ const char *net_menu_value(const char *key)
         return "1";
     }
     if (!strcmp(key,"LANResume")) {
+        extern void netplay_title_active(void);
+        if (!netplay_active) netplay_title_active();
         fprintf(stderr,"[LAN] selecting player setup (%d)\n",resumed);
         if (resumed || !netplay_active) return "0";
         resumed = 1;

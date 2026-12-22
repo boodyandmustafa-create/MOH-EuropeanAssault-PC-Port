@@ -267,6 +267,9 @@ static void measure_party(DWORD elapsed)
 static int stalled;
 static int local_paused, score_down;
 static volatile LONG leave_requested, show_score;
+static volatile LONG parked, retry_requested;
+int netplay_disconnected(void) { return parked!=0; }
+void netplay_retry(void) { if (parked) InterlockedExchange(&retry_requested,1); }
 void (*netplay_pause)(void);
 void (*netplay_notice)(const char *);
 static char remote_name[16]="Player 2", local_name[16];
@@ -275,6 +278,11 @@ static unsigned deaths[4], was_alive[4];
 LanScores netplay_local_scores,netplay_match_scores;
 int netplay_apply_scores;
 static unsigned delays[4], connected_mask;
+#ifdef LAN_TEST_LOOPBACK
+unsigned netplay_test_seats(void) { return connected_mask; }
+unsigned netplay_test_step(void) { return flow.acked; }
+#endif
+
 static int board_open;
 void (*netplay_board)(const char *);
 void (*netplay_preview)(int);
@@ -571,6 +579,16 @@ int netplay_key(unsigned vk)
     return 0;
 }
 
+/* The title movie may already be resident on a return from multiplayer.
+ * Its main-menu callback is stronger evidence than an archive lookup. */
+void netplay_title_active(void)
+{
+    if (leaving && leaving!=EXIT_TITLE) {
+        fprintf(stderr,"[NET] Returning through cached title\n");
+        exit_phase(EXIT_TITLE);
+    }
+}
+
 void netplay_screen(const char *name)
 {
     if (leaving) {
@@ -583,6 +601,7 @@ void netplay_screen(const char *name)
         } else if (!strcmp(name,"mp_stats")) {
             exit_phase(EXIT_RESULTS);
         } else if (!strncmp(name,"mp_",3) && strcmp(name,"mp_pause")) {
+            stage=SETTINGS;
             exit_phase(EXIT_BACK);
         }
         return;
@@ -873,6 +892,8 @@ static void party_goodbye(void)
 static void detach(const char *reason)
 {
     fprintf(stderr,"[NET] %s at tick %u\n",reason,tick);
+    InterlockedExchange(&parked,0);
+    InterlockedExchange(&retry_requested,0);
     party_goodbye();
     close_motion();
     if (peer!=INVALID_SOCKET) {
@@ -886,8 +907,10 @@ static void detach(const char *reason)
     board_open=score_down=0;
     netplay_transition=0;
     exit_view=netplay_render_view();
-    if (stage!=OTHER)
+    if (stage!=OTHER) {
         exit_phase(stage==ROUND ? EXIT_PAUSE : stage==RESULTS ? EXIT_RESULTS : EXIT_BACK);
+        if (netplay_notice) netplay_notice("Returning to main menu...");
+    }
     InterlockedExchange(&g_network_menu_input,0);
     netplay_active=netplay_view=netplay_player=0;
     /* Keep the same virtual controllers connected. A single poll of real
@@ -910,11 +933,12 @@ void netplay_exit_frame(void)
 {
     if (!leaving) return;
     ++leave_age;
-    if (leaving==EXIT_TITLE && leave_age>=30) {
+    if (leaving==EXIT_TITLE && leave_age>=12) {
         xbox_network_input=NULL;
         exit_phase(EXIT_IDLE);
         exit_view=0;
         stage=OTHER;
+        fprintf(stderr,"[NET] Main menu control restored\n");
         return;
     }
     /* A cached setup screen may not trigger a new file lookup. Continue
@@ -924,8 +948,22 @@ void netplay_exit_frame(void)
     xbox_InputPollLocal(0,&discarded);
     AcquireSRWLockExclusive(&lock);
     memset(pads,0,sizeof pads);
-    if (leave_age%30>=10 && leave_age%30<17) {
-        if (leaving==EXIT_PAUSE) pads[0].Gamepad.wButtons=16;
+    /* A cached pause menu consumes Back to resume the round. Reopen
+     * Start to load the exit movie instead of sending Back forever. */
+    if (leaving==EXIT_BACK && stage==PAUSE && leave_age>=60)
+        exit_phase(EXIT_PAUSE);
+    /* Opening pause first loads the help bar. A second Start before
+     * mp_pause.big arrives cancels that load and can loop forever. */
+    extern int recomp_menu_up(void);
+    if (leaving==EXIT_PAUSE) {
+        unsigned pulse=leave_age%90;
+        if (pulse>=10 && pulse<17 && !recomp_menu_up())
+            pads[0].Gamepad.wButtons=16;
+        if (leave_age>=240 && recomp_menu_up()) {
+            stage=PAUSE;
+            exit_phase(EXIT_BACK);
+        }
+    } else if (leave_age%20>=6 && leave_age%20<12) {
         if (leaving==EXIT_RESULTS) pads[0].Gamepad.bAnalogButtons[0]=255;
         if (leaving==EXIT_BACK) pads[0].Gamepad.bAnalogButtons[1]=255;
     }
@@ -1100,6 +1138,8 @@ static void fail(const char *what)
 
 static void shutdown_net(void)
 {
+    InterlockedExchange(&parked,0);
+    InterlockedExchange(&retry_requested,0);
     party_goodbye();
     close_motion();
     if (peer != INVALID_SOCKET) { lan_close(peer); peer=INVALID_SOCKET; WSACleanup(); }
@@ -1313,7 +1353,7 @@ static int party_resume(PartyInput *out,PartyStep *all)
     if (flow.active) {
         uint32_t next;
         if (ack!=3 || !party_io(s,&next,sizeof next,0) ||
-            next-flow.acked==0 || next-flow.acked>WINDOW+1) goto failed;
+            (int32_t)(next-flow.acked)<=0) goto failed;
         tick=next-1;
     } else if ((ack!=1 && ack!=2) || (ack==1 && !party_io(s,out,sizeof *out,1)) ||
         !party_io(s,all,sizeof *all,0)) goto failed;
@@ -1616,7 +1656,8 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
     if (all.leader>=roster.count || (!simulation && !(all.connected&(1u<<slot))) ||
         !(all.connected&(1u<<all.leader))) { detach("Session ended"); return 0; }
     if (all.leader!=leader) notice(all.leader==slot?"You are now host":"Host changed");
-    else if (connected_mask && connected_mask!=all.connected) notice("A player disconnected");
+    else if (connected_mask && connected_mask!=all.connected)
+        notice((all.connected&~connected_mask) ? "A player reconnected" : "A player disconnected");
     leader=all.leader;
     measure_party(GetTickCount()-sent);
     PartyControl *host=&all.input[leader];
@@ -1742,6 +1783,47 @@ static int stream_flush(void)
         flow.remaining-=n;
     }
     return 1;
+}
+
+/* Keep the loaded round and private seat ticket while offering a retry.
+ * No queued controller input or damage can cross the offline interval. */
+static int park_client(void)
+{
+    if (!party || simulation || slot==leader || !flow.active || stage!=ROUND ||
+        netplay_transition || !party_endpoint.sin_port) return 0;
+    if (peer!=INVALID_SOCKET) {
+        party_goodbye();
+        lan_close(peer);
+        peer=INVALID_SOCKET;
+    }
+    connected_mask=vote=board_open=0;
+    if (netplay_board) netplay_board(NULL);
+    AcquireSRWLockExclusive(&lock);
+    memset(pads,0,sizeof pads);
+    ReleaseSRWLockExclusive(&lock);
+    count=used=0;
+    current=NULL;
+    InterlockedExchange(&parked,1);
+    notice("Disconnected. Reconnect or return to main menu.");
+    return 1;
+}
+
+static void reconnect_frame(void)
+{
+    count=used=0;
+    current=NULL;
+    if (stage!=ROUND) { detach("Round ended"); return; }
+    if (InterlockedExchange(&retry_requested,0)) {
+        if (party_resume(NULL,NULL) && stream_mode(1)) {
+            memset(&contacts.outgoing,0,sizeof contacts.outgoing);
+            memset(&contacts.incoming,0,sizeof contacts.incoming);
+            InterlockedExchange(&parked,0);
+            return;
+        }
+        if (peer!=INVALID_SOCKET) { lan_close(peer); peer=INVALID_SOCKET; }
+        notice("Could not rejoin. Retry or return to main menu.");
+    }
+    if (netplay_pause) netplay_pause();
 }
 
 static void stream_frame(XBOX_GAMEPAD local)
@@ -1953,6 +2035,7 @@ static void stream_frame(XBOX_GAMEPAD local)
                 flow.tx.control.timing|=LAN_TAP;
                 lan_trigger_read(&flow.send_fire,now,0);
             }
+            flow.tx.control.timing|=PARTY_STREAM;
             flow.tx.control.stamp=applied;
             flow.sent[tick%STAMPS]=now;
             flow.remaining=sizeof flow.tx;
@@ -2022,7 +2105,7 @@ lost:
         count=used=0;
         return;
     }
-    detach("Gameplay connection lost");
+    if (!park_client()) detach("Gameplay connection lost");
 }
 
 static void party_frame(XBOX_GAMEPAD local)
@@ -2066,7 +2149,11 @@ void netplay_frame(void)
     netplay_apply_scores=0;
     XBOX_INPUT_STATE local = {0};
     char out[PACKET] = {'M','E','A',LAN_VERSION}, in[PACKET]={0};
-    if (InterlockedExchange(&leave_requested,0)) { detach("Left session"); return; }
+    if (InterlockedExchange(&leave_requested,0)) {
+        if (parked || !park_client()) detach("Left session");
+        return;
+    }
+    if (parked) { reconnect_frame(); return; }
     if (party && !entry.done && !entry.pending &&
         ((stage==ROUND && !entry.frames) || (stage==RESULTS && getenv("MOHEA_LOCKSTEP")) || stage==PAUSE))
         entry.done=1;

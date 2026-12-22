@@ -726,11 +726,11 @@ static FovRole *fov_next_role(void)
     }
     /* Each frame starts with N world views followed by weapon and restore
      * calls for each rendered viewport (only one during online play). Keep slot zero local for scope input. */
-    extern int netplay_view, netplay_seats;
+    extern int netplay_player, netplay_seats;
     int index=calls;
-    if (netplay_view>1 && netplay_view<=netplay_seats && calls<netplay_seats) {
-        if (calls==netplay_view-1) index=0;
-        else if (!calls) index=netplay_view-1;
+    if (netplay_player>1 && netplay_player<=netplay_seats && calls<netplay_seats) {
+        if (calls==netplay_player-1) index=0;
+        else if (!calls) index=netplay_player-1;
     }
     r = &s_fovrole[index < FOV_ROLES ? index : FOV_ROLES - 1];
     calls++;
@@ -780,6 +780,24 @@ extern void nv2a_gpu_weapon_blood_color(float r, float g, float b);
 extern void nv2a_gpu_weapon_aim(float f);
 static void game_blood_main_rgb(float rgb[3]);             /* the Blood colour setting's main colour, 0..1 (defined with the colour code) */
 
+/* The local viewport expands before the first synchronized snapshot.
+ * Correct its half angles on that first call, even during round entry.
+ * Only the USA two-player camera uses a double-width projection. */
+extern int netplay_render_view(void);
+static int online_camera_projection(int view, float *h, float *v)
+{
+    if (!view || !(*h>.01f && *h<1.45f && *v>.01f && *v<1.45f)) return 0;
+    float ratio=tanf(*h)/tanf(*v);
+    if (!(ratio>3.45f && ratio<3.65f)) return 0;
+    float raw=atanf(tanf(*h)*.75f)*114.591559f;
+    if (fabsf(raw-90.f)<.01f) raw=70.f;
+    else if (fabsf(raw-67.5f)<.01f) raw=52.5f;
+    float horizontal=tanf(raw*.00872664626f)*(4.f/3.f);
+    *h=atanf(horizontal);
+    *v=atanf(horizontal*(9.f/16.f));
+    return 1;
+}
+
 void sub_0018B480_enter(void)
 {
     float h, v, tanh_, tanv, deg, wide, s;
@@ -789,24 +807,9 @@ void sub_0018B480_enter(void)
     draw_poll();
     h = guest_f(g_esp + 4);
     v = guest_f(g_esp + 8);
-    {
-        /* USA two-player sets 90/67.5 (world/weapon) in 4:3 terms
-         * instead of the campaign and four-player 70/52.5. Restore
-         * those base cones before the shared zoom and aspect code. */
-        extern int netplay_view;
-        if (netplay_view && h>0.01f && h<1.45f && v>0.01f && v<1.45f) {
-            float ratio=tanf(h)/tanf(v);
-            if (ratio>3.45f && ratio<3.65f) {
-                float raw=atanf(tanf(h)*0.75f)*114.591559f;
-                if (fabsf(raw-90.f)<0.01f) raw=70.f;
-                else if (fabsf(raw-67.5f)<0.01f) raw=52.5f;
-                float horizontal=tanf(raw*0.00872664626f)*(4.f/3.f);
-                h=atanf(horizontal);
-                v=atanf(horizontal*(9.f/16.f));
-                guest_set_f(g_esp+4,h);
-                guest_set_f(g_esp+8,v);
-            }
-        }
+    if (online_camera_projection(netplay_render_view(), &h, &v)) {
+        guest_set_f(g_esp+4,h);
+        guest_set_f(g_esp+8,v);
     }
     if (s_wp_in_pass && h > 0.01f && h < 1.45f && v > 0.01f && v < 1.45f)
         nv2a_gpu_weapon_view(tanf(h), tanf(v));  /* the weapon lighting needs the weapon pass's own view cone (widened below when it is) */

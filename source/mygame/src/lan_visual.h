@@ -48,23 +48,27 @@ static int lan_visual_step(LanVisual *v,uint32_t actor,uint32_t life,double now,
 }
 
 /* Vertical displacement is independent of the horizontal gait. Follow
- * jump arcs in render time, never coast past a landing or blend a warp. */
-typedef struct { uint32_t actor,life; double stamp; float z,v; } LanHeight;
+ * jump arcs in render time without blending a warp. */
+typedef struct { uint32_t actor,life; double stamp; float z,v,raw; } LanHeight;
 
 static float lan_height_step(LanHeight *s,uint32_t actor,uint32_t life,double now,float z)
 {
     float dt=(float)(now-s->stamp), error=s->z-z;
     if (!isfinite(z)) { s->actor=0; return 0; }
-    if (s->actor!=actor || s->life!=life || dt<0 || dt>.15f || fabsf(error)>.65f) {
-        *s=(LanHeight){actor,life,now,z,0};
+    if (s->actor!=actor || s->life!=life || dt<0 || dt>.15f || fabsf(s->raw-z)>1.35f) {
+        *s=(LanHeight){actor,life,now,z,z,z};
         return 0;
     }
-    float rate=50.f, decay=expf(-rate*dt), r=error*rate+s->v;
-    float offset=(error+dt*r)*decay;
-    float v=(s->v-rate*dt*r)*decay;
-    if (offset*error<=0 || fabsf(offset)>fabsf(error)) offset=v=0;
-    offset=fmaxf(-.12f,fminf(.12f,offset));
-    *s=(LanHeight){actor,life,now,z+offset,v};
+    /* Two low-pass stages with an exact elapsed-time update. A reversal
+     * near the apex must not reset the filter. Detect warps against the
+     * previous measurement, independently of presentation delay. */
+    float rate=32.f, decay=expf(-rate*dt);
+    float offset=(error+rate*dt*(s->v-z))*decay;
+    float lead=z+(s->v-z)*decay;
+    /* Bursts can carry most of a jump in one update. Limit lag only
+     * beyond that range so a delayed rise cannot turn into a snap. */
+    offset=fmaxf(-.70f,fminf(.70f,offset));
+    *s=(LanHeight){actor,life,now,z+offset,lead,z};
     return offset;
 }
 
