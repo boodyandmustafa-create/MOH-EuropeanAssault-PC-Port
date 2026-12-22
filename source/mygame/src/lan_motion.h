@@ -278,6 +278,55 @@ static int lan_track_render(LanTrack *t,uint32_t now,unsigned since_packet,float
     return 1;
 }
 
+/* Remote upper body only. Two cascaded low-pass stages soften the
+ * velocity discontinuity of a packet step. Advance both analytically in
+ * elapsed time, independent of render FPS and the number of packets read.
+ * Keep our own history so native recoil never feeds back into the filter. */
+typedef struct {
+    float lead[2], shown[2];
+    uint32_t last, life;
+    int active;
+} LanLook;
+
+static int lan_look(LanLook *v,uint32_t now,uint32_t life,float pitch,float yaw,
+                    volatile float *out_pitch,volatile float *out_yaw)
+{
+    if (!(fabsf(pitch)<1.57f && fabsf(yaw)<=100.f)) {
+        v->active=0;
+        return 0;
+    }
+    const float turn=6.283185307f;
+    uint32_t dt=now-v->last;
+    float input[2]={pitch,yaw};
+    if (!v->active || life!=v->life || dt>200) {
+        memcpy(v->lead,input,sizeof input);
+        memcpy(v->shown,input,sizeof input);
+    } else {
+        float time=dt/23.f, decay=expf(-time);
+        float error[2];
+        for (int k=0;k<2;k++) {
+            float a=v->lead[k]-input[k], b=v->shown[k]-input[k];
+            if (k) { a=remainderf(a,turn); b=remainderf(b,turn); }
+            v->lead[k]=input[k]+a*decay;
+            error[k]=(b+time*a)*decay;
+        }
+        /* Keep the native projectile direction inside the aim check on
+         * fast flicks. Never feed smoothed angles to the shot sample. */
+        float gap=hypotf(error[0],error[1]);
+        float scale=gap>.12f ? .12f/gap : 1.f;
+        for (int k=0;k<2;k++) {
+            v->shown[k]=input[k]+error[k]*scale;
+            if (gap>.12f) v->lead[k]=input[k]+(v->lead[k]-input[k])*scale;
+        }
+    }
+    v->life=life;
+    v->active=1;
+    v->last=now;
+    *out_pitch=v->shown[0];
+    *out_yaw=v->shown[1];
+    return 1;
+}
+
 enum { LAN_TAP=64 };
 
 /* Trigger edges must survive both 30 Hz sampling and multiple network

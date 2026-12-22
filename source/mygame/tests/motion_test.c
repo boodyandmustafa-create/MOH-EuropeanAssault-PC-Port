@@ -177,8 +177,45 @@ static void test_observer(void)
     assert(!t.count);
 }
 
+static void test_look(void)
+{
+    LanLook look={0};
+    float p,y;
+    uint32_t start=UINT32_MAX-15;
+    assert(lan_look(&look,start,0,0,6.26f,&p,&y));
+    assert(lan_look(&look,start+16,0,.05f,.03f,&p,&y));
+    assert(p>0 && p<.05f && fabsf(remainderf(y,6.283185307f))<.03f);
+    LanLook split=look;
+    float sp,sy;
+    lan_look(&look,start+48,0,.05f,.03f,&p,&y);
+    for (unsigned k=24;k<=48;k+=8)
+        lan_look(&split,start+k,0,.05f,.03f,&sp,&sy);
+    assert(fabsf(p-sp)<1e-5f && fabsf(y-sy)<1e-5f);
+    lan_look(&look,start+64,0,.8f,3.f,&p,&y);
+    assert(hypotf(p-.8f,y-3.f)<.121f);
+    lan_look(&look,start+80,1,-.4f,1.f,&p,&y);
+    assert(p==-.4f && y==1.f);
+    assert(!lan_look(&look,start+96,1,NAN,2.f,&p,&y));
+    assert(!look.active && p==-.4f && y==1.f);
+
+    /* A steady turn arrives in irregular steps at 30 Hz. Compare the
+     * variation of successive frame velocities against raw playback. */
+    float prev=0,raw=0,dr=0,dp=0,raw_change=0,shown_change=0;
+    for (unsigned i=0;i<160;i++) {
+        float next=i%8==0 || i%8==3 || i%8==4 || i%8==6 ? i*.005f : raw;
+        assert(lan_look(&look,16*i,2,next,0,&p,&y));
+        assert(p>=prev && p<=next);
+        raw_change+=fabsf(next-raw-dr);
+        shown_change+=fabsf(p-prev-dp);
+        dr=next-raw; dp=p-prev; raw=next; prev=p;
+    }
+    assert(shown_change<raw_change*.35f);
+    printf("Remote turn variation %.4f -> %.4f\n",raw_change,shown_change);
+}
+
 int main(void)
 {
+    test_look();
     test_observer();
     LanOwner owner={0};
     float anchor[3]={0},feet[3]={0};

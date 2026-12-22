@@ -63,6 +63,7 @@ static struct {
     PartyStep rx;
     PartyReader reader;
     LanTrack tracks[PARTY_MAX];
+    LanLook look[PARTY_MAX];
     unsigned track_leader;
     XBOX_GAMEPAD remote[PARTY_MAX],buttons;
     LanTrigger send_fire, fire[PARTY_MAX];
@@ -200,7 +201,7 @@ static void observe_sights(unsigned i, const XBOX_GAMEPAD *pad, float pitch, flo
      * so even a correct shot sample fails the native forward-cone check.
      * Apply only the sender's rotation, never their position or health. */
     if (i>=count || !players[i].health || !(*players[i].health>0)) return;
-    if (remote) {
+    if (remote && !flow.active) {
         *players[i].pitch=pitch;
         *players[i].yaw=yaw;
     }
@@ -1805,6 +1806,7 @@ static void stream_frame(XBOX_GAMEPAD local)
         if (flow.rx.leader>=roster.count) { detach("Invalid leader"); return; }
         if (flow.track_leader!=flow.rx.leader) {
             memset(flow.tracks,0,sizeof flow.tracks);
+            memset(flow.look,0,sizeof flow.look);
             flow.track_leader=flow.rx.leader;
         }
         for (unsigned i=0;i<roster.count;i++) {
@@ -1812,6 +1814,7 @@ static void stream_frame(XBOX_GAMEPAD local)
             if ((!simulation && i==slot) || flow.rx.world_screen!=ROUND || flow.rx.world_count!=roster.count ||
                 !(flow.rx.connected&(1u<<i)) || !(actor->health>0)) {
                 flow.tracks[i].count=0;
+                flow.look[i].active=0;
                 continue;
             }
             lan_track_push(&flow.tracks[i],flow.rx.world.captured_ms,flow.rx.deaths[i],actor->pose);
@@ -1847,7 +1850,18 @@ static void stream_frame(XBOX_GAMEPAD local)
         for (unsigned i=0;i<count;i++) {
             float target[5];
             Player p=players[i];
-            if ((!simulation && i==slot) || (authoritative() && !(flow.owned&(1u<<i))) ||
+            if (!simulation && i==slot) continue;
+            /* Read the owner's absolute look on every machine. The world
+             * pose may already contain the host's filtered copy. */
+            PartyControl *q=&flow.rx.input[i];
+            LanLook *look=&flow.look[i];
+            if (prediction[i].teleported) look->active=0;
+            if (q->screen==ROUND && q->count==roster.count && (connected_mask&(1u<<i)) &&
+                now-flow.last<250 && *p.health>0 && !(pending_death&(1u<<i)) &&
+                flow.rx.world.actors[i].health>0)
+                lan_look(look,clock_ms,flow.rx.deaths[i],q->pitch,q->yaw,p.pitch,p.yaw);
+            else look->active=0;
+            if ((authoritative() && !(flow.owned&(1u<<i))) ||
                 (!authoritative() && !prediction[i].spawned) || prediction[i].teleported ||
                 !(*p.health>0) || (pending_death&(1u<<i)) ||
                 !lan_track_render(&flow.tracks[i],clock_ms,now-flow.last,target)) continue;
@@ -1864,9 +1878,10 @@ static void stream_frame(XBOX_GAMEPAD local)
                 ++flow.warps;
             }
             if (sqrtf(gap)>flow.max_correction) flow.max_correction=sqrtf(gap);
-            if (authoritative()) continue; /* aim comes directly from the pad sample */
-            *p.pitch=target[3];
-            *p.yaw=target[4];
+            if (!authoritative() && !look->active) {
+                *p.pitch=target[3];
+                *p.yaw=target[4];
+            }
         }
     }
     /* A death can be confirmed before the local actor enters its death
@@ -1969,9 +1984,8 @@ static void stream_frame(XBOX_GAMEPAD local)
             else if ((connected_mask&(1u<<i)) && now-flow.last<250) {
                 pads[i].Gamepad=flow.remote[i];
                 XBOX_GAMEPAD *pad=&pads[i].Gamepad;
-                /* On observing clients the sampled angles already include
-                 * stick turns. Reapplying the right stick doubles rotation. */
-                if (!authoritative() && flow.tracks[i].count)
+                /* Absolute aim includes the right stick on the host too. */
+                if (flow.look[i].active || (!authoritative() && flow.tracks[i].count))
                     pad->sThumbRX=pad->sThumbRY=0;
                 if (now-flow.last>80) {
                     pad->sThumbLX=pad->sThumbLY=0;
