@@ -1,6 +1,6 @@
-# Medal of Honor: European Assault — PC Port
+# Medal of Honor: European Assault — PC Port Online
 
-**Version 0.9.3-beta** · Windows 10/11 64-bit · unofficial fan project, made with [Claude Code](https://claude.com/claude-code)
+**Online Alpha · based on 0.9.3-beta** · Windows 10/11 64-bit · unofficial fan project, made with [Claude Code](https://claude.com/claude-code)
 
 A native Windows port of *Medal of Honor: European Assault* (Xbox), made by **statically
 recompiling** the game's own program (`DEFAULT.XBE`) into a PC executable — this is not an emulator, the
@@ -10,7 +10,20 @@ game's own code runs as native x86‑64.
 > are trademarks of Electronic Arts Inc. **No game data is included in this download — you need your own
 > copy of the game.**
 
-**[⬇️ Download the latest release](../../releases/latest)** — see [Install](#install) below.
+**[Download the Online Alpha player ZIP from Releases](https://github.com/Nobbie248/MOH-EuropeanAssault-PC-Port-Online/releases)** · [Install](#install) · [Network guide](source/mygame/NETPLAY.md)
+
+## Online multiplayer
+
+This fork adds **internet and LAN multiplayer**. Each player gets a full-screen view on their own device. Online play is experimental. Use the same alpha build on every device and dedicated server, and install your own USA Xbox game files.
+
+| Connection | Host | Join |
+| --- | --- | --- |
+| LAN (2 players) | **Online → LAN → Host → Host Game** | **Online → LAN → Join**, then select the host or enter their LAN IPv4 address. |
+| Dedicated (2 or 4 players) | **Online → Dedicated → Host → Start Server** | **Online → Dedicated → Join**, then enter the server’s public IPv4 address when connecting over the internet. |
+
+Automatic discovery only finds servers on your local network. For internet play, the dedicated server needs to be reachable on **UDP 27963** and **TCP 27962**.
+
+The host picks the map and rules. Each player chooses their own character. Press **Tab** or **Back/Select** on a controller to toggle the scoreboard. For local play on one PC, choose **Splitscreen**.
 
 ## What's new in 0.9.3-beta
 
@@ -127,8 +140,7 @@ Things we want to try. None has a date and some may turn out impossible:
 - Higher-detail character models.
 - The editor in the launcher and in Arabic.
 
-Multiplayer reminder: local split-screen works. There is no online or LAN play, no bots and no campaign co-op: the original game
-has no network code.
+Choose **Splitscreen** to play on one PC or **Online** to play across devices. Bots and campaign co-op are unsupported.
 
 ## What's new in 0.9.2-beta
 
@@ -200,8 +212,7 @@ Gains depend on your PC; the busiest scenes gain the most. What changed inside:
 - **Screen rain** default is now Off in the shipped settings.
 - **Split-screen pads (experimental, local multiplayer)** — with it on, the keyboard and mouse control player 1 alone and
   each gamepad drives the next player (game ports 2 to 4), so the game's own multiplayer menu can be used on one PC.
-  Not yet verified that every mode then shows a split view; there is no online or LAN play (the original has no
-  network code). Off by default; takes effect after a restart.
+  Not every mode has been verified in split-screen. This option is off by default and takes effect after a restart.
 - **Keep corpses (experimental, off)** — bodies stay on the ground. Soldiers may freeze or respawn doubled with it on.
 
 ### In-game menu and files
@@ -303,7 +314,7 @@ Every setting above, changeable without leaving the game.
 
 ## Install
 
-1. Download the zip from **[Releases](../../releases/latest)** and unzip it anywhere you can write to
+1. Download the zip from **[Releases](https://github.com/Nobbie248/MOH-EuropeanAssault-PC-Port-Online/releases)** and unzip it anywhere you can write to
    (not `Program Files`).
 2. Put your own copy of the game's files into the **`game`** folder: `game\DEFAULT.XBE`, `game\DATA\...`
    and `game\EAGLRM.O`. If you only have a disc image, unpack it with
@@ -349,7 +360,7 @@ not published.
 
 # ميدل أوف أونر: يوروبيان أسولت — نسخة الحاسوب
 
-**الإصدار 0.9.3-beta** · ويندوز 10/11 (64 بت) · مشروع معجبين غير رسمي، بمساعدة [Claude Code](https://claude.com/claude-code)
+**Online Alpha · مبني على 0.9.3-beta** · ويندوز 10/11 (64 بت) · مشروع معجبين غير رسمي، بمساعدة [Claude Code](https://claude.com/claude-code)
 
 نسخة أصلية لويندوز من لعبة *Medal of Honor: European Assault* (إكس بوكس)، صُنعت
 بإعادة ترجمة برنامج اللعبة نفسه (`DEFAULT.XBE`) إلى تنفيذي يعمل على الحاسوب مباشرة — **هذه ليست محاكياً**،
@@ -358,7 +369,16 @@ not published.
 > المشروع غير مرتبط بشركة Electronic Arts ولا برعايتها. *Medal of Honor* و *European Assault* علامتان
 > تجاريتان لشركة Electronic Arts. **لا تحتوي هذه الحزمة على أي ملفات من اللعبة — تحتاج نسختك الخاصة.**
 
-**[⬇️ تحميل آخر إصدار](../../releases/latest)**
+**[تحميل نسخة Online Alpha من الإصدارات](https://github.com/Nobbie248/MOH-EuropeanAssault-PC-Port-Online/releases)**
+
+## اللعب عبر الإنترنت والشبكة المحلية
+
+يدعم هذا الإصدار التجريبي اللعب الجماعي عبر الإنترنت أو الشبكة المحلية. يلعب كل شخص بملء الشاشة على جهازه. استخدموا الإصدار نفسه على كل الأجهزة والخادم، مع ملفات النسخة الأمريكية من اللعبة.
+
+- **على الشبكة المحلية** يختار المضيف **Online → LAN → Host → Host Game**، ويختار اللاعب الآخر **Online → LAN → Join** ثم يحدّد جهاز المضيف.
+- **عبر الإنترنت** يدعم الخادم المخصص لاعبين أو أربعة. يختار المضيف **Online → Dedicated → Host → Start Server**. يختار الآخرون **Online → Dedicated → Join** ويدخلون عنوان IPv4 العام للخادم. يقتصر الاكتشاف التلقائي على الشبكة المحلية.
+
+يختار المضيف الخريطة ونمط اللعب، ويختار كل لاعب شخصيته. راجع [دليل الشبكة بالإنجليزية](source/mygame/NETPLAY.md) لإعداد الخادم ومعرفة أزرار التحكم.
 
 ## الجديد في 0.9.3-beta
 
@@ -469,8 +489,7 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
 - موديلات شخصيات أعلى تفصيلاً.
 - المحرر في المشغّل وبالعربية.
 
-تذكير حول اللعب الجماعي: الشاشة المقسومة المحلية تعمل. لا لعب أونلاين ولا LAN ولا بوتات ولا تعاون في الحملة: اللعبة الأصلية
-بلا كود شبكة.
+اختر **Splitscreen** للعب المحلي على جهاز واحد أو **Online** للعب عبر الشبكة. لا تدعم هذه النسخة البوتات أو اللعب التعاوني في الحملة.
 
 ## الجديد في 0.9.2-beta
 
@@ -538,8 +557,7 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
 - **مطر الشاشة** صار مطفأً افتراضياً في الإعدادات المشحونة.
 - **أذرع اللعب المنفصلة (تجريبي، لعب محلي لأكثر من لاعب)** — عند تشغيله تتحكم لوحة المفاتيح والفأرة باللاعب الأول وحده،
   وكل ذراع تتحكم باللاعب التالي (المنافذ 2 إلى 4)، فتعمل قائمة اللعب الجماعي الأصلية على جهاز واحد. لم يُتحقق بعد أن كل
-  الأوضاع تعرض شاشة مقسومة؛ ولا يوجد لعب عبر الشبكة أو الإنترنت (اللعبة الأصلية بلا كود شبكة). مطفأ افتراضياً ويسري
-  بعد إعادة التشغيل.
+  الأوضاع تعرض شاشة مقسومة. هذا الخيار معطّل افتراضياً ويسري بعد إعادة التشغيل.
 - **إبقاء الجثث (تجريبي، مطفأ)** — تبقى الجثث على الأرض. قد يتجمد الجنود أو يظهرون مضاعفين عند تشغيله.
 
 ### القائمة داخل اللعبة والملفات
@@ -620,7 +638,7 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
 
 ## التثبيت
 
-1. نزّل الملف المضغوط من [الإصدارات](../../releases/latest) وفكّ ضغطه في مجلد تقدر الكتابة فيه.
+1. نزّل الملف المضغوط من [الإصدارات](https://github.com/Nobbie248/MOH-EuropeanAssault-PC-Port-Online/releases) وفكّ ضغطه في مجلد تقدر الكتابة فيه.
 2. ضع ملفات لعبتك الخاصة في مجلد `game` (`DEFAULT.XBE` و`DATA` و`EAGLRM.O`).
 3. شغّل `Launcher.exe`، اضبط إعداداتك، واضغط **PLAY**.
 
