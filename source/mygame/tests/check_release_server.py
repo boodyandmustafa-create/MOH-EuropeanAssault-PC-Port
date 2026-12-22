@@ -34,9 +34,9 @@ def check(archive):
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
                 probe.settimeout(2)
                 probe.connect(("127.0.0.1", 27963))
-                probe.send(b"MOHEA18?test")
+                probe.send(b"MOHEA19?test")
                 reply = probe.recv(64)
-                if len(reply) != 36 or reply[:12] != b"MOHEA18!test":
+                if len(reply) != 36 or reply[:12] != b"MOHEA19!test":
                     raise RuntimeError("Incorrect discovery response")
             with socket.create_connection(("127.0.0.1", 27962), timeout=2):
                 print("Packaged server passed IPv4 binding, UDP discovery and TCP connect")

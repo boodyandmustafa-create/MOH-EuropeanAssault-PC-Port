@@ -187,19 +187,32 @@ static void lan_smooth(LanMotion *m, volatile float *xyz, uint32_t now)
     m->remaining-=dt;
 }
 
-/* Remote views run one snapshot behind the sender. The cursor is in
+/* Deadlines use counter ticks scaled by 60. Keep fractional periods
+ * across frames, but never replay historic input after a missed frame. */
+enum { LAN_HZ=60, LAN_WINDOW=64, LAN_TRACK_SIZE=10 };
+static int lan_send_due(int64_t *due,int64_t now,int64_t frequency)
+{
+    int64_t scaled=now*LAN_HZ;
+    if (*due && scaled+frequency/4<*due) return 0;
+    if (!*due || scaled-*due>=frequency) *due=scaled;
+    *due+=frequency;
+    return 1;
+}
+
+/* Remote views run a short adaptive interval behind the sender. The cursor is in
  * sender time, advanced by local elapsed milliseconds. The two machines
  * do not need synchronized clocks. Never interpolate through a respawn,
  * a level transition or a discontinuous jump. */
 typedef struct {
-    struct { uint32_t time; float pose[5]; } sample[5];
-    uint32_t cursor, rendered, deaths;
+    struct { uint32_t time; float pose[5]; } sample[LAN_TRACK_SIZE];
+    uint32_t cursor, rendered, deaths, arrival;
+    float jitter;
     float displayed[2];
     int presenting;
     unsigned count;
 } LanTrack;
 
-static void lan_track_push(LanTrack *t,uint32_t time,uint32_t deaths,const float pose[5])
+static void lan_track_push(LanTrack *t,uint32_t arrival,uint32_t time,uint32_t deaths,const float pose[5])
 {
     for (unsigned k=0;k<5;k++)
         if (!isfinite(pose[k]) || fabsf(pose[k])>(k<3 ? 1e6f : 100.f)) {
@@ -212,14 +225,23 @@ static void lan_track_push(LanTrack *t,uint32_t time,uint32_t deaths,const float
         if (deaths!=t->deaths || span>250 ||
             lan_distance2(t->sample[last].pose,pose)>4.f) t->count=0;
         else if (!span) --t->count;
+        else {
+            /* Measure interarrival variation independently of clock offset.
+             * Grow the buffer quickly on bursts and let it drain gradually. */
+            float error=fabsf((float)(arrival-t->arrival)-(float)span);
+            if (error>40.f) error=40.f;
+            t->jitter+=(error-t->jitter)*(error>t->jitter ? .2f : .04f);
+        }
     }
     if (!t->count) {
         t->presenting=0;
+        t->jitter=0;
         t->cursor=time;
         t->deaths=deaths;
     }
-    if (t->count==5) {
-        memmove(t->sample,t->sample+1,4*sizeof t->sample[0]);
+    t->arrival=arrival;
+    if (t->count==LAN_TRACK_SIZE) {
+        memmove(t->sample,t->sample+1,(LAN_TRACK_SIZE-1)*sizeof t->sample[0]);
         --t->count;
     }
     t->sample[t->count].time=time;
@@ -237,10 +259,19 @@ static int lan_track_sample(LanTrack *t,uint32_t now,unsigned since_packet,float
      * packet must never rewind playback or extrapolate past the newest pose. */
     unsigned lag=end-t->cursor;
     if (lag>80) lag=80;
-    unsigned target=since_packet<33 ? 33-since_packet : 0;
-    if (lag>target) {
-        unsigned advance=elapsed>80 ? 80 : elapsed+elapsed/4;
-        lag-=lag-target<advance ? lag-target : advance;
+    unsigned delay=17+(unsigned)fminf(33.f,2.f*t->jitter);
+    unsigned target=since_packet<delay ? delay-since_packet : 0;
+    if (t->count==2 && t->cursor==t->sample[0].time) {
+        /* Prime the first interval before advancing the playback clock. */
+        if (lag>target) lag=target;
+    } else {
+        /* Steer toward the buffered time instead of pausing on each
+         * late packet. Never play backwards or run beyond the last pose. */
+        int step=elapsed>80 ? 80 : (int)elapsed;
+        int error=(int)lag-step-(int)target;
+        int limit=step/8;
+        step+=error>limit ? limit : error < -limit ? -limit : error;
+        lag=lag>(unsigned)step ? lag-step : 0;
     }
     t->cursor=end-lag;
     unsigned i=0;
@@ -257,7 +288,7 @@ static int lan_track_sample(LanTrack *t,uint32_t now,unsigned since_packet,float
     return 1;
 }
 
-/* A burst may advance the five-snapshot window by several metres.
+/* A burst may advance the rolling window by several metres.
  * Limit catch-up on the observer only. Never extrapolate through a
  * stop, or blend across a track reset, spawn or large teleport. */
 static int lan_track_render(LanTrack *t,uint32_t now,unsigned since_packet,float out[5])
@@ -283,7 +314,7 @@ static int lan_track_render(LanTrack *t,uint32_t now,unsigned since_packet,float
  * elapsed time, independent of render FPS and the number of packets read.
  * Keep our own history so native recoil never feeds back into the filter. */
 typedef struct {
-    float lead[2], shown[2];
+    float lead[2], shown[2], jitter;
     uint32_t last, life;
     int active;
 } LanLook;
@@ -302,11 +333,16 @@ static int lan_look(LanLook *v,uint32_t now,uint32_t life,float pitch,float yaw,
         memcpy(v->lead,input,sizeof input);
         memcpy(v->shown,input,sizeof input);
     } else {
-        float time=dt/23.f, decay=expf(-time);
+        /* Preserve the normal turn response on stable links. Add at
+         * most 8 ms per stage when delivery becomes uneven. */
+        float time=dt/(23.f+fminf(8.f,v->jitter*.5f)), decay=expf(-time);
         float error[2];
         for (int k=0;k<2;k++) {
             float a=v->lead[k]-input[k], b=v->shown[k]-input[k];
             if (k) { a=remainderf(a,turn); b=remainderf(b,turn); }
+            /* At a stationary target, float rounding can leave the
+             * visual angle one representable value short indefinitely. */
+            if (fabsf(a)<1.e-6f && fabsf(b)<1.e-6f) a=b=0;
             v->lead[k]=input[k]+a*decay;
             error[k]=(b+time*a)*decay;
         }
@@ -329,7 +365,7 @@ static int lan_look(LanLook *v,uint32_t now,uint32_t life,float pitch,float yaw,
 
 enum { LAN_TAP=64 };
 
-/* Trigger edges must survive both 30 Hz sampling and multiple network
+/* Trigger edges must survive both 60 Hz sampling and multiple network
  * updates consumed in one frame. Keep a short, bounded transition queue. */
 typedef struct { float pitch, yaw; uint32_t stamp; LanShotView view; } LanSight;
 typedef struct {
@@ -442,7 +478,7 @@ static unsigned lan_display_rtt(unsigned previous,unsigned sample)
  * relay's actual throughput. A slow peer must not inflate its own budget
  * by making our queued updates older. One spare packet absorbs jitter. */
 typedef struct {
-    unsigned rtt, spacing, span, samples;
+    unsigned rtt, spacing, span, samples, peak;
     int measured;
 } LanPacing;
 
@@ -451,6 +487,10 @@ static void lan_observe(LanPacing *p, unsigned rtt, unsigned elapsed, unsigned r
     /* A lifetime minimum starves the pipeline after a route change.
      * Smooth short spikes and cap queuing feedback from long stalls. */
     if (rtt>1000) rtt=p->measured ? p->rtt : 1000;
+    /* Retain a short high-water mark. Shrinking the pipeline on every
+     * fast reply can starve the relay on the next slow one. */
+    if (rtt>=p->peak) p->peak=rtt;
+    else p->peak-=(p->peak-rtt+31)/32;
     if (!p->measured) p->rtt=rtt;
     else p->rtt=(7*p->rtt+rtt+4)/8;
     p->measured=1;
@@ -472,7 +512,13 @@ static void lan_observe(LanPacing *p, unsigned rtt, unsigned elapsed, unsigned r
 static unsigned lan_window(const LanPacing *p)
 {
     if (!p->measured) return 4;
-    unsigned interval=p->spacing>33 ? p->spacing : 33;
-    unsigned packets=2+p->rtt/interval;
-    return packets>32 ? 32 : packets;
+    /* Keep a full bandwidth-delay product in flight. Dividing RTT by
+     * observed reply spacing creates positive feedback: a burst shrinks
+     * the window, causing still wider gaps. Reserve up to two extra
+     * slots to recover when delivery is slower than the send clock. */
+    unsigned budget=p->peak>p->rtt ? p->peak : p->rtt;
+    unsigned reserve=p->spacing>25 ? 2 : p->spacing>18 ? 1 : 0;
+    unsigned packets=2+budget*LAN_HZ/1000+reserve;
+    if (packets<4) packets=4;
+    return packets>LAN_WINDOW ? LAN_WINDOW : packets;
 }

@@ -9,7 +9,7 @@ typedef struct {
     uint16_t victim, region;
 } LanImpact;
 
-enum { LAN_HIT_QUEUE=256 };
+enum { LAN_HIT_QUEUE=512 };
 typedef struct { uint32_t serial; } LanShooter;
 
 typedef struct {
@@ -21,7 +21,7 @@ typedef struct {
     unsigned first, count;
 } LanImpacts;
 
-/* A single read can deliver 32 steps from up to four seats, two
+/* A single read can deliver 64 steps from up to four seats, two
  * impacts each. Never collapse hits into the newest movement sample. */
 static inline int lan_enqueue_hit(LanImpacts *q,unsigned shooter,LanImpact hit)
 {
@@ -41,7 +41,7 @@ static inline int lan_pop_hit(LanImpacts *q,LanDelivery *out)
 
 enum { LAN_LAUNCH_BATCH=8 };
 /* Contact is authoritative on the shooter's machine. Launch records
- * remain on the wire for earlier protocol 18 hosts, but are not proof
+ * remain on the wire for diagnostics, but are not proof
  * of contact and may arrive separately. Consume each serial only once. */
 static inline const char *lan_hit_error(LanShooter *s,LanImpact h,unsigned from,
     unsigned seats,unsigned connected,const uint32_t deaths[4])

@@ -52,12 +52,13 @@ static volatile LONG host_action;
 static unsigned action_age;
 static DWORD read_pad(DWORD port, XBOX_INPUT_STATE *state);
 static uint32_t tick;
-enum { WINDOW=32, STAMPS=WINDOW*4 };
+enum { WINDOW=LAN_WINDOW, STAMPS=WINDOW*4 };
 _Static_assert(LAN_HIT_QUEUE>=WINDOW*PARTY_MAX*2,"Drain a full window of impacts");
 static struct {
     int active, remaining;
     uint32_t acked, frames, action;
-    DWORD last, due, last_fire, gap_max, sent[STAMPS];
+    int64_t due, frequency;
+    DWORD last, last_fire, gap_max, sent[STAMPS];
     struct { uint32_t weapon, value; DWORD changed; } ammo[PARTY_MAX];
     PartyInput tx;
     PartyStep rx;
@@ -1573,8 +1574,8 @@ uint32_t netplay_remote_weapon(unsigned i,uint32_t held)
         flow.loadout[i].since=flow.acked;
         return 0;
     }
-    if (flow.acked-flow.loadout[i].since<3 ||
-        (flow.loadout[i].attempt && flow.acked-flow.loadout[i].attempt<15)) return 0;
+    if (flow.acked-flow.loadout[i].since<6 ||
+        (flow.loadout[i].attempt && flow.acked-flow.loadout[i].attempt<30)) return 0;
     flow.loadout[i].attempt=flow.acked;
     return q->equipped;
 }
@@ -1755,12 +1756,15 @@ static int stream_mode(int enable)
         flow.acked=tick;
         flow.frames=tick;
         flow.last=GetTickCount();
-        flow.due=enet_time_get();
+        LARGE_INTEGER hz;
+        QueryPerformanceFrequency(&hz);
+        flow.frequency=hz.QuadPart;
+        flow.due=0;
         memset(prediction,0,sizeof prediction);
         consecutive=2;
         async_match=1;
         netplay_view=slot+1;
-        fprintf(stderr,"[NET] Streaming match, 30 Hz snapshots, local controller %u\n",slot+1);
+        fprintf(stderr,"[NET] Streaming match, 60 Hz snapshots, local controller %u\n",slot+1);
     }
     return 1;
 }
@@ -1914,7 +1918,7 @@ static void stream_frame(XBOX_GAMEPAD local)
                 flow.look[i].active=0;
                 continue;
             }
-            lan_track_push(&flow.tracks[i],flow.rx.world.captured_ms,flow.rx.deaths[i],actor->pose);
+            lan_track_push(&flow.tracks[i],enet_time_get(),flow.rx.world.captured_ms,flow.rx.deaths[i],actor->pose);
         }
         unsigned action=flow.rx.input[flow.rx.leader].action;
         if (action==1 || action==2) flow.action=action;
@@ -1952,6 +1956,7 @@ static void stream_frame(XBOX_GAMEPAD local)
              * pose may already contain the host's filtered copy. */
             PartyControl *q=&flow.rx.input[i];
             LanLook *look=&flow.look[i];
+            look->jitter=flow.tracks[i].jitter;
             if (prediction[i].teleported) look->active=0;
             if (q->screen==ROUND && q->count==roster.count && (connected_mask&(1u<<i)) &&
                 now-flow.last<250 && *p.health>0 && !(pending_death&(1u<<i)) &&
@@ -1961,7 +1966,7 @@ static void stream_frame(XBOX_GAMEPAD local)
             if ((authoritative() && !(flow.owned&(1u<<i))) ||
                 (!authoritative() && !prediction[i].spawned) || prediction[i].teleported ||
                 !(*p.health>0) || (pending_death&(1u<<i)) ||
-                !lan_track_render(&flow.tracks[i],clock_ms,now-flow.last,target)) continue;
+                !lan_track_render(&flow.tracks[i],clock_ms,clock_ms-flow.tracks[i].arrival,target)) continue;
             flow.height[i].z=target[2];
             flow.height[i].life=flow.rx.deaths[i]+1;
             flow.height[i].stamp=now;
@@ -2012,12 +2017,12 @@ static void stream_frame(XBOX_GAMEPAD local)
             flow.buttons.sThumbLX=local.sThumbLX;
             flow.buttons.sThumbLY=local.sThumbLY;
         }
-        /* Send a stop or new press up to one frame early without changing
-         * the 30 Hz rate. A whole flick between sends gets one sample. */
-        DWORD clock_ms=enet_time_get();
-        int urgent=(flow.sent_moving && !moving) || flow.send_fire.count || contacts.outgoing.count;
-        if (!first_press && !flow.remaining && tick-flow.acked<lan_window(&flow.pacing) &&
-            (LONG)(clock_ms-flow.due)>=(urgent ? -16 : 0)) {
+        /* A fresh trigger waits for tap classification, but movement and
+         * the other seats must still receive this frame on schedule. */
+        LARGE_INTEGER counter;
+        QueryPerformanceCounter(&counter);
+        if (!flow.remaining && tick-flow.acked<lan_window(&flow.pacing) &&
+            lan_send_due(&flow.due,counter.QuadPart,flow.frequency)) {
             XBOX_GAMEPAD sendpad=local;
             merge_buttons(&sendpad,&flow.buttons);
             if (!moving && !flow.sent_moving) {
@@ -2025,7 +2030,7 @@ static void stream_frame(XBOX_GAMEPAD local)
                 sendpad.sThumbLY=flow.buttons.sThumbLY;
             }
             flow.sent_moving=sendpad.sThumbLX || sendpad.sThumbLY;
-            sendpad.bAnalogButtons[7]=lan_trigger_read(&flow.send_fire,now,0);
+            sendpad.bAnalogButtons[7]=first_press ? 0 : lan_trigger_read(&flow.send_fire,now,0);
             memset(&flow.buttons,0,sizeof flow.buttons);
             ++tick;
             /* Send the aim at the press, before recoil or a later mouse
@@ -2037,7 +2042,7 @@ static void stream_frame(XBOX_GAMEPAD local)
             flow.tx=party_sample(sendpad);
             if (authoritative()) {
                 flow.latest.step=tick;
-                flow.poses.frames[tick%32]=(LanPast){shot_view(tick),now};
+                flow.poses.frames[tick%LAN_HISTORY]=(LanPast){shot_view(tick),now};
             } else if (sendpad.bAnalogButtons[6]>30) {
                 flow.tx.control.view=aimed ? flow.send_fire.press.view : flow.send_fire.sight.view;
             }
@@ -2054,11 +2059,6 @@ static void stream_frame(XBOX_GAMEPAD local)
             flow.sent[tick%STAMPS]=now;
             flow.remaining=sizeof flow.tx;
             if (!stream_flush()) goto lost;
-            /* A missed deadline must not cause a burst of historical inputs. */
-            flow.due+=(tick%3==0 ? 34 : 33);
-            /* Recover one missed deadline over the next frame. Never
-             * emit a backlog of stale inputs after a long interruption. */
-            if ((LONG)(clock_ms-flow.due)>16) flow.due=clock_ms+17;
         }
     }
     if (flow.frames%300==0) {

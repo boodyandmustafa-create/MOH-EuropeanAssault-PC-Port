@@ -9,10 +9,10 @@ def wait_lobby():
         probe.settimeout(.2)
         end=time.monotonic()+12
         while time.monotonic()<end:
-            probe.sendto(b"MOHEA18?test", ("127.0.0.1",37963))
+            probe.sendto(b"MOHEA19?test", ("127.0.0.1",37963))
             try:
                 reply=probe.recv(64)
-                if len(reply)==36 and reply[:12]==b"MOHEA18!test" and not reply[32]:
+                if len(reply)==36 and reply[:12]==b"MOHEA19!test" and not reply[32]:
                     return
             except (socket.timeout, ConnectionResetError):
                 pass

@@ -121,6 +121,11 @@ static int pump(DWORD wait)
         }
         if (!l) { enet_peer_disconnect_now(ev.peer,0); return 1; }
         l->ready=1;
+        /* Only reliable, application-paced traffic uses this transport.
+         * ENet's unreliable throttle also scales its reliable byte window:
+         * sustained RTT variation can reduce it to one MTU per round trip.
+         * Keep the negotiated window and our bounded input pipeline. */
+        enet_peer_throttle_configure(ev.peer,5000,2,0);
         enet_peer_ping_interval(ev.peer,500);
         enet_peer_timeout(ev.peer,32,5000,30000);
     } else if (ev.type==ENET_EVENT_TYPE_DISCONNECT && l) {
@@ -258,7 +263,7 @@ int lan_read(SOCKET id,void *data,int size,DWORD wait)
     if (!lan_is_enet(id)) {
         /* A local host is normally TCP seat zero. While waiting for its
          * next input (or a simulation worker), keep servicing UDP peers.
-         * Otherwise every LAN ACK can wait a whole 30 Hz game step. */
+         * Otherwise every LAN ACK can wait a whole 60 Hz game step. */
         if (server && host && !allow && wait==INFINITE) {
             DWORD start=GetTickCount(),limit=0;
             int bytes=sizeof limit;

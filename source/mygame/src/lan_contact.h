@@ -11,7 +11,8 @@ typedef struct {
 } LanShotView;
 
 typedef struct { LanShotView view; uint32_t time; } LanPast;
-typedef struct { LanPast frames[32]; } LanHistory;
+enum { LAN_HISTORY=64 };
+typedef struct { LanPast frames[LAN_HISTORY]; } LanHistory;
 
 static float lan_distance2(const float a[3],const float b[3])
 {
@@ -28,9 +29,9 @@ static int lan_witness(const LanHistory *h,const LanShotView *v,
     const float *next=NULL;
     int found=0;
     float error=.16f*.16f;
-    for (unsigned j=0;j<5;j++) {
+    for (unsigned j=0;j<10;j++) {
         uint32_t step=v->step-j;
-        const LanPast *p=&h->frames[step%32];
+        const LanPast *p=&h->frames[step%LAN_HISTORY];
         if (!step || p->view.step!=step || now-p->time>700 ||
             !(p->view.live&(1u<<seat))) break;
         const float *pos=p->view.feet[seat];
@@ -65,7 +66,7 @@ static int lan_contact(const LanHistory *h,const LanShotView *seen,
                        float *pitch,float *yaw)
 {
     uint32_t age=live->step-seen->step;
-    if (!seen->step || age>=27 || shooter>=4 ||
+    if (!seen->step || age>=54 || shooter>=4 ||
         !(seen->live&live->live&(1u<<shooter))) return 0;
     const float *src=live->feet[shooter];
     /* Input is predicted locally. Accept small differences only. */
@@ -81,7 +82,7 @@ static int lan_contact(const LanHistory *h,const LanShotView *seen,
         unsigned j=0;
         for (;j<=age;j++) {
             uint32_t step=live->step-j;
-            const LanShotView *p=&h->frames[step%32].view;
+            const LanShotView *p=&h->frames[step%LAN_HISTORY].view;
             if (p->step!=step || (p->live&(1u<<i|1u<<shooter))!=(1u<<i|1u<<shooter) ||
                 !(lan_distance2(last,p->feet[i])<1.f)) break;
             last=p->feet[i];

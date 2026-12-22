@@ -127,18 +127,17 @@ static void test_observer(void)
     float pose[5]={0,0,0,0,3.1f},out[5];
     uint32_t base=UINT32_MAX-20;
     assert(!lan_track_render(&t,100,0,out));
-    lan_track_push(&t,base,0,pose);
+    lan_track_push(&t,base,base,0,pose);
     assert(lan_track_render(&t,100,0,out) && out[0]==0);
     pose[0]=.132f; pose[4]=-3.1f;
-    lan_track_push(&t,base+33,0,pose);
-    assert(lan_track_render(&t,133,0,out) && out[0]==0);
-    assert(lan_track_render(&t,150,17,out));
+    lan_track_push(&t,base+33,base+33,0,pose);
+    assert(lan_track_render(&t,133,0,out));
     assert(out[0]>.06f && out[0]<.08f && fabsf(out[4])>3.f);
     assert(lan_track_render(&t,169,36,out) && out[0]==pose[0]);
     /* One delayed update cannot play a burst in reverse. */
     for (unsigned i=2;i<12;i++) {
         pose[0]=.132f*i;
-        lan_track_push(&t,base+i*33,0,pose);
+        lan_track_push(&t,base+i*33,base+i*33,0,pose);
     }
     float prev=out[0];
     for (int j=0;j<6;j++) {
@@ -147,14 +146,46 @@ static void test_observer(void)
         prev=out[0];
     }
     assert(!lan_track_render(&t,431,81,out));
-    lan_track_push(&t,base+400,1,pose);
+    lan_track_push(&t,base+400,base+400,1,pose);
     assert(t.count==1);
     pose[0]+=25;
-    lan_track_push(&t,base+433,1,pose);
+    lan_track_push(&t,base+433,base+433,1,pose);
     assert(t.count==1 && lan_track_render(&t,450,0,out) && out[0]==pose[0]);
     pose[1]=NAN;
-    lan_track_push(&t,base+466,1,pose);
+    lan_track_push(&t,base+466,base+466,1,pose);
     assert(!t.count);
+}
+
+static void test_stream_clock(void)
+{
+    /* Non-divisible counter frequency, 144 FPS polling, 10 s of input. */
+    int64_t due=0, hz=10000003;
+    unsigned sent=0;
+    for (int i=0;i<1440;i++) sent+=lan_send_due(&due,i*hz/144,hz);
+    assert(sent==600);
+    assert(lan_send_due(&due,11*hz,hz));
+    assert(!lan_send_due(&due,11*hz+hz/120,hz));
+    assert(lan_send_due(&due,11*hz+hz/60,hz));
+
+    /* Hold every fourth packet then deliver it with the next sample.
+     * Motion must remain monotonic even across a millisecond wrap. */
+    LanTrack t={0};
+    float pose[5]={0}, out[5], previous=0, peak=0;
+    uint32_t base=UINT32_MAX-500;
+    unsigned packet=0;
+    for (unsigned i=0;i<240;i++) {
+        unsigned ms=i*1000/60;
+        if (i>=80 || i%4!=2) for (;packet<=i;packet++) {
+            pose[0]=packet*.04f;
+            lan_track_push(&t,base+ms,packet*1000/60,1,pose);
+        }
+        assert(lan_track_render(&t,base+ms,base+ms-t.arrival,out));
+        assert(out[0]>=previous && out[0]<=pose[0] && out[0]-previous<.06f);
+        if (i>16) assert(out[0]>previous);
+        previous=out[0];
+        peak=fmaxf(peak,t.jitter);
+    }
+    assert(peak>5 && t.jitter<1);
 }
 
 static void test_look(void)
@@ -177,6 +208,12 @@ static void test_look(void)
     assert(p==-.4f && y==1.f);
     assert(!lan_look(&look,start+96,1,NAN,2.f,&p,&y));
     assert(!look.active && p==-.4f && y==1.f);
+    LanLook rest={0};
+    rest.jitter=30;
+    lan_look(&rest,0,1,0,0,&p,&y);
+    for (unsigned n=1;n<120;n++)
+        lan_look(&rest,n*16,1,.25f,1.5f,&p,&y);
+    assert(p==.25f && y==1.5f);
 
     /* A steady turn arrives in irregular steps at 30 Hz. Compare the
      * variation of successive frame velocities against raw playback. */
@@ -261,6 +298,7 @@ static void test_visual(void)
 int main(void)
 {
     test_visual();
+    test_stream_clock();
     test_look();
     test_observer();
     LanOwner owner={0};
@@ -494,18 +532,19 @@ int main(void)
     lan_observe(&burst,200,165,1);
     lan_observe(&burst,200,33,5);
     lan_observe(&burst,200,66,2);
-    assert(burst.spacing==33 && lan_window(&burst)==8);
+    assert(burst.spacing==33 && lan_window(&burst)==16);
     LanPacing pace={0};
     lan_observe(&pace,200,33,1);
-    assert(lan_window(&pace)==8);
+    assert(lan_window(&pace)==14);
     for (int i=0;i<40;i++) lan_observe(&pace,2600,95,1);
-    assert(lan_window(&pace)<=4);
+    /* A slow burst must not starve the next round trip. */
+    assert(lan_window(&pace)==16);
     LanPacing slow={0};
     lan_observe(&slow,600,33,1);
-    assert(lan_window(&slow)==20);
+    assert(lan_window(&slow)==38);
     lan_observe(&slow,40,33,1);
     for (int i=0;i<50;i++) lan_observe(&slow,300,33,1);
-    assert(lan_window(&slow)>=10 && lan_window(&slow)<=12);
+    assert(lan_window(&slow)>=21 && lan_window(&slow)<=25);
     puts("Burst trigger edges and 200 ms correction pacing passed");
     puts("Motion: delayed turns, dropped frames, wrap, convergence and teleport passed");
 }
