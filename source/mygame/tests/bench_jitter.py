@@ -27,6 +27,8 @@ with tempfile.TemporaryDirectory() as tmp:
             env=dict(os.environ,TEST_PARTY='1',TEST_STREAM='1',MOHEA_NET='server:127.0.0.1',MOHEA_NAME='Jitter'+str(i))
             for k in ('MOHEA_LOCKSTEP','MOHEA_TCP_ONLY','TEST_STREAM_DROP','DELAYED','MOHEA_PASSWORD'):
                 env.pop(k,None)
+            # Match the menu-launched host, which uses TCP to localhost.
+            if i==0:env['MOHEA_TCP_ONLY']='1'
             if i==3:env['DELAYED']='1'
             logs.append(open(tmp/f'{i}.log','wb'))
             procs.append(subprocess.Popen([peer],env=env,cwd=tmp,stdout=logs[-1],stderr=logs[-1]))
@@ -70,12 +72,15 @@ with tempfile.TemporaryDirectory() as tmp:
     print("Exit codes", [p.returncode for p in procs])
     assert all(p.returncode==0 for p in procs), "Client failed or timed out"
     assert min(losses)>0, "The emulator did not drop traffic"
-    for i in [0,3]:
+    for i in [0,1,3]:
         lines=(tmp/f'{i}.log').read_text(errors='replace').splitlines()
         rows=[list(map(int,l.split()[1:])) for l in lines if l.startswith('BENCH ')]
         if not rows or procs[i].returncode: print(lines[-6:],flush=True)
         assert len(rows)>150 and rows[-1][0]-rows[0][0]>=21500
         assert all(a[4]>0 for a in rows)
+        if i==0:
+            assert all(a[2]==0 and a[3]==0 for a in rows)
+            assert max(a[1] for a in rows)>30  # actual wait differs from RTT
         if i==3: assert stats([a[2] for a in rows])[0]>=150
         for lo,hi in [(1000,6500),(8000,13500),(15000,21500)]:
             r=[a for a in rows if lo<=a[0]-rows[0][0]<hi]

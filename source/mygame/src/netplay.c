@@ -231,16 +231,16 @@ int netplay_render_view(void)
 static unsigned age, ready, previous, confirm, consecutive, quiet, cancel_mask;
 static DWORD ping_ms, last_rx, last_ping, reply_ms;
 /* Match replies include other seats' wait time. ENet already smooths
- * independent transport ACKs. TCP has only the application sample. */
+ * independent transport ACKs. TCP uses socket RTT where available. */
 static void measure_party(DWORD elapsed)
 {
     reply_ms=elapsed;
     DWORD now=GetTickCount();
-    if (ping_ms && now-last_ping<250) return;
+    if (last_ping && now-last_ping<250) return;
     DWORD sample=lan_rtt(peer,elapsed);
     /* Display only. Never feed the presentation filter back into pacing,
      * hit validation or ammo reconciliation. */
-    if (ping_ms) sample=lan_display_rtt(ping_ms,sample);
+    if (ping_ms && sample) sample=lan_display_rtt(ping_ms,sample);
     ping_ms=sample;
     last_ping=now;
 }

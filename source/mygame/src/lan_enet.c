@@ -1,5 +1,8 @@
 #include "net_protocol.h"
 #include "lan_enet.h"
+#ifdef _MSC_VER
+#include <mstcpip.h>
+#endif
 #include <enet/enet.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -129,9 +132,9 @@ static int pump(DWORD wait)
         if (l && len && len<=sizeof l->data-l->used && (ev.packet->flags&ENET_PACKET_FLAG_RELIABLE)) {
             memcpy(l->data+l->used,ev.packet->data,len);
             l->used+=(unsigned)len;
-            /* ACK a WAN input before waiting on another seat. The ACK
+            /* ACK each input before waiting on another seat. The ACK
              * also has room for a previous full-size world snapshot. */
-            if (ev.peer->roundTripTime>=60) enet_host_flush(host);
+            enet_host_flush(host);
         } else if (l) discard(l);
         enet_packet_destroy(ev.packet);
     }
@@ -200,7 +203,24 @@ int lan_endpoint(SOCKET id,struct sockaddr_in *endpoint)
  * ENet ACKs measure this link independently of their queues. */
 DWORD lan_rtt(SOCKET id,DWORD fallback)
 {
-    if (!lan_is_enet(id)) return fallback;
+    if (!lan_is_enet(id)) {
+        /* The menu starts its own relay on loopback. No network hop:
+         * waiting for a remote seat must never expand its send window. */
+        struct sockaddr_in addr={0};
+        int len=sizeof addr;
+        if (!getpeername(id,(struct sockaddr*)&addr,&len) &&
+            addr.sin_family==AF_INET && ntohl(addr.sin_addr.s_addr)==INADDR_LOOPBACK)
+            return 0;
+#ifdef SIO_TCP_INFO
+        TCP_INFO_v0 info={0};
+        DWORD version_id=0,received=0;
+        if (WSAIoctl(id,SIO_TCP_INFO,&version_id,sizeof version_id,&info,sizeof info,
+                     &received,NULL,NULL)==0 && received>=sizeof info &&
+            info.RttUs && info.RttUs<30000000)
+            return (info.RttUs+999)/1000;
+#endif
+        return fallback;
+    }
     Link *l=link_for(id);
     return l->ready && !l->lost && l->peer ? l->peer->roundTripTime : fallback;
 }
@@ -235,7 +255,30 @@ int lan_write_frame(SOCKET id,const void *data,int size)
 }
 int lan_read(SOCKET id,void *data,int size,DWORD wait)
 {
-    if (!lan_is_enet(id)) return recv(id,data,size,0);
+    if (!lan_is_enet(id)) {
+        /* A local host is normally TCP seat zero. While waiting for its
+         * next input (or a simulation worker), keep servicing UDP peers.
+         * Otherwise every LAN ACK can wait a whole 30 Hz game step. */
+        if (server && host && !allow && wait==INFINITE) {
+            DWORD start=GetTickCount(),limit=0;
+            int bytes=sizeof limit;
+            if (getsockopt(id,SOL_SOCKET,SO_RCVTIMEO,(char*)&limit,&bytes)) return -1;
+            for (;;) {
+                DWORD elapsed=GetTickCount()-start;
+                if (limit && elapsed>=limit) { WSASetLastError(WSAETIMEDOUT); return -1; }
+                DWORD slice=limit && limit-elapsed<20 ? limit-elapsed : 20;
+                struct timeval tv={0,(long)slice*1000};
+                fd_set readers;
+                FD_ZERO(&readers);
+                FD_SET(id,&readers);
+                FD_SET(host->socket,&readers);
+                if (select(0,&readers,NULL,NULL,&tv)<0) return -1;
+                for (int i=0;i<32 && pump(0)>0;i++) {}
+                if (FD_ISSET(id,&readers)) break;
+            }
+        }
+        return recv(id,data,size,0);
+    }
     Link *l=link_for(id);
     DWORD start=GetTickCount();
     if (wait==INFINITE) wait=l->timeout;
