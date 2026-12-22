@@ -17,6 +17,7 @@ typedef struct {
     unsigned remaining;
     uint32_t stopped;
     int moving, settling;
+    uint32_t disagreement, last_ack;
     int spawned;
     int teleported;
 } LanMotion;
@@ -56,11 +57,31 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
     /* Never compare the new life to an input from before its spawn.
      * Acknowledgements can repeat while the host is waiting for input. */
     if (stream && local && !snap && ack && !reference) return 0;
+    /* The authority may publish several poses for a single controller
+     * sample while waiting for another client. Only the first one is
+     * time-aligned. Never turn later poses into repeated camera pulls. */
+    if (stream && local && reference) {
+        if (m->last_ack==ack) return 0;
+        m->last_ack=ack;
+    }
     float delta[3],dist=0;
     for (int k=0;k<3;k++) {
         delta[k]=host[k]-(reference ? reference[k] : xyz[k]);
         dist+=delta[k]*delta[k];
     }
+    /* Never pull the local camera for a single late turn. Allow one
+     * short input interval of horizontal drift while the host steers.
+     * Keep sustained disagreement, vertical impulses and walls binding. */
+    if (stream && local && !snap && reference && m->moving &&
+        fabsf(delta[2])<.35f) {
+        if (dist<.01f) m->disagreement=0;
+        else if (dist>=.09f && !m->disagreement) m->disagreement=now;
+        if (dist<1.f && (!m->disagreement || now-m->disagreement<120)) {
+            m->remaining=0;
+            m->last=now;
+            return 0;
+        }
+    } else m->disagreement=0;
     int idle=local && m->settling && !m->moving;
     if (local && m->settling && !snap && dist<4.f) {
         /* Keep gravity, knockbacks and large discontinuities authoritative.
@@ -85,6 +106,7 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
     if (snap || (dist>=4.f && !walking_error && !remote_motion) || !isfinite(dist)) {
         for (int k=0;k<3;k++) xyz[k]=host[k];
         m->settling=m->count=m->remaining=0;
+        m->last_ack=m->disagreement=0;
         m->teleported=1;
         return 2;
     }
@@ -97,7 +119,9 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
     float factor=1.f-expf(-(float)dt/(idle ? 36.f : local ? 155.f : stream ? 58.f : 32.f));
     /* The guest moves remote actors too. Limit the extra velocity when
      * correcting the delayed observer view, particularly around turns. */
-    float max_step=(idle ? .005f : local ? .003f : stream ? .004f : .012f)*dt;
+    float rate=local ? (idle ? .005f : .003f) : (stream ? .004f : .012f);
+    if (walking_error && m->moving && dist<1.f) rate=.0016f;
+    float max_step=rate*dt;
     if (factor*factor*dist>max_step*max_step) factor=max_step/sqrtf(dist);
     if (stream) {
         /* Replace unsmoothed error with the latest measurement. Do not
@@ -163,65 +187,96 @@ static void lan_smooth(LanMotion *m, volatile float *xyz, uint32_t now)
     m->remaining-=dt;
 }
 
-/* Each timed command reports travel accrued BEFORE its current stick
- * sample. Store that path in simulation ticks, including turns received
- * together. Never move on an empty queue. Native collision stays active. */
-enum { LAN_TIMED=128, LAN_TAP=64, LAN_DURATION=63, LAN_DRIVE_CAP=24 };
+/* Remote views run one snapshot behind the sender. The cursor is in
+ * sender time, advanced by local elapsed milliseconds. The two machines
+ * do not need synchronized clocks. Never interpolate through a respawn,
+ * a level transition or a discontinuous jump. */
 typedef struct {
-    int16_t x,y,last_x,last_y;
-    struct { int16_t x,y; uint32_t step; } path[LAN_DRIVE_CAP];
-    int head, credit, timed, advancing;
-} LanDrive;
+    struct { uint32_t time; float pose[5]; } sample[5];
+    uint32_t cursor, rendered, deaths;
+    unsigned count;
+} LanTrack;
 
-static void lan_drive_receive(LanDrive *d,int16_t x,int16_t y,unsigned timing,uint32_t step)
+static void lan_track_push(LanTrack *t,uint32_t time,uint32_t deaths,const float pose[5])
 {
-    if (!(timing&LAN_TIMED)) { memset(d,0,sizeof *d); return; }
-    d->timed=1;
-    /* A short tap can start and finish between two samples. */
-    int16_t dx=d->last_x,dy=d->last_y;
-    if (!dx && !dy) { dx=x; dy=y; }
-    d->last_x=x;
-    d->last_y=y;
-    if (!dx && !dy) return;
-    unsigned ticks=timing&LAN_DURATION;
-    if (ticks>LAN_DRIVE_CAP) ticks=LAN_DRIVE_CAP;
-    while (ticks--) {
-        if (d->credit<0) { ++d->credit; continue; }
-        if (d->credit==LAN_DRIVE_CAP) {
-            d->head=(d->head+1)%LAN_DRIVE_CAP;
-            --d->credit;
+    for (unsigned k=0;k<5;k++)
+        if (!isfinite(pose[k]) || fabsf(pose[k])>(k<3 ? 1e6f : 100.f)) {
+            t->count=0;
+            return;
         }
-        int i=(d->head+d->credit++)%LAN_DRIVE_CAP;
-        d->path[i].x=dx;
-        d->path[i].y=dy;
-        d->path[i].step=step;
+    if (t->count) {
+        unsigned last=t->count-1;
+        uint32_t span=time-t->sample[last].time;
+        if (deaths!=t->deaths || span>250 ||
+            lan_distance2(t->sample[last].pose,pose)>4.f) t->count=0;
+        else if (!span) --t->count;
     }
+    if (!t->count) {
+        t->cursor=time;
+        t->deaths=deaths;
+    }
+    if (t->count==5) {
+        memmove(t->sample,t->sample+1,4*sizeof t->sample[0]);
+        --t->count;
+    }
+    t->sample[t->count].time=time;
+    memcpy(t->sample[t->count++].pose,pose,5*sizeof(float));
 }
 
-/* Compare the returned position with the last completed sample on
- * this seat. A burst on another seat must not suspend reconciliation. */
-static uint32_t lan_drive_applied(const LanDrive *d,uint32_t received)
+static int lan_track_render(LanTrack *t,uint32_t now,unsigned since_packet,float out[5])
 {
-    return d->credit>0 ? d->path[d->head].step-1 : received;
+    if (!t->count || since_packet>80) return 0;
+    unsigned last=t->count-1;
+    uint32_t end=t->sample[last].time;
+    unsigned elapsed=now-t->rendered;
+    t->rendered=now;
+    /* Bound backlog even if several snapshots arrived together. A late
+     * packet must never rewind playback or extrapolate past the newest pose. */
+    unsigned lag=end-t->cursor;
+    if (lag>80) lag=80;
+    unsigned target=since_packet<33 ? 33-since_packet : 0;
+    if (lag>target) {
+        unsigned advance=elapsed>80 ? 80 : elapsed+elapsed/4;
+        lag-=lag-target<advance ? lag-target : advance;
+    }
+    t->cursor=end-lag;
+    unsigned i=0;
+    while (i<last && end-t->sample[i+1].time>=lag) ++i;
+    const float *a=t->sample[i].pose;
+    if (i==last || end-t->sample[i].time<=lag) {
+        memcpy(out,a,5*sizeof(float));
+        return 1;
+    }
+    const float *b=t->sample[i+1].pose;
+    float f=(float)(t->cursor-t->sample[i].time)/(t->sample[i+1].time-t->sample[i].time);
+    for (unsigned k=0;k<4;k++) out[k]=a[k]+(b[k]-a[k])*f;
+    out[4]=a[4]+remainderf(b[4]-a[4],6.283185307f)*f;
+    return 1;
 }
 
-static void lan_drive_tick(LanDrive *d,unsigned elapsed)
-{
-    if (!d->advancing) return;
-    /* A long physics frame can spend more ticks than were queued. */
-    unsigned used=elapsed>(unsigned)d->credit ? (unsigned)d->credit : elapsed;
-    d->head=(d->head+used)%LAN_DRIVE_CAP;
-    d->credit-=(int)elapsed;
-    if (d->credit< -6) d->credit= -6;
-    d->advancing=0;
-}
+enum { LAN_TAP=64 };
 
-static int lan_drive_read(LanDrive *d)
+/* A remote position is a steering hint, never a transform. Project a
+ * bounded error onto the guest's right/forward axes and let native physics
+ * handle movement, acceleration, obstructions and speed. Never manufacture
+ * a direction for a neutral stick or follow a different floor/spawn. */
+static void lan_guide(int16_t *x,int16_t *y,const volatile float *feet,
+                      const float *target,float yaw)
 {
-    d->advancing=d->credit>0;
-    d->x=d->advancing ? d->path[d->head].x : 0;
-    d->y=d->advancing ? d->path[d->head].y : 0;
-    return d->advancing;
+    float sx=*x,sy=*y;
+    float strength=hypotf(sx,sy);
+    if (strength<8000.f || !isfinite(yaw)) return;
+    float dx=target[0]-feet[0],dy=target[1]-feet[1],dz=target[2]-feet[2];
+    float dist=hypotf(dx,dy);
+    if (!(dist>.09f && dist<2.f && fabsf(dz)<.8f)) return;
+    float c=cosf(yaw),s=sinf(yaw);
+    float gain=fminf(.65f,(dist-.09f)*1.4f)*strength/dist;
+    float rx=sx+gain*(dx*c+dy*s),ry=sy+gain*(-dx*s+dy*c);
+    /* An older sample behind a running player must not continually
+     * slow the authority down. Adjust direction only, retaining magnitude. */
+    float scale=fminf(32767.f,strength)/hypotf(rx,ry);
+    *x=(int16_t)(rx*scale);
+    *y=(int16_t)(ry*scale);
 }
 
 /* Trigger edges must survive both 30 Hz sampling and multiple network

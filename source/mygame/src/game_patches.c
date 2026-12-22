@@ -589,8 +589,6 @@ loc_0001380D: ;
         extern unsigned netplay_elapsed;
         if (netplay_active && netplay_view && netplay_elapsed) eax=netplay_elapsed;
         if (netplay_active && eax>6) eax=6;
-        extern unsigned netplay_sim_ticks;
-        if (netplay_active) netplay_sim_ticks=eax;
         last_tick = now;
         MEM32(0x38DC6C) = MEM32(0x38DC8C);
         POP32(esp, esi);

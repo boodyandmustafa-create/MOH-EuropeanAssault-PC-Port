@@ -32,8 +32,49 @@ const char *net_menu_value(const char *);
 void net_menu_frame(void);
 int net_address_key(unsigned);
 
+static int test_fragments(void)
+{
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2,2),&wsa)) return 20;
+    struct sockaddr_in a={0};
+    a.sin_family=AF_INET;
+    a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    int len=sizeof a;
+    SOCKET listener=socket(AF_INET,SOCK_STREAM,0),tx=socket(AF_INET,SOCK_STREAM,0);
+    if (bind(listener,(struct sockaddr*)&a,sizeof a) || listen(listener,1) ||
+        getsockname(listener,(struct sockaddr*)&a,&len) ||
+        connect(tx,(struct sockaddr*)&a,sizeof a)) return 21;
+    SOCKET rx=accept(listener,NULL,NULL);
+    u_long mode=1;
+    if (ioctlsocket(rx,FIONBIO,&mode)) return 22;
+    PartyReader reader={0};
+    PartyStep wire[2],got;
+    memset(&wire[0],0x11,sizeof got);
+    memset(&wire[1],0x22,sizeof got);
+    int split=sizeof got/2;
+    if (!party_io(tx,wire,sizeof got+split,1)) return 23;
+    int frames=0;
+    for (int i=0;i<100 && (!frames || reader.have<split);i++) {
+        int state=party_read_step(rx,&reader,&got);
+        if (state<0) return 24;
+        frames+=state;
+        if (state==1 && memcmp(&wire[0],&got,sizeof got)) return 25;
+        Sleep(1);
+    }
+    if (frames!=1 || reader.have!=split || memcmp(&wire[0],&got,sizeof got)) return 26;
+    if (!party_io(tx,(char*)&wire[1]+split,sizeof got-split,1)) return 27;
+    int state=0;
+    for (int i=0;i<100 && !state;i++) {
+        state=party_read_step(rx,&reader,&got);
+        Sleep(1);
+    }
+    closesocket(listener); closesocket(tx); closesocket(rx); WSACleanup();
+    return state==1 && !memcmp(&got,&wire[1],sizeof got) ? 0 : 28;
+}
+
 int main(int argc,char **argv)
 {
+    if (argc==2 && !strcmp(argv[1],"fragments")) return test_fragments();
     if (argc==2 && !strcmp(argv[1],"refused")) {
         net_menu_command("LANOnline");
         net_menu_command("LANDedicated");

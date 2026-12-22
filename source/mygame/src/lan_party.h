@@ -22,7 +22,7 @@ static inline LanLobby *lan_lobby_map(const char *event, HANDLE *owner)
     else CloseHandle(h);
     return l;
 }
-enum { FLIGHTS=4, LAN_MOVE_ACK=0x4D4F5645 };
+enum { FLIGHTS=4 };
 typedef struct { uint32_t kind; float pos[3], life; } Flight;
 typedef struct {
     float pose[5],health,limit;
@@ -32,22 +32,16 @@ typedef struct {
 typedef struct {
     uint32_t step,stamp;
     unsigned char pad[18],screen,count,vote,action,ballot;
-    /* Protocol 11 padding, zero on older peers. Timed input flags and
-     * the number of native movement ticks since the last command. */
+    /* Fire press and release in the same update. */
     unsigned char timing;
     uint32_t latency;
     float pitch,yaw;
-    /* A relay leader owns the world and never sends a shot witness.
-     * Use its otherwise empty witness for per-seat movement acknowledgments.
-     * The worker mode still needs every player's shot witness. */
-    union {
-        LanShotView view;
-        struct { uint32_t tag,step[PARTY_MAX]; } motion;
-    };
+    LanShotView view;
 } PartyControl;
 _Static_assert(sizeof(PartyControl)==100,"party input wire layout");
 
 typedef struct {
+    uint32_t captured_ms;
     PartyActor actors[PARTY_MAX];
     Flight flights[FLIGHTS];
     LanScores scores;
@@ -71,11 +65,31 @@ typedef struct {
 
 typedef struct {
     PartyControl input[PARTY_MAX];
+    /* Each seat can supply only its own movement hint. Authoritative
+     * actors, health and damage still come from world. */
+    float feet[PARTY_MAX][3];
     PartyWorld world;
     uint32_t deaths[PARTY_MAX];
     unsigned char connected,leader,elapsed,world_screen,world_count;
 } PartyStep;
 _Static_assert(sizeof(PartyStep)<1200,"Keep the combined frame below common MTUs");
+
+/* A TCP read can stop in the middle of the next tick. Publish only
+ * complete steps, including when several arrive in one render frame. */
+typedef struct { PartyStep partial; int have; } PartyReader;
+static inline int party_read_step(SOCKET s,PartyReader *reader,PartyStep *complete)
+{
+    while (reader->have<(int)sizeof *complete) {
+        int n=lan_read(s,(char*)&reader->partial+reader->have,
+                       (int)sizeof *complete-reader->have,0);
+        if (n<0 && WSAGetLastError()==WSAEWOULDBLOCK) return 0;
+        if (n<=0) return -1;
+        reader->have+=n;
+    }
+    *complete=reader->partial;
+    reader->have=0;
+    return 1;
+}
 
 static int party_io(SOCKET s,void *buf,int bytes,int writing)
 {

@@ -84,24 +84,91 @@ static void test_walking_reconciliation(void)
     assert(lan_live_pose(&m,here,host,4650,4600,1,0,1,1)==2);
 }
 
+static void test_observer(void)
+{
+    LanTrack t={0};
+    float pose[5]={0,0,0,0,3.1f},out[5];
+    uint32_t base=UINT32_MAX-20;
+    assert(!lan_track_render(&t,100,0,out));
+    lan_track_push(&t,base,0,pose);
+    assert(lan_track_render(&t,100,0,out) && out[0]==0);
+    pose[0]=.132f; pose[4]=-3.1f;
+    lan_track_push(&t,base+33,0,pose);
+    assert(lan_track_render(&t,133,0,out) && out[0]==0);
+    assert(lan_track_render(&t,150,17,out));
+    assert(out[0]>.06f && out[0]<.08f && fabsf(out[4])>3.f);
+    assert(lan_track_render(&t,169,36,out) && out[0]==pose[0]);
+    /* One delayed update cannot play a burst in reverse. */
+    for (unsigned i=2;i<12;i++) {
+        pose[0]=.132f*i;
+        lan_track_push(&t,base+i*33,0,pose);
+    }
+    float prev=out[0];
+    for (int j=0;j<6;j++) {
+        assert(lan_track_render(&t,350+16*j,16*j,out));
+        assert(out[0]>=prev && out[0]<=pose[0]);
+        prev=out[0];
+    }
+    assert(!lan_track_render(&t,431,81,out));
+    lan_track_push(&t,base+400,1,pose);
+    assert(t.count==1);
+    pose[0]+=25;
+    lan_track_push(&t,base+433,1,pose);
+    assert(t.count==1 && lan_track_render(&t,450,0,out) && out[0]==pose[0]);
+    pose[1]=NAN;
+    lan_track_push(&t,base+466,1,pose);
+    assert(!t.count);
+}
+
 int main(void)
 {
-    /* A packet describes elapsed movement since the preceding command.
-     * A late turn, reversal or stop must never rewrite this history. */
-    LanDrive turns={0};
-    lan_drive_receive(&turns,30000,0,LAN_TIMED,10);
-    assert(!lan_drive_read(&turns));
-    lan_drive_receive(&turns,0,30000,LAN_TIMED|3,11);
-    lan_drive_receive(&turns,0,-30000,LAN_TIMED|2,12);
-    lan_drive_receive(&turns,0,0,LAN_TIMED|4,13);
-    for (int i=0;i<9;i++) {
-        assert(lan_drive_applied(&turns,13)==(i<3 ? 10 : i<5 ? 11 : 12));
-        assert(lan_drive_read(&turns));
-        assert(turns.x==(i<3 ? 30000 : 0));
-        assert(turns.y==(i<3 ? 0 : i<5 ? 30000 : -30000));
-        lan_drive_tick(&turns,1);
+    test_observer();
+    /* Hints can steer a moving remote pad, never move an idle one,
+     * exceed the received strength or switch to a different floor. */
+    float feet[3]={0},hint[3]={.45f,0,0};
+    int16_t x=0,y=30000;
+    lan_guide(&x,&y,feet,hint,0);
+    assert(x>0 && y>0 && hypotf(x,y)<=30000.f);
+    x=y=0;
+    lan_guide(&x,&y,feet,hint,0);
+    assert(!x && !y);
+    y=30000;
+    hint[2]=1;
+    lan_guide(&x,&y,feet,hint,0);
+    assert(!x && y==30000);
+    hint[2]=0;
+    hint[0]=NAN;
+    lan_guide(&x,&y,feet,hint,0);
+    assert(!x && y==30000);
+    hint[0]=3;
+    lan_guide(&x,&y,feet,hint,0);
+    assert(!x && y==30000);
+    /* Same hint under a quarter turn must still steer in world space.
+     * The server must not amplify analogue movement or follow spoofed
+     * coordinates across the map, even on a diagonal. */
+    x=0; y=30000;
+    hint[0]=0; hint[1]=.6f;
+    lan_guide(&x,&y,feet,hint,1.5707963f);
+    assert(x>0 && y>0 && hypotf(x,y)<=30000.f);
+    x=30000; y=30000;
+    hint[1]=100.f;
+    lan_guide(&x,&y,feet,hint,0);
+    assert(x==30000 && y==30000);
+    /* Whole command bursts must not force a series of backwards
+     * corrections when only one delayed turn was out of alignment. */
+    LanMotion walk={.spawned=1,.moving=1};
+    for (uint32_t t=100;t<=600;t+=25) {
+        float target[3]={t<400 && t%150<100 ? -.55f : 0,0,0};
+        lan_record(&walk,t,feet);
+        int r=lan_live_pose(&walk,feet,target,t+60,t,1,0,1,1);
+        assert(!r && !walk.remaining);
     }
-    assert(!lan_drive_read(&turns));
+    float wall[3]={-.65f,0,0};
+    for (uint32_t t=625;t<=825;t+=25) {
+        lan_record(&walk,t,feet);
+        lan_live_pose(&walk,feet,wall,t+60,t,1,0,1,1);
+    }
+    assert(walk.remaining && walk.pending[0]<0);
     /* A late observer update is not a teleport. */
     LanMotion observer={.spawned=1};
     float seen[3]={0},past[3]={2.3f,0,0};
@@ -250,36 +317,6 @@ int main(void)
         assert(lan_remote_fire(&remote,300+i*33)==255);
     }
     assert(lan_remote_fire(&remote,500)==255);
-    /* Deliver the same ten ticks of movement normally and in two bursts.
-     * The actual number of active controller frames should agree. */
-    for (int burst=0;burst<2;burst++) {
-        LanDrive d={0};
-        int frames=0;
-        for (int f=0;f<25;f++) {
-            lan_drive_tick(&d,1);
-            if (!f) lan_drive_receive(&d,31000,0,LAN_TIMED,14);
-            if (burst && f==7)
-                for (int i=0;i<4;i++) lan_drive_receive(&d,31000,0,LAN_TIMED|2,15);
-            if (!burst && f && f<10 && !(f%2))
-                lan_drive_receive(&d,31000,0,LAN_TIMED|2,16);
-            if (f==10) lan_drive_receive(&d,0,0,LAN_TIMED|2,17);
-            if (lan_drive_read(&d)) ++frames;
-        }
-        assert(frames==10 && !d.advancing);
-        lan_drive_receive(&d,0,0,0,18);
-        assert(!d.timed);
-    }
-    /* A delayed batch covers 300 ms. Every commanded tick should
-     * eventually reach the controller, with no extra tick on release. */
-    LanDrive burst_drive={0};
-    lan_drive_receive(&burst_drive,32000,0,LAN_TIMED,19);
-    for (unsigned i=0;i<9;i++) lan_drive_receive(&burst_drive,32000,0,LAN_TIMED|2,20);
-    lan_drive_receive(&burst_drive,0,0,LAN_TIMED,21);
-    for (unsigned i=0;i<18;i++) {
-        assert(lan_drive_read(&burst_drive));
-        lan_drive_tick(&burst_drive,1);
-    }
-    assert(!lan_drive_read(&burst_drive));
     LanTrigger serial={0};
     lan_trigger_snapshot(&serial,0,254);
     lan_trigger_snapshot(&serial,0,0); /* two whole taps overtaken, with wrap */
@@ -304,7 +341,13 @@ int main(void)
     m.spawned=1;
     lan_moving(&m,1,50);
     lan_record(&m,100,here);
-    assert(lan_live_pose(&m,here,late,140,100,1,0,1,1));
+    /* A small late sample no longer starts a correction. A larger
+     * disagreement does, and release must cancel that pending motion. */
+    assert(!lan_live_pose(&m,here,late,130,100,1,0,1,1));
+    float blocked[3]={-.2f,0,0};
+    assert(!lan_live_pose(&m,here,blocked,135,100,1,0,1,1));
+    lan_record(&m,136,here);
+    assert(lan_live_pose(&m,here,blocked,140,136,1,0,1,1));
     lan_moving(&m,0,141);
     lan_smooth(&m,here,180);
     assert(here[0]==1);

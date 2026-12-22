@@ -9,10 +9,10 @@ def wait_lobby():
         probe.settimeout(.2)
         end=time.monotonic()+12
         while time.monotonic()<end:
-            probe.sendto(b"MOHEA12?test", ("127.0.0.1",37963))
+            probe.sendto(b"MOHEA14?test", ("127.0.0.1",37963))
             try:
                 reply=probe.recv(64)
-                if len(reply)==36 and reply[:12]==b"MOHEA12!test" and not reply[32]:
+                if len(reply)==36 and reply[:12]==b"MOHEA14!test" and not reply[32]:
                     return
             except (socket.timeout, ConnectionResetError):
                 pass
@@ -53,6 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["gcc", "-std=c11", "-DLAN_TEST_LOOPBACK","-I",root/"src", root/"src/net_menu.c", root/"tests/discovery_test.c",
                     *transport,"-lws2_32","-lbcrypt", "-o", browser], check=True)
     os.environ.update(MOHEA_PASSWORD="LAN test", MOHEA_SERVER_NAME="TestPlayer")
+    subprocess.run([browser,"fragments"],cwd=tmp,timeout=5,check=True)
     subprocess.run([browser,"refused"],cwd=tmp,timeout=27,check=True)
     server = Path(tmp) / "lan_server.exe"
     subprocess.run(["gcc","-std=c11","-DLAN_TEST_LOOPBACK",root/"src/lan_server.c",

@@ -278,6 +278,8 @@ int main(int argc,char **argv)
                     continue;
                 }
                 frame.input[i]=*input;
+                if (input->count==count && input->screen==4)
+                    memcpy(frame.feet[i],packet.world.actors[i].pose,sizeof frame.feet[i]);
                 if (!connected++) {
                     frame.leader=(unsigned char)i;
                     if (!simulation) frame.world=packet.world;
