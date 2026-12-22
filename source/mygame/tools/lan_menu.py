@@ -240,11 +240,14 @@ def menu(apt, const):
         put(logo,40,0x59ffffff)
         put(logo,52,string('lanLogo'))
         frame(add(a,backdrop),add(a,logo),add(a,a[0x8c00:0x8c40]),decoration(0x19ed8,22,38.75),decoration(0x19f18,23,-31.5),
-              decoration(0x19f18,24,197.5))
-        frame(*controls,*labels,clear_footer())
-        frame(focus(names),select_back_footer())
+              decoration(0x19f18,24,197.5),clear_footer())
+        frame(*controls,*labels,select_back_footer())
+        # The refresh jump revisits the focus frame. Keep displayIcons
+        # strictly before it: each invocation allocates more helpbar clips.
+        refresh = len(frames)//8
+        frame(focus(names))
         frame(script(update(branch,parent,back)+bytes([0])))
-        frame(script(words(0x81,first+2)+bytes([6,0])))
+        frame(script(words(0x81,refresh)+bytes([6,0])))
         frame(*(add(a,words(4,depth)) for depth in (1,8,22,23,24,25,26,27,28,29,43,44,45,48,57)))
     put(a,0x91c,len(frames)//8,add(a,frames))
 
