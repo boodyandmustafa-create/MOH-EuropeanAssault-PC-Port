@@ -65,14 +65,6 @@ For the prepared same-PC folders, run Play-Two.cmd from the directory containing
 
 From the repository root run `python source/mygame/tests/test_netplay.py` with MinGW GCC on PATH. This builds the production networking code with scripted input, launches two native processes on loopback, checks both slots for 1,200 ticks and repeats with a deliberate player count mismatch. The test requires no game files. It covers delayed turns and packet gaps, four-seat score replication, two forced reconnects, map votes, server handoff and menu-host startup and cancellation. It also tests ready cancellation, host confirmation, matching ammunition, simulated grenade corrections, one death notification per health transition, unequal update rates, a return to menu traffic, disconnect, mixed ENet/TCP clients and UDP discovery.
 
-### One-click launcher updates
-
-Use the same Steam shortcut for `Launcher.exe` after each update. Leave Check for updates enabled. When a newer release appears on the Play tab, close the game and server and select **Install update**. The launcher displays download progress, closes after verification and reopens in the same directory. The updater uses the Windows runtime in the existing Proton prefix. No PowerShell or separately installed Python is needed on the player device.
-
-The worker downloads the full player ZIP from the Online fork, checks the size and GitHub SHA-256 digest, and stages program files on the installation volume. It keeps extracted game data, saves, mods and personal settings. It attempts rollback on a file replacement error. Allow space for the ZIP, unpacked program and backup. Avoid powering off during installation.
-
-For Windows release builds, install PyInstaller and certifi on the build machine. Run `python -m PyInstaller --onefile --windowed --name Updater source/mygame/tools/online_update.py`. Include `dist/Updater.exe` as `launcher/Updater.exe` alongside the setup folder in every full package. Use tag `vVERSION`, asset `MOH-EuropeanAssault-PC-Port-Online-VERSION.zip`, the same top-level folder name without .zip, and `VERSION` in launcher/version.txt. Test with `python source/mygame/tests/test_online_update.py` and g++ on PATH.
-
 ### Local build
 
 For an existing USA checkout generated before the online shot and viewport hooks, run `python source/mygame/tools/lan_view.py` once before rebuilding. Fresh generation includes this step. During online play the renderer skips remote viewport setup, scene drawing and weapon passes. All players still run game logic and camera updates. Offline splitscreen retains all views.

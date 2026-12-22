@@ -147,4 +147,4 @@ credits|cr_xboxrecomp|link|https://github.com/sp00nznet|
 credits|cr_xemu|link|https://github.com/xemu-project/xemu|
 credits|cr_xdvdfs|link|https://github.com/antangelo/xdvdfs|
 credits|cr_claude|link|https://claude.com/claude-code|
-credits|report|link|https://github.com/Nobbie248/MOH-EuropeanAssault-PC-Port-Online/issues|
+credits|report|link|https://github.com/boodyandmustafa-create/MOH-EuropeanAssault-PC-Port/issues|

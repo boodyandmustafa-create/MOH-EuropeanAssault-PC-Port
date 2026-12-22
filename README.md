@@ -10,7 +10,7 @@ game's own code runs as native x86‑64.
 > are trademarks of Electronic Arts Inc. **No game data is included in this download — you need your own
 > copy of the game.**
 
-**[Download the Online Alpha player ZIP from Releases](https://github.com/Nobbie248/MOH-EuropeanAssault-PC-Port-Online/releases)** · [Install](#install) · [Network guide](source/mygame/NETPLAY.md)
+**[Browse releases](https://github.com/boodyandmustafa-create/MOH-EuropeanAssault-PC-Port/releases)** · [Install](#install) · [Network guide](source/mygame/NETPLAY.md)
 
 ## Online multiplayer
 
@@ -318,7 +318,7 @@ Every setting above, changeable without leaving the game.
 
 ## Install
 
-1. Download the zip from **[Releases](https://github.com/Nobbie248/MOH-EuropeanAssault-PC-Port-Online/releases)** and unzip it anywhere you can write to
+1. Download the zip from **[Releases](https://github.com/boodyandmustafa-create/MOH-EuropeanAssault-PC-Port/releases)** and unzip it anywhere you can write to
    (not `Program Files`).
 2. Put your own copy of the game's files into the **`game`** folder: `game\DEFAULT.XBE`, `game\DATA\...`
    and `game\EAGLRM.O`. If you only have a disc image, unpack it with
@@ -373,7 +373,7 @@ not published.
 > المشروع غير مرتبط بشركة Electronic Arts ولا برعايتها. *Medal of Honor* و *European Assault* علامتان
 > تجاريتان لشركة Electronic Arts. **لا تحتوي هذه الحزمة على أي ملفات من اللعبة — تحتاج نسختك الخاصة.**
 
-**[تحميل نسخة Online Alpha من الإصدارات](https://github.com/Nobbie248/MOH-EuropeanAssault-PC-Port-Online/releases)**
+**[تصفح الإصدارات](https://github.com/boodyandmustafa-create/MOH-EuropeanAssault-PC-Port/releases)**
 
 ## اللعب عبر الإنترنت والشبكة المحلية
 
@@ -644,7 +644,7 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
 
 ## التثبيت
 
-1. نزّل الملف المضغوط من [الإصدارات](https://github.com/Nobbie248/MOH-EuropeanAssault-PC-Port-Online/releases) وفكّ ضغطه في مجلد تقدر الكتابة فيه.
+1. نزّل الملف المضغوط من [الإصدارات](https://github.com/boodyandmustafa-create/MOH-EuropeanAssault-PC-Port/releases) وفكّ ضغطه في مجلد تقدر الكتابة فيه.
 2. ضع ملفات لعبتك الخاصة في مجلد `game` (`DEFAULT.XBE` و`DATA` و`EAGLRM.O`).
 3. شغّل `Launcher.exe`، اضبط إعداداتك، واضغط **PLAY**.
 
