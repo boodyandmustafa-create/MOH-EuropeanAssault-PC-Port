@@ -192,6 +192,7 @@ static int online, movies, shots;
 int netplay_active,netplay_view;
 uint32_t g_game_frames;
 """ + function(patches,"int game_fire_pending(") + r"""
+void game_remote_stride(uint32_t actor) { (void)actor; }
 static int drawing;
 void game_remote_draw(int begin) { drawing=begin; }
 static int repeat(uint32_t esi) {
@@ -265,6 +266,7 @@ loc_001B0C48: ;
 loc_001B1272: ;
 loc_001B0B00: ;
     assert(emitter_sp==esp);
+loc_0011EFAC: ;
 loc_00080C2B: ;
     assert(drawing);
 loc_00080CD4: ;
@@ -329,8 +331,21 @@ int main(void) {
         MEM32(b+0x1c)=w; MEM32(w+0x18)=b;
         MEMF(b+0x30)=MEMF(b+0x6c)=MEMF(w+0x6c)=1;
     }
+    for (int frame=0;frame<10;frame++) {
+        tick+=16667;
+        for (unsigned i=0;i<4;i++) {
+            unsigned a=game_online_actor(i);
+            MEMF(a+0xe0)=frame%2 ? .12f : 0;
+            MEMF(a+0xe8)=.17f;
+            MEMF(a+0x90)=12.f;
+            MEMF(a+0x110)=1.f;
+            game_remote_stride(a);
+            if (frame==9) assert(fabsf(MEMF(a+0xe0)-(i==1 ? .12f : .06f))<.0001f);
+            assert(MEMF(a+0xe8)==.17f && MEMF(a+0x90)==12.f && MEMF(a+0x110)==1.f);
+        }
+    }
     game_remote_draw(1); game_remote_draw(0);
-    tick=16000;
+    tick+=16000;
     for(unsigned i=0;i<4;i++) MEMF(game_online_actor(i)+0x1060)=.05f;
     memcpy(saved,mem,sizeof mem);
     game_remote_draw(1);

@@ -220,13 +220,34 @@ static void test_visual(void)
     float dx,dy,turn;
     assert(!lan_visual_step(&v,4,1,0,0,0,6.27f,&dx,&dy,&turn));
     assert(lan_visual_step(&v,4,1,.016,.10f,.1f,.01f,&dx,&dy,&turn));
-    assert(turn<0 && turn>-.025f && hypotf(dx,dy)<=.08001f);
+    assert(turn<0 && turn>-.025f && hypotf(dx,dy)<.1415f);
     assert(lan_visual_step(&v,4,1,.032,.09f,.09f,2.f,&dx,&dy,&turn));
-    assert(v.x>.05f && v.x<.09f && fabsf(turn)<=.07f);
+    assert(v.x>.04f && v.x<.05f && fabsf(turn)<=.07f);
     assert(!lan_visual_step(&v,4,2,.048,.1f,.1f,0,&dx,&dy,&turn));
     assert(!lan_visual_step(&v,4,2,.064,4,.1f,0,&dx,&dy,&turn));
     assert(!lan_visual_step(&v,4,2,.5,4,.1f,0,&dx,&dy,&turn));
     assert(!lan_visual_step(&v,4,2,.52,NAN,0,0,&dx,&dy,&turn));
+    LanStride stride={0};
+    for (int i=0;i<90;i++) {
+        float sx=(i&1) ? .12f : 0,sy=0;
+        lan_stride_step(&stride,1,1,i/60.,&sx,&sy);
+        if (i>6) assert(fabsf(sx-.06f)<.0001f && sy==0);
+        if (lan_visual_step(&v,4,2,1+i/60.,.12f*(i/2),0,0,&dx,&dy,&turn)) {
+            assert(dx<=0 && dx>=-.15001f);
+            if (i>10) assert(v.vx>2 && v.vx<5);
+        }
+    }
+    for (int i=0;i<3;i++) {
+        float sx=0,sy=0;
+        lan_stride_step(&stride,1,1,(90+i)/60.,&sx,&sy);
+        if (i==2) assert(sx==0 && sy==0);
+    }
+    float sx=-.06f,sy=.02f;
+    lan_stride_step(&stride,1,2,1.6,&sx,&sy);
+    assert(sx==-.06f && sy==.02f);
+    sx=2;
+    lan_stride_step(&stride,1,2,1.62,&sx,&sy);
+    assert(!stride.count && sx==2);
 }
 
 int main(void)

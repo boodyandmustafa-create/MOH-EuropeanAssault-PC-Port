@@ -397,6 +397,21 @@ static void online_step_position(uint32_t emitter,uint32_t actor)
 extern unsigned netplay_voice_life(unsigned);
 #include "lan_visual.h"
 
+void game_remote_stride(uint32_t actor)
+{
+    extern int netplay_view,netplay_seats;
+    static LanStride stride[4];
+    if (!netplay_active || netplay_view<=0 || netplay_view>netplay_seats ||
+        netplay_seats>4 || actor<0x80000000u || actor>=0x83ffe000u) return;
+    for (int i=0;i<netplay_seats;i++) {
+        if (i+1==netplay_view || game_online_actor(i)!=actor) continue;
+        unsigned life=MEMF(actor+0x3b0)>0 ? netplay_voice_life(i) : 0;
+        lan_stride_step(&stride[i],actor,life,patch_tick(1000000)*.000001,
+                        &MEMF(actor+0xe0),&MEMF(actor+0xe4));
+        return;
+    }
+}
+
 /* The USA split-screen renderer reads the avatar and attached mesh world
  * matrices here. Restore them before leaving this viewport. Never move the
  * controller, camera, projectile origin or the actor's simulation pose. */
