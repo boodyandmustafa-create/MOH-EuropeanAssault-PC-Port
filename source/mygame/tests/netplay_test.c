@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include "lan_scores.h"
 #include "lan_impact.h"
+void netplay_launch(unsigned,uint32_t);
 int netplay_bullet(unsigned,unsigned,uint32_t,unsigned,float);
 int netplay_take_hit(LanDelivery *);
 extern int netplay_key(unsigned);
@@ -131,7 +132,7 @@ int main(void)
                 xyz[player][4]=.75f*player;
                 for (int i=0;i<4;i++) {
                     netplay_track(xyz[i],xyz[i]+3,xyz[i]+4);
-                    netplay_stats(&hp[i],&max,NULL,123);
+                    netplay_stats(&hp[i],&max,NULL,player==0 ? 987 : 123);
                 }
                 DWORD before=GetTickCount();
                 netplay_frame();
@@ -139,6 +140,11 @@ int main(void)
                 if (GetTickCount()-before>200 && !getenv("TEST_STREAM_DROP")) return 41;
                 /* All four simulations see the same three impacts. Only
                  * the owner reports them, including a burst across packets. */
+                if (frame==58) {
+                    for (int j=0;j<3;j++) netplay_launch(1,123);
+                    netplay_launch(1,456);
+                    netplay_launch(1,789);
+                }
                 if (frame==70 && !getenv("TEST_STREAM_DROP")) {
                     for (int j=0;j<3;j++)
                         if (netplay_bullet(1,0,123,12,10.f+j)!=(player==0)) return 106;

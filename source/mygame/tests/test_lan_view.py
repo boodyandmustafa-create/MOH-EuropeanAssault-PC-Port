@@ -346,6 +346,7 @@ int netplay_shot_angles(unsigned i,float *p,float *y) {
     return 1;
 }
 int netplay_aiming(unsigned seat) { return aim==seat; }
+void netplay_launch(unsigned seat,uint32_t weapon) { assert(seat<4); }
 int aim_mode(void) { return 3; }
 static float mem[4096];
 static uint32_t owner,rotated;

@@ -69,7 +69,8 @@ static struct {
     LanHistory poses;
     LanShooter shooter[PARTY_MAX];
     LanImpacts outgoing, incoming;
-    uint32_t hit_serial;
+    uint32_t hit_serial, launches[128];
+    unsigned launched, sent_launches, rejected, accepted;
     LanShotView latest;
     int sent_moving;
     unsigned burst_max,corrections,warps;
@@ -283,6 +284,14 @@ int netplay_take_death(unsigned seat,volatile float *health)
         players[seat].health!=health) return 0;
     pending_death &= ~(1u<<seat);
     return *health>0;
+}
+
+void netplay_launch(unsigned from,uint32_t weapon)
+{
+    if (!netplay_active || !flow.active || stage!=ROUND || authoritative() ||
+        from!=slot || !weapon || weapon==UINT32_MAX) return;
+    if (flow.launched-flow.sent_launches<128)
+        flow.launches[flow.launched++%128]=weapon;
 }
 
 /* Called only for direct player/projectile contacts in the USA game.
@@ -1463,8 +1472,13 @@ static PartyInput party_sample(XBOX_GAMEPAD local)
     out.control.step=tick;
     out.control.latency=ping_ms;
     if (flow.active && stage==ROUND && !authoritative()) {
+        for (unsigned j=0;j<LAN_LAUNCH_BATCH && flow.sent_launches!=flow.launched;j++)
+            out.control.launches[j]=flow.launches[flow.sent_launches++%128];
         LanDelivery event;
-        for (int j=0;j<2 && lan_pop_hit(&flow.outgoing,&event);j++)
+        /* A burst after a stall can span packets. Send the launch records
+         * before asking the receiver to consume any of them. */
+        for (int j=0;j<2 && flow.sent_launches==flow.launched &&
+                         lan_pop_hit(&flow.outgoing,&event);j++)
             out.control.hits[j]=event.hit;
     }
     out.world.captured_ms=enet_time_get();
@@ -1709,14 +1723,19 @@ static void stream_frame(XBOX_GAMEPAD local)
             if ((simulation || i!=slot) && q->screen==ROUND) {
                 if (stage==ROUND && (simulation || (!roster.simulation && slot==flow.rx.leader))) {
                     LanShooter *sender=&flow.shooter[i];
-                    lan_shooter_sample(sender,step,p.bAnalogButtons[7]>30,
-                                       flow.rx.world.actors[i].weapon);
+                    for (unsigned j=0;j<LAN_LAUNCH_BATCH;j++)
+                        lan_launch(sender,step,q->launches[j]);
                     for (int j=0;j<2;j++) {
                         LanImpact h=q->hits[j];
+                        if (!h.serial) continue;
                         if (lan_confirm_hit(sender,h,i,roster.count,flow.rx.connected,
                                             flow.rx.deaths,step) &&
-                            !lan_enqueue_hit(&flow.incoming,i,h))
-                            fprintf(stderr,"[NET] Bullet delivery queue full\n");
+                            lan_enqueue_hit(&flow.incoming,i,h)) {
+                            ++flow.accepted;
+                        } else if (++flow.rejected<=20 || flow.rejected%100==0) {
+                            fprintf(stderr,"[NET] Hit rejected seat=%u serial=%u weapon=%08x victim=%u life=%u step=%u accepted=%u rejected=%u\n",
+                                i+1,h.serial,h.weapon,h.victim+1,h.life,step,flow.accepted,flow.rejected);
+                        }
                     }
                 }
                 flow.fire[i].sight=(LanSight){0};

@@ -1,4 +1,4 @@
-## Experimental LAN mode - protocol 15
+## Experimental LAN mode - protocol 16
 
 ### Connect from the game menu
 
@@ -23,7 +23,7 @@ Use **Settings** on a Host or Join page. Choose Next Field, Save or Cancel with 
 | Match | Press Tab or controller Back (Select) to open or close the scoreboard. It shows kills, deaths, score and timing. A and B mark teams when available. Dedicated timing includes the wait for other players. |
 | Results | Tab shows final statistics. F5 and F6 cycle map votes with previews from the local loading archives and F7 toggles a rematch vote. The host makes the final choice in the game's map menu. |
 
-Use matching protocol 15 builds on all machines. The browser discovers local hosts and accepts direct IPv4 addresses. For optional directory discovery, open Dedicated > Join > Settings and enter a DNS hostname in Directory DNS. The browser queries up to 16 IPv4 addresses returned by that name on the dedicated discovery port. The administrator maintains the DNS records. No public list, port forwarding or NAT traversal is provided. Mode and map are chosen after the party fills.
+Use matching protocol 16 builds on all machines. The browser discovers local hosts and accepts direct IPv4 addresses. For optional directory discovery, open Dedicated > Join > Settings and enter a DNS hostname in Directory DNS. The browser queries up to 16 IPv4 addresses returned by that name on the dedicated discovery port. The administrator maintains the DNS records. No public list, port forwarding or NAT traversal is provided. Mode and map are chosen after the party fills.
 
 ### Independent simulation on Windows
 
@@ -42,7 +42,7 @@ For a persistent server running separately, follow these steps.
 3. Fill every configured seat. The first connected player sets up the match. Each PC uses its own profile, character selector and camera. The server sends a shared time step and collects inputs each tick, so the slowest PC limits the group. The elected player supplies actor corrections. This is the default relay mode.
 4. During a three- or four-player round the next connected player takes over if the leader drops and at least two players remain. Empty seats receive neutral input. An incomplete party ends when it leaves gameplay. Start a new session to replace players. A running client can reclaim its own seat during a short socket interruption. The server waits up to 1.8 seconds after detecting a broken stream. TCP failure detection can take longer. Starting a new client mid-round is unsupported.
 
-MOHEA_PASSWORD supplies a default password for menu clients and direct menu hosts. Set MOHEA_SERVER_NAME to name a direct host. The legacy netplay.cmd host path has no password protection. Use a trusted LAN. Session traffic is unencrypted. All participants need matching protocol 15 binaries and menus.
+MOHEA_PASSWORD supplies a default password for menu clients and direct menu hosts. Set MOHEA_SERVER_NAME to name a direct host. The legacy netplay.cmd host path has no password protection. Use a trusted LAN. Session traffic is unencrypted. All participants need matching protocol 16 binaries and menus.
 
 
 ### Network behavior and command line
@@ -117,7 +117,7 @@ ENet clients size the input queue from link acknowledgements. Delivery rate is m
 
 For dedicated matches, compare the periodic entries in play_log.txt. **Ping** estimates the connection to the relay. **Reply** includes time waiting for the other seats. **Max gap** is the longest interval without a complete update observed during the reporting period. A high gap with low ping can indicate a stalled peer, lost packet or local frame stall.
 
-ENet receivers flush acknowledgements immediately on both LAN and internet connections. When RTT is at least 60 ms and its variation reaches 12 ms, the sender enables redundancy for two seconds after the last noisy sample. An unacknowledged gameplay update aged 18 to 120 ms can ride in spare room on a later packet. After 50 ms the transport may send that single backup separately. It retains its original sequence number and normal retry timeout. This can increase bandwidth on noisy connections. The feature works with protocol 15. Update clients and relay for coverage in both directions.
+ENet receivers flush acknowledgements immediately on both LAN and internet connections. When RTT is at least 60 ms and its variation reaches 12 ms, the sender enables redundancy for two seconds after the last noisy sample. An unacknowledged gameplay update aged 18 to 120 ms can ride in spare room on a later packet. After 50 ms the transport may send that single backup separately. It retains its original sequence number and normal retry timeout. This can increase bandwidth on noisy connections. The feature works with protocol 16. Update clients and relay for coverage in both directions.
 
 Run `python tests/bench_jitter.py` from source/mygame on Windows with GCC to test four local clients. The fourth connects through a loopback UDP proxy. The test progresses from fixed delay to variable delay and then adds packet loss. Output shows median, 95th percentile and maximum values in milliseconds for each phase. It exercises networking without rendering a game.
 
@@ -135,7 +135,7 @@ A joiner compares its saved position with the first host update for each acknowl
 
 The online scope is identified by its textured mask and optical centre. The renderer compensates for the different two-player and four-player viewport scales using the output aspect ratio. Weapon zoom and ordinary HUD elements use their existing paths.
 
-Protocol 15 carries each player's pitch and yaw alongside their controller input. The authority applies each living remote player's facing before the next simulation step. This includes mouse turns that never appear in the controller stick data. Each queued aimed trigger press retains its own pitch and yaw through input batching. The first projectile consumes that sample once, so recoil or a turn during the firing animation cannot replace the original aim. Unused samples expire after 200 ms. Subsequent automatic rounds follow live aim. The other machines still simulate projectiles for presentation. Protocol 15 changes the party packet layout. Upgrade every client, relay and simulation worker together.
+Protocol 16 carries each player's pitch and yaw alongside their controller input. The authority applies each living remote player's facing before the next simulation step. This includes mouse turns that never appear in the controller stick data. Each queued aimed trigger press retains its own pitch and yaw through input batching. The first projectile consumes that sample once, so recoil or a turn during the firing animation cannot replace the original aim. Unused samples expire after 200 ms. Subsequent automatic rounds follow live aim. The other machines still simulate projectiles for presentation. Protocol 16 changes the party packet layout. Upgrade every client, relay and simulation worker together.
 
 For online party matches, a remote aimed shot carries the last world step seen and the player positions displayed at input time. The authority checks these against its own recent frames. If the original line passes close to a player and both positions are plausible, it translates the shot direction to account for the change in relative position. The original aim offset is preserved. The shooter's local projectile decides direct bullet contact.
 
@@ -143,7 +143,7 @@ This correction is bounded to 700 ms of history. It skips stale samples, discont
 
 ### Direct bullet hits
 
-In streamed LAN and Dedicated matches the shooter's game reports direct player impacts for aimed shots and hip fire. The relay identifies the sender by seat. The host or simulation worker checks the victim's current life, report order, recent trigger input, current or recently equipped weapon and damage bounds. It applies the contact through the game's multiplayer damage handler once, even if its own simulated bullet misses. The authority decides health, kills and score. Reports carry no guest addresses or replacement health totals.
+In streamed LAN and Dedicated matches the shooter's game reports direct player impacts for aimed shots and hip fire. The relay identifies the sender by seat. The host or simulation worker checks the victim's current life, report order, an unused matching projectile launch from the shooter in the last 90 network steps and damage bounds. It applies the contact through the game's multiplayer damage handler once, even if its own simulated bullet misses. The authority decides health, kills and score. Reports carry no guest addresses or replacement health totals.
 
 Play with trusted peers. The checks cannot prove where a modified client aimed or whether a shot went through cover. A delayed hit can arrive after the victim moves behind cover. A report for a previous life cannot damage a respawned player. Melee, splash damage, environmental hazards, offline splitscreen, legacy direct connections and forced lockstep retain their existing damage paths.
 

@@ -38,9 +38,10 @@ typedef struct {
     uint32_t latency;
     float pitch,yaw;
     LanShotView view;
+    uint32_t launches[LAN_LAUNCH_BATCH];
     LanImpact hits[2];
 } PartyControl;
-_Static_assert(sizeof(PartyControl)==140,"party input wire layout");
+_Static_assert(sizeof(PartyControl)==172,"party input wire layout");
 
 typedef struct {
     uint32_t captured_ms;

@@ -8,15 +8,20 @@ static void test_impacts(void)
     uint32_t lives[4]={3,0,0,0};
     LanShooter s={0};
     LanImpact h={1,3,123,20,0,12};
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,1)); /* no trigger */
-    lan_shooter_sample(&s,10,1,123);
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,1)); /* no projectile */
+    lan_launch(&s,10,123);
     assert(!lan_confirm_hit(&s,h,1,4,15,lives,10)); /* previously rejected */
     h.serial++;
     assert(lan_confirm_hit(&s,h,1,4,15,lives,10));
     assert(!lan_confirm_hit(&s,h,1,4,15,lives,11)); /* duplicate */
-    lan_shooter_sample(&s,11,0,124);
+    h.serial++;
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,11)); /* same round, new serial */
+    lan_launch(&s,11,123);
+    lan_launch(&s,12,124);
+    lan_launch(&s,13,125);
     h.serial++;
     assert(lan_confirm_hit(&s,h,1,4,15,lives,32)); /* switch in flight */
+    lan_launch(&s,10,123);
     h.serial++;
     assert(!lan_confirm_hit(&s,h,1,4,14,lives,32)); /* disconnected */
     h.serial++;

@@ -4963,7 +4963,18 @@ static void team_probe(uint32_t sp, uint32_t owner)
 void game_online_shot(uint32_t sp)
 {
     extern int netplay_view, netplay_seats, netplay_aiming(unsigned);
-    if (!netplay_active || !netplay_view || aim_mode()<2) return;
+    if (!netplay_active || !netplay_view) return;
+    /* USA 183CA7 copies the second argument to projectile +E4.
+     * Record it before any optional ADS, speed or trajectory gates. */
+    extern void netplay_launch(unsigned,uint32_t);
+    for (int i=0;i<netplay_seats;i++) {
+        uint32_t actor=game_online_actor(i);
+        if (actor>=0x80000000u && actor<0x83fffc00u && MEM32(sp+0x24)-actor<0x100u) {
+            netplay_launch(i,MEM32(sp+8));
+            break;
+        }
+    }
+    if (aim_mode()<2) return;
     float speed=shot_f(sp+0x18);
     uint32_t owner=MEM32(sp+0x24), dir=MEM32(sp+0x14);
     uint32_t row=MEM32(sp+0xC);
