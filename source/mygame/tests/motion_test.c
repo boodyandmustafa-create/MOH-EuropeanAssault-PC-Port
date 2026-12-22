@@ -1,6 +1,57 @@
 #include "lan_motion.h"
+#include "lan_impact.h"
 #include <assert.h>
 #include <stdio.h>
+
+static void test_impacts(void)
+{
+    uint32_t lives[4]={3,0,0,0};
+    LanShooter s={0};
+    LanImpact h={1,3,123,20,0,12};
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,1)); /* no trigger */
+    lan_shooter_sample(&s,10,1,123);
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,10)); /* previously rejected */
+    h.serial++;
+    assert(lan_confirm_hit(&s,h,1,4,15,lives,10));
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,11)); /* duplicate */
+    lan_shooter_sample(&s,11,0,124);
+    h.serial++;
+    assert(lan_confirm_hit(&s,h,1,4,15,lives,32)); /* switch in flight */
+    h.serial++;
+    assert(!lan_confirm_hit(&s,h,1,4,14,lives,32)); /* disconnected */
+    h.serial++;
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,101)); /* expired */
+    h.serial++;
+    h.weapon=321;
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,32));
+    h.weapon=124;
+    h.serial++;
+    h.damage=NAN;
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,32));
+    h.serial++;
+    h.damage=101;
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,32));
+    h.serial++;
+    h.damage=20;
+    h.victim=65535;
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,32));
+    h.serial++;
+    h.victim=0;
+    lives[0]++;
+    assert(!lan_confirm_hit(&s,h,1,4,15,lives,32)); /* previous life */
+    LanImpacts q={0};
+    LanDelivery d;
+    for (unsigned i=1;i<=LAN_HIT_QUEUE;i++) {
+        h.serial=i;
+        assert(lan_enqueue_hit(&q,1,h));
+    }
+    assert(!lan_enqueue_hit(&q,1,h));
+    for (unsigned i=1;i<=LAN_HIT_QUEUE;i++) {
+        assert(lan_pop_hit(&q,&d));
+        assert(d.hit.serial==i && d.shooter==1);
+    }
+    assert(!lan_pop_hit(&q,&d));
+}
 
 static void test_contact(void)
 {
@@ -177,6 +228,7 @@ int main(void)
     lan_smooth(&observer,seen,217);
     assert(seen[0]>0 && seen[0]<.22f);
     test_walking_reconciliation();
+    test_impacts();
     test_contact();
     LanTrigger short_tap={0};
     short_tap.sight=(LanSight){.pitch=.1f,.yaw=.2f,.stamp=42,.view={.step=15,.live=3}};

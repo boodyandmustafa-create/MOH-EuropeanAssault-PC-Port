@@ -53,6 +53,7 @@ static unsigned action_age;
 static DWORD read_pad(DWORD port, XBOX_INPUT_STATE *state);
 static uint32_t tick;
 enum { WINDOW=32, STAMPS=WINDOW*4 };
+_Static_assert(LAN_HIT_QUEUE>=WINDOW*PARTY_MAX*2,"Drain a full window of impacts");
 static struct {
     int active, remaining;
     uint32_t acked, frames, action;
@@ -66,6 +67,9 @@ static struct {
     XBOX_GAMEPAD remote[PARTY_MAX],buttons;
     LanTrigger send_fire, fire[PARTY_MAX];
     LanHistory poses;
+    LanShooter shooter[PARTY_MAX];
+    LanImpacts outgoing, incoming;
+    uint32_t hit_serial;
     LanShotView latest;
     int sent_moving;
     unsigned burst_max,corrections,warps;
@@ -279,6 +283,36 @@ int netplay_take_death(unsigned seat,volatile float *health)
         players[seat].health!=health) return 0;
     pending_death &= ~(1u<<seat);
     return *health>0;
+}
+
+/* Called only for direct player/projectile contacts in the USA game.
+ * Exactly one simulation decides contact: the weapon owner's. Otherwise
+ * the same round could take health twice, in either arrival order. */
+int netplay_bullet(unsigned from,unsigned victim,uint32_t weapon,unsigned region,float damage)
+{
+    if (!netplay_active || !flow.active || !async_match || stage!=ROUND ||
+        from>=roster.count || victim>=roster.count || from==victim) return 0;
+    if (authoritative()) return simulation || from!=slot;
+    if (from==slot && (connected_mask&(1u<<victim)) && damage>0 && isfinite(damage) &&
+        region<64 && weapon && weapon!=UINT32_MAX) {
+        LanImpact h={++flow.hit_serial,deaths[victim],weapon,fminf(damage,100.f),
+                     (uint16_t)victim,(uint16_t)region};
+        if (!lan_enqueue_hit(&flow.outgoing,from,h))
+            fprintf(stderr,"[NET] Bullet report queue full\n");
+    }
+    return 0;
+}
+
+int netplay_take_hit(LanDelivery *out)
+{
+    if (!netplay_active || !flow.active || !authoritative() || !async_match ||
+        stage!=ROUND || netplay_transition) return 0;
+    while (lan_pop_hit(&flow.incoming,out)) {
+        unsigned victim=out->hit.victim;
+        if (out->hit.life==deaths[victim] && (connected_mask&(1u<<victim)) &&
+            (connected_mask&(1u<<out->shooter))) return 1;
+    }
+    return 0;
 }
 
 /* The guest health setter also decides whether an impact can be lethal.
@@ -1428,6 +1462,11 @@ static PartyInput party_sample(XBOX_GAMEPAD local)
     PartyInput out={0};
     out.control.step=tick;
     out.control.latency=ping_ms;
+    if (flow.active && stage==ROUND && !authoritative()) {
+        LanDelivery event;
+        for (int j=0;j<2 && lan_pop_hit(&flow.outgoing,&event);j++)
+            out.control.hits[j]=event.hit;
+    }
     out.world.captured_ms=enet_time_get();
     out.world.scores=netplay_local_scores;
     if (authoritative() && stage==RESULTS && netplay_match_scores.valid)
@@ -1668,6 +1707,18 @@ static void stream_frame(XBOX_GAMEPAD local)
             XBOX_GAMEPAD p;
             memcpy(&p,q->pad,sizeof p);
             if ((simulation || i!=slot) && q->screen==ROUND) {
+                if (stage==ROUND && (simulation || (!roster.simulation && slot==flow.rx.leader))) {
+                    LanShooter *sender=&flow.shooter[i];
+                    lan_shooter_sample(sender,step,p.bAnalogButtons[7]>30,
+                                       flow.rx.world.actors[i].weapon);
+                    for (int j=0;j<2;j++) {
+                        LanImpact h=q->hits[j];
+                        if (lan_confirm_hit(sender,h,i,roster.count,flow.rx.connected,
+                                            flow.rx.deaths,step) &&
+                            !lan_enqueue_hit(&flow.incoming,i,h))
+                            fprintf(stderr,"[NET] Bullet delivery queue full\n");
+                    }
+                }
                 flow.fire[i].sight=(LanSight){0};
                 if (count==roster.count && q->count==roster.count) {
                     observe_sights(i,&p,q->pitch,q->yaw);
@@ -1762,7 +1813,7 @@ static void stream_frame(XBOX_GAMEPAD local)
         /* Send a stop or new press up to one frame early without changing
          * the 30 Hz rate. A whole flick between sends gets one sample. */
         DWORD clock_ms=enet_time_get();
-        int urgent=(flow.sent_moving && !moving) || flow.send_fire.count;
+        int urgent=(flow.sent_moving && !moving) || flow.send_fire.count || flow.outgoing.count;
         if (!first_press && !flow.remaining && tick-flow.acked<lan_window(&flow.pacing) &&
             (LONG)(clock_ms-flow.due)>=(urgent ? -16 : 0)) {
             XBOX_GAMEPAD sendpad=local;

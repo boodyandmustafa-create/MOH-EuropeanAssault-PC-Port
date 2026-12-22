@@ -106,6 +106,22 @@ with tempfile.TemporaryDirectory() as tmp:
                 netplay_grenade(MEM32(row),&MEMF(ecx+0x60),&MEMF(ecx+0xE8));
         }
     }"""))
+    # USA projectile collision, after the game computes the body-region
+    # multiplier and before it dispatches the damage event. Skip only that
+    # dispatch on the authority for a remote owner's simulated duplicate.
+    marker = "loc_000EC31F: ;"
+    chunk = next(f for f in gen.glob("recomp_0*.c") if marker in f.read_text())
+    body = chunk.read_text()
+    if body.count(marker) != 1 or body.count("loc_000EC32B: ;") != 1:
+        sys.exit("Unexpected USA projectile contact layout")
+    chunk.write_text(body.replace(marker, marker + """
+    {
+        extern int netplay_active;
+        extern int game_online_bullet(uint32_t,uint32_t);
+        if (netplay_active && MEM32(ebp+4)==0x001835D9u &&
+            game_online_bullet(MEM32(esi+0x1648),esp+0x20))
+            goto loc_000EC32B;
+    }"""))
     # Apply host confirmation before the health setter compares old and new HP.
     marker = "loc_001167E5: ;"
     chunk = next(f for f in gen.glob("recomp_0*.c") if marker in f.read_text())

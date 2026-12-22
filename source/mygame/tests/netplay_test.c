@@ -1,6 +1,9 @@
 #include <string.h>
 #include <stdio.h>
 #include "lan_scores.h"
+#include "lan_impact.h"
+int netplay_bullet(unsigned,unsigned,uint32_t,unsigned,float);
+int netplay_take_hit(LanDelivery *);
 extern int netplay_key(unsigned);
 extern void (*netplay_board)(const char *);
 static int saw_board,saw_vote,visible;
@@ -111,7 +114,7 @@ int main(void)
             netplay_screen("mp_rounddescription");
             if (netplay_render_view()!=player+5) return 92;
             DWORD started=GetTickCount();
-            unsigned updates=0, last=0, angles=0, local_sight=0;
+            unsigned updates=0, last=0, angles=0, local_sight=0, hits=0;
             float hp[4]={100,100,100,100},max=100,xyz[4][5]={{0}};
 #ifdef LAN_BENCH_JITTER
             const unsigned duration=22500,interval=16;
@@ -128,12 +131,24 @@ int main(void)
                 xyz[player][4]=.75f*player;
                 for (int i=0;i<4;i++) {
                     netplay_track(xyz[i],xyz[i]+3,xyz[i]+4);
-                    netplay_stats(&hp[i],&max,NULL,0);
+                    netplay_stats(&hp[i],&max,NULL,123);
                 }
                 DWORD before=GetTickCount();
                 netplay_frame();
                 if (!xbox_network_input || netplay_view!=player+1 || netplay_elapsed) return 40;
                 if (GetTickCount()-before>200 && !getenv("TEST_STREAM_DROP")) return 41;
+                /* All four simulations see the same three impacts. Only
+                 * the owner reports them, including a burst across packets. */
+                if (frame==70 && !getenv("TEST_STREAM_DROP")) {
+                    for (int j=0;j<3;j++)
+                        if (netplay_bullet(1,0,123,12,10.f+j)!=(player==0)) return 106;
+                }
+                LanDelivery d;
+                while (netplay_take_hit(&d)) {
+                    if (player || d.shooter!=1 || d.hit.victim!=0 || d.hit.damage!=10.f+hits)
+                        return 107;
+                    ++hits;
+                }
                 extern int netplay_shot_angles(unsigned,float *,float *);
                 if (!player) {
                     for (unsigned i=1;i<4;i++) {
@@ -162,6 +177,7 @@ int main(void)
                 last=remote;
                 Sleep(interval);
             }
+            if (!player && !getenv("TEST_STREAM_DROP") && hits!=3) return 108;
             if (updates<18 || frame<90) return 45;
             if (!player && angles!=14 && !getenv("TEST_STREAM_DROP")) return 97;
             if (!local_sight && !getenv("TEST_STREAM_DROP")) return 99;

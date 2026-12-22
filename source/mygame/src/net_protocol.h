@@ -1,8 +1,8 @@
 #pragma once
 
 /* Keep browser probes and menu handshakes on the same revision as gameplay. */
-#define LAN_VERSION 14
-#define LAN_PREFIX "MOHEA14"
+#define LAN_VERSION 15
+#define LAN_PREFIX "MOHEA15"
 #ifdef LAN_TEST_LOOPBACK
 #ifndef LAN_PORT
 #define LAN_PORT 37960

@@ -8,6 +8,7 @@
  */
 #include <windows.h>
 #include "lan_scores.h"
+#include "lan_impact.h"
 #include <stdio.h>
 #include <stdlib.h>
 #define RECOMP_GENERATED_CODE
@@ -279,6 +280,83 @@ uint32_t game_online_actor(unsigned seat)
     return MEM32(0x3E8D08+4*seat);
 }
 
+/* USA sub_000165B0 builds type 2 from a projectile. Its owner reference
+ * points at the actor's +30 interface. No grenade splash, fall, melee,
+ * generic HP write or bystander can submit a bullet. */
+int game_online_bullet(uint32_t target,uint32_t event)
+{
+    extern int netplay_seats;
+    extern int netplay_bullet(unsigned,unsigned,uint32_t,unsigned,float);
+    if (MEM32(event)!=0x2FF1D0 || MEM32(event+0x18)!=2) return 0;
+    uint32_t owner=MEM32(event+0x0C);
+    unsigned from=4,victim=4;
+    for (int i=0;i<netplay_seats;i++) {
+        uint32_t actor=game_online_actor(i);
+        if (actor<0x80000000u || actor>=0x83fffc00u) continue;
+        if (owner==actor+0x30) from=i;
+        if (target==actor) victim=i;
+    }
+    return netplay_bullet(from,victim,MEM32(event+0x2C),MEM32(event+0x24),MEMF(event+0x30));
+}
+
+/* Rebuild the impact with local guest references. Use the same constructor,
+ * source binding, dispatch and destructor as sub_000EC000. Setting health
+ * directly would bypass team rules, damage feedback and killer attribution. */
+static void game_online_hits(void)
+{
+    extern int netplay_take_hit(LanDelivery *);
+    LanDelivery d;
+    while (netplay_take_hit(&d)) {
+        uint32_t src=game_online_actor(d.shooter), dst=game_online_actor(d.hit.victim);
+        if (src<0x80000000u || src>=0x83fffc00u ||
+            dst<0x80000000u || dst>=0x83fffc00u || !(MEMF(dst+0x3B0)>0)) continue;
+        uint32_t saved_a=eax,saved_c=ecx,saved_d=edx,saved_sp=esp;
+        esp=(esp-0x90u)&~15u;
+        uint32_t event=esp;
+        for (int j=0;j<0x90;j+=4) MEM32(event+j)=0;
+        ecx=event;
+        PUSH32(esp,0x000EC08Eu);
+        RECOMP_ABI_CALL(0x000169F0u,sub_000169F0);
+        PUSH32(esp,0);
+        MEMF(esp)=d.hit.damage;
+        PUSH32(esp,0);
+        PUSH32(esp,src+0x30);
+        ecx=event;
+        PUSH32(esp,0x000165D0u);
+        RECOMP_ABI_CALL(0x000164F0u,sub_000164F0);
+        MEM32(event+0x18)=2;
+        MEM32(event+0x24)=d.hit.region;
+        MEM32(event+0x2C)=d.hit.weapon;
+        float length2=0;
+        for (int k=0;k<12;k+=4) {
+            float point=MEMF(dst+0x90+k);
+            float diff=point-MEMF(src+0x90+k);
+            MEMF(event+0x50+k)=point+(k==8 ? 1.f : 0.f);
+            MEMF(event+0x70+k)=diff;
+            length2+=diff*diff;
+        }
+        if (length2>0) {
+            float scale=1.f/sqrtf(length2);
+            for (int k=0;k<12;k+=4) MEMF(event+0x70+k)*=scale;
+        }
+        ecx=dst+0x30;
+        uint32_t target=MEM32(MEM32(ecx)+0x40);
+        PUSH32(esp,0x000EC31Fu);
+        RECOMP_ICALL_SAFE_AT(target,event,0x000EC31Cu);
+        if (eax>=0x80000000u && eax<0x83fffe00u && MEM32(eax+0x154)==dst) {
+            ecx=eax;
+            target=MEM32(MEM32(ecx)+4);
+            PUSH32(esp,event);
+            PUSH32(esp,0x000EC32Bu);
+            RECOMP_ICALL_SAFE_AT(target,event,0x000EC328u);
+        }
+        ecx=event;
+        PUSH32(esp,0x000EC371u);
+        RECOMP_ABI_CALL(0x00017190u,sub_00017190);
+        esp=saved_sp; eax=saved_a; ecx=saved_c; edx=saved_d;
+    }
+}
+
 /* Only for local presentation. The game rotates actor order in four-seat matches. */
 uint32_t lan_local_actor(uint32_t fallback)
 {
@@ -430,6 +508,7 @@ void game_patch_000137C0(void)
                 netplay_local_scores.team_score[i]=MEM32(profile+0x1fac+i*4);
         }
         netplay_frame();
+        game_online_hits();
         /* Use the same set-health call as the game's own player command
          * at 0015C0FD. No address or function ID comes from the wire. */
         extern int netplay_take_teleport(unsigned,volatile float *);

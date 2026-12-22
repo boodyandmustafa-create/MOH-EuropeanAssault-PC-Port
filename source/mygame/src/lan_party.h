@@ -1,5 +1,6 @@
 #pragma once
 #include "lan_contact.h"
+#include "lan_impact.h"
 #include "lan_auth.h"
 #include "lan_enet.h"
 #include "lan_scores.h"
@@ -37,8 +38,9 @@ typedef struct {
     uint32_t latency;
     float pitch,yaw;
     LanShotView view;
+    LanImpact hits[2];
 } PartyControl;
-_Static_assert(sizeof(PartyControl)==100,"party input wire layout");
+_Static_assert(sizeof(PartyControl)==140,"party input wire layout");
 
 typedef struct {
     uint32_t captured_ms;
