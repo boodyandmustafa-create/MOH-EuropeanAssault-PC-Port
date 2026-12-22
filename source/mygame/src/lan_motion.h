@@ -194,6 +194,8 @@ static void lan_smooth(LanMotion *m, volatile float *xyz, uint32_t now)
 typedef struct {
     struct { uint32_t time; float pose[5]; } sample[5];
     uint32_t cursor, rendered, deaths;
+    float displayed[2];
+    int presenting;
     unsigned count;
 } LanTrack;
 
@@ -212,6 +214,7 @@ static void lan_track_push(LanTrack *t,uint32_t time,uint32_t deaths,const float
         else if (!span) --t->count;
     }
     if (!t->count) {
+        t->presenting=0;
         t->cursor=time;
         t->deaths=deaths;
     }
@@ -223,7 +226,7 @@ static void lan_track_push(LanTrack *t,uint32_t time,uint32_t deaths,const float
     memcpy(t->sample[t->count++].pose,pose,5*sizeof(float));
 }
 
-static int lan_track_render(LanTrack *t,uint32_t now,unsigned since_packet,float out[5])
+static int lan_track_sample(LanTrack *t,uint32_t now,unsigned since_packet,float out[5])
 {
     if (!t->count || since_packet>80) return 0;
     unsigned last=t->count-1;
@@ -254,30 +257,28 @@ static int lan_track_render(LanTrack *t,uint32_t now,unsigned since_packet,float
     return 1;
 }
 
-enum { LAN_TAP=64 };
-
-/* A remote position is a steering hint, never a transform. Project a
- * bounded error onto the guest's right/forward axes and let native physics
- * handle movement, acceleration, obstructions and speed. Never manufacture
- * a direction for a neutral stick or follow a different floor/spawn. */
-static void lan_guide(int16_t *x,int16_t *y,const volatile float *feet,
-                      const float *target,float yaw)
+/* A burst may advance the five-snapshot window by several metres.
+ * Limit catch-up on the observer only. Never extrapolate through a
+ * stop, or blend across a track reset, spawn or large teleport. */
+static int lan_track_render(LanTrack *t,uint32_t now,unsigned since_packet,float out[5])
 {
-    float sx=*x,sy=*y;
-    float strength=hypotf(sx,sy);
-    if (strength<8000.f || !isfinite(yaw)) return;
-    float dx=target[0]-feet[0],dy=target[1]-feet[1],dz=target[2]-feet[2];
-    float dist=hypotf(dx,dy);
-    if (!(dist>.09f && dist<2.f && fabsf(dz)<.8f)) return;
-    float c=cosf(yaw),s=sinf(yaw);
-    float gain=fminf(.65f,(dist-.09f)*1.4f)*strength/dist;
-    float rx=sx+gain*(dx*c+dy*s),ry=sy+gain*(-dx*s+dy*c);
-    /* An older sample behind a running player must not continually
-     * slow the authority down. Adjust direction only, retaining magnitude. */
-    float scale=fminf(32767.f,strength)/hypotf(rx,ry);
-    *x=(int16_t)(rx*scale);
-    *y=(int16_t)(ry*scale);
+    unsigned dt=now-t->rendered;
+    if (!lan_track_sample(t,now,since_packet,out)) return 0;
+    if (t->presenting && dt<=250) {
+        float dx=out[0]-t->displayed[0],dy=out[1]-t->displayed[1];
+        float distance=hypotf(dx,dy);
+        float limit=.010f*(dt>25 ? 25 : dt);
+        if (distance>limit && distance<2.f) {
+            out[0]=t->displayed[0]+dx*(limit/distance);
+            out[1]=t->displayed[1]+dy*(limit/distance);
+        }
+    }
+    t->presenting=1;
+    memcpy(t->displayed,out,sizeof t->displayed);
+    return 1;
 }
+
+enum { LAN_TAP=64 };
 
 /* Trigger edges must survive both 30 Hz sampling and multiple network
  * updates consumed in one frame. Keep a short, bounded transition queue. */

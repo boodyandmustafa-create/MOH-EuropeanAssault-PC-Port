@@ -70,6 +70,9 @@ with tempfile.TemporaryDirectory() as tmp:
         return (xs[len(xs)//2],xs[int(.95*len(xs))],max(xs))
     print("Bytes up/down",volume,"drops",losses)
     print("Exit codes", [p.returncode for p in procs])
+    for i,proc in enumerate(procs):
+        if proc.returncode:
+            print(i,(tmp/f'{i}.log').read_text(errors='replace').splitlines()[-8:])
     assert all(p.returncode==0 for p in procs), "Client failed or timed out"
     assert min(losses)>0, "The emulator did not drop traffic"
     for i in [0,1,3]:

@@ -9,10 +9,10 @@ def wait_lobby():
         probe.settimeout(.2)
         end=time.monotonic()+12
         while time.monotonic()<end:
-            probe.sendto(b"MOHEA16?test", ("127.0.0.1",37963))
+            probe.sendto(b"MOHEA18?test", ("127.0.0.1",37963))
             try:
                 reply=probe.recv(64)
-                if len(reply)==36 and reply[:12]==b"MOHEA16!test" and not reply[32]:
+                if len(reply)==36 and reply[:12]==b"MOHEA18!test" and not reply[32]:
                     return
             except (socket.timeout, ConnectionResetError):
                 pass
@@ -127,6 +127,9 @@ with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp)/"online.ini").write_text("[Dedicated]\nDirectory=localhost\n")
         wait_lobby()
         subprocess.run([browser,"manual"],cwd=tmp,timeout=10,check=True)
+        for _ in range(2):  # a partial edit must not replace the saved IPv4
+            subprocess.run([browser,"restore"],cwd=tmp,timeout=5,check=True)
+        (Path(tmp)/"online.ini").write_text("[Dedicated]\nDirectory=localhost\n")
         for i in range(4):
             clients.append(subprocess.Popen([browser,"server"],cwd=tmp))
         codes=[client.wait(15) for client in clients[-4:]]

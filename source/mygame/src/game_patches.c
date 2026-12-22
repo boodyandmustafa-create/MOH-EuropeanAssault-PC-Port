@@ -394,6 +394,133 @@ static void online_step_position(uint32_t emitter,uint32_t actor)
     eax=save_a; ecx=save_c; edx=save_d;
 }
 
+/* The registration input at 3F32DC is scratch storage, reused for
+ * successive shots. Track the mixer's actual pooled copies instead.
+ * Both hooks run inside the guest mixer. Never dereference a saved
+ * emitter address: only the native live-list walk supplies that address. */
+typedef struct {
+    uint32_t copy,actor,gun,life;
+    unsigned seat;
+} OnlineGunVoice;
+static OnlineGunVoice gun_voices[256];
+static unsigned gun_voice_count;
+
+static uint32_t online_gun(uint32_t actor)
+{
+    if (actor<0x80000000u || actor>=0x83fff000u) return 0;
+    uint32_t soldier=MEM32(actor+0x1cc);
+    if (soldier<0x80000000u || soldier>=0x83ffe000u) return 0;
+    return MEM32(soldier+0x1128);
+}
+
+/* Only resolve primary pickups present in this map's USA weapon table.
+ * Never accept a guest pointer, inventory index or slot from another peer. */
+static uint32_t online_primary_definition(uint32_t id)
+{
+    switch (id) {
+    case 0x9b42a47b: case 0x3d07d75c: case 0x668b0716: case 0xd0ce0389:
+    case 0xad8567e5: case 0x214a404a: case 0x1aa20fe4: case 0xa0aebb04:
+    case 0x884f2c3d: case 0x5d2ec45c: case 0xcae6f38c: case 0x848eca3a:
+    case 0x28bef24b: break;
+    default: return 0;
+    }
+    uint32_t db=MEM32(0x3db654);
+    if (db<0x80000000u || db>=0x83fff000u) return 0;
+    uint32_t row=MEM32(db+0x20c), count=MEM32(db+0x210);
+    if (count>64 || row<0x80000000u || row>0x84000000u-count*0x164) return 0;
+    for (;count;--count,row+=0x164)
+        if (MEM32(row)==id) return MEM32(row);
+    return 0;
+}
+
+static void game_sync_remote_weapon(unsigned seat,uint32_t actor)
+{
+    extern uint32_t netplay_remote_weapon(unsigned,uint32_t);
+    if (!online_gun(actor) || !(MEMF(actor+0x3b0)>0) ||
+        MEM8(actor+0x1f8) || MEM8(actor+0x1f9)) return;
+    uint32_t held=MEM32(actor+0x1cc);
+    if (held!=MEM32(actor+0x1d0) && held!=MEM32(actor+0x1d4)) return;
+    uint32_t wanted=netplay_remote_weapon(seat,MEM32(held+0x1120));
+    if (!wanted) return;
+
+    /* A holstered primary can be replaced immediately. Re-read the vector
+     * after pickup, leaving an animated replacement to the game. */
+    for (int pass=0;pass<2;pass++) {
+        uint32_t start=MEM32(actor+0x1fc),end=MEM32(actor+0x200);
+        if (start<0x80000000u || end>0x84000000u || end<=start ||
+            end-start>64 || ((start|end)&3)) return;
+        int primary=0;
+        for (uint32_t pos=start;pos<end;pos+=4) {
+            uint32_t item=MEM32(pos);
+            if (item<0x80000000u || item>=0x83ffe000u) return;
+            if (item==MEM32(actor+0x1d0)) primary=1;
+            if (MEM32(item+0x1120)!=wanted) continue;
+            if (item==MEM32(actor+0x1cc) ||
+                (item!=MEM32(actor+0x1d0) && item!=MEM32(actor+0x1d4))) return;
+            uint32_t a=eax,c=ecx,d=edx;
+            ecx=actor;
+            PUSH32(esp,(pos-start)/4);
+            PUSH32(esp,0x1237c5);
+            RECOMP_ABI_CALL(0x00115A80u,sub_00115A80);
+            eax=a; ecx=c; edx=d;
+            return;
+        }
+        if (pass || !primary) return;
+        uint32_t definition=online_primary_definition(wanted);
+        if (!definition) return;
+        uint32_t a=eax,c=ecx,d=edx;
+        ecx=actor;
+        PUSH32(esp,0xffffffffu);
+        PUSH32(esp,1);
+        PUSH32(esp,definition);
+        PUSH32(esp,0x1237c5);
+        RECOMP_ABI_CALL(0x001234D0u,sub_001234D0);
+        eax=a; ecx=c; edx=d;
+        if (MEM8(actor+0x1f9)) return;
+    }
+}
+
+extern unsigned netplay_voice_life(unsigned);
+void game_bind_gun_voice(uint32_t copy,uint32_t sp)
+{
+    /* Every new registration invalidates the previous pool occupant,
+     * including music, footsteps and other non-weapon sounds. */
+    for (unsigned j=0;j<gun_voice_count;j++) {
+        if (gun_voices[j].copy!=copy) continue;
+        gun_voices[j]=gun_voices[--gun_voice_count];
+        break;
+    }
+    extern int netplay_seats,netplay_view;
+    if (!netplay_active || !netplay_view || MEM32(sp)!=0x1B142B ||
+        MEM32(sp+0x1c)!=0x14321D || gun_voice_count>=256) return;
+    uint32_t gun=MEM32(sp+0x28);
+    if (!gun) return;
+    for (int i=0;i<netplay_seats;i++) {
+        uint32_t actor=game_online_actor(i);
+        if (online_gun(actor)!=gun) continue;
+        gun_voices[gun_voice_count++]=(OnlineGunVoice){copy,actor,gun,netplay_voice_life(i),i};
+        return;
+    }
+}
+
+void game_check_gun_voice(uint32_t copy)
+{
+    for (unsigned j=0;j<gun_voice_count;j++) {
+        OnlineGunVoice v=gun_voices[j];
+        if (v.copy!=copy) continue;
+        if (!MEM8(copy+0x44)) {
+            if (v.life && v.life==netplay_voice_life(v.seat) &&
+                game_online_actor(v.seat)==v.actor && online_gun(v.actor)==v.gun &&
+                MEMF(v.actor+0x3B0)>0) return;
+            /* 1B1272 will stop the backing voice, release its references
+             * and unlink this entry through the native cleanup path. */
+            MEM8(copy+0x44)=1;
+        }
+        gun_voices[j]=gun_voices[--gun_voice_count];
+        return;
+    }
+}
+
 /* USA emitter registration. The split-screen mixer submits first-person
  * layers for every controller, even after localizing the 3D listener.
  * Only match known submission sites and positive player ownership. */
@@ -516,6 +643,7 @@ void game_patch_000137C0(void)
         for (unsigned seat=0;seat<netplay_seats;seat++) {
             uint32_t obj=game_online_actor(seat);
             if (obj<0x80000000u || obj>=0x83fffbf0u) continue;
+            game_sync_remote_weapon(seat,obj);
             /* Use the USA teleport routine. It moves the physics controller
              * at +384 to the feet at +90, clears velocity, and updates both
              * movement references. Writing only the feet sweeps through walls. */
@@ -2301,6 +2429,9 @@ static void aim_inject_yaw(void)
          * The vtable is identical for different weapon types. */
         netplay_stats(&MEMF(ecx + 0x3B0), &MEMF(ecx + 0x3B4),
                       armed ? &MEM32(gun + 0x1CC) : NULL, armed ? MEM32(gun + 0x1E8) : 0);
+        /* The inventory definition is distinct from the projectile ID. */
+        extern void netplay_equipped(uint32_t);
+        netplay_equipped(armed ? MEM32(sol+0x1120) : 0);
     }
     aim_log(ecx);
     s_aim_pitch = 0.0f;

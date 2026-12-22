@@ -73,10 +73,10 @@ static struct {
     unsigned launched, sent_launches, rejected, accepted;
     LanShotView latest;
     int sent_moving;
-    unsigned burst_max,corrections,warps;
+    unsigned burst_max,warps;
     float max_correction;
-    float target[PARTY_MAX][3];
-    unsigned target_valid;
+    unsigned owned;
+    struct { uint32_t definition,life,since,attempt; } loadout[PARTY_MAX];
     unsigned char direct_serial, direct_down;
     LanPacing pacing;
 } flow;
@@ -99,7 +99,7 @@ static struct {
 typedef struct {
     volatile float *xyz, *pitch, *yaw, *health, *maximum;
     volatile uint32_t *ammo;
-    uint32_t weapon;
+    uint32_t weapon, equipped;
 } Player;
 typedef struct { float health, maximum; uint32_t ammo, weapon; } Stats;
 static Player *current;
@@ -149,6 +149,12 @@ void netplay_stats(volatile float *health, volatile float *maximum,
     current->maximum = maximum;
     current->ammo = ammo;
     current->weapon = weapon;
+    current->equipped = 0;
+}
+
+void netplay_equipped(uint32_t definition)
+{
+    if (current) current->equipped=definition;
 }
 
 static SRWLOCK lock = SRWLOCK_INIT;
@@ -275,6 +281,16 @@ void (*netplay_board)(const char *);
 void (*netplay_preview)(int);
 static float confirmed_hp[4];
 static unsigned pending_death;
+
+/* Mixer ownership follows the same seat/life as combat, including
+ * the frame before the client delivers a confirmed death to the guest. */
+unsigned netplay_voice_life(unsigned seat)
+{
+    if (!netplay_active || !netplay_view || seat>=(unsigned)netplay_seats ||
+        seat>=PARTY_MAX || stage!=ROUND || netplay_transition ||
+        (pending_death&(1u<<seat)) || (party && !(connected_mask&(1u<<seat)))) return 0;
+    return deaths[seat]+1;
+}
 
 /* Only dispatch a falling edge for a live local controller. The game owns
  * the actor and its native death and respawn state machine. */
@@ -585,7 +601,8 @@ void netplay_screen(const char *name)
     InterlockedExchange(&show_score,0);
     entry.previewed=entry.preview_pulse=0;
     stage=next;
-    if (party && entry.done && (next==SETTINGS || next==LOBBY || next==SEATS)) {
+    if (party && entry.done && (next==SETTINGS || next==LOBBY || next==SEATS ||
+        (next==RESULTS && !getenv("MOHEA_LOCKSTEP")))) {
         /* Re-enter setup after results without resetting the wire sequence. */
         entry.done=0;
         async_match=netplay_view=netplay_transition=consecutive=0;
@@ -1332,8 +1349,8 @@ static int entry_poll(void)
  * direction to discrete repeats. Confirm and Back require a fresh press. */
 static void queue_menu_press(XBOX_GAMEPAD pad)
 {
-    if (simulation || (stage==SETTINGS && slot) ||
-        (stage!=SETTINGS && stage!=LOBBY && stage!=ROUND)) return;
+    if (simulation || (stage==SETTINGS && slot) || (stage==RESULTS && slot!=leader) ||
+        (stage!=SETTINGS && stage!=LOBBY && stage!=ROUND && stage!=RESULTS)) return;
     if (stage==ROUND && count) return;
     if (pad.sThumbLX>16000) pad.wButtons|=8;
     if (pad.sThumbLX<-16000) pad.wButtons|=4;
@@ -1357,6 +1374,10 @@ static void queue_menu_press(XBOX_GAMEPAD pad)
     if (!active || entry.queued>=32) return;
     entry.queue[entry.queued++]=press;
 }
+
+#ifdef LAN_TEST_LOOPBACK
+int test_shared_results;
+#endif
 
 static void party_entry(XBOX_GAMEPAD local)
 {
@@ -1383,6 +1404,12 @@ static void party_entry(XBOX_GAMEPAD local)
         entry.sent=entry.queued && (stage!=LOBBY || age>=40);
         if (stage==SETTINGS && entry.preview_pulse && !entry.previewed) entry.sent=0;
         if (entry.sent) memcpy(entry.request.control.pad,entry.queue,sizeof local);
+        if (stage==RESULTS) {
+            entry.request.control.ballot=ballots[slot];
+            if (authoritative())
+                entry.request.world.scores=netplay_match_scores.valid ?
+                    netplay_match_scores : netplay_local_scores;
+        }
         entry.request.control.count=(unsigned char)count;
         entry.request.control.latency=ping_ms;
         entry.request.control.step=tick;
@@ -1416,15 +1443,22 @@ static void party_entry(XBOX_GAMEPAD local)
         for (unsigned i=0;i<roster.count;i++) {
             if (r->input[i].step!=tick) { detach("Invalid menu step"); return; }
             same &= r->input[i].screen==stage;
+            if (stage==RESULTS && r->input[i].screen==RESULTS && r->input[i].ballot<OPTIONS)
+                ballots[i]=r->input[i].ballot;
             loaded &= r->input[i].count==roster.count;
         }
         connected_mask=r->connected;
         leader=r->leader;
+        if (stage==RESULTS && (r->world_screen==ROUND || r->world_screen==RESULTS))
+            accept_scores(&r->world.scores);
+#ifdef LAN_TEST_LOOPBACK
+        test_shared_results=same && stage==RESULTS;
+#endif
         if (same && stage==ROUND && loaded) {
             entry.done=1;
             memset(history,0,sizeof history);
             fprintf(stderr,"[NET] All players loaded at step %u\n",tick);
-        } else if (same && (stage==SETTINGS || stage==LOBBY || stage==ROUND)) {
+        } else if (same && (stage==SETTINGS || stage==LOBBY || stage==ROUND || stage==RESULTS)) {
             if (!entry.shared)
                 fprintf(stderr,"[NET] Shared menu %d at step %u\n",stage,tick);
             entry.shared=1;
@@ -1437,14 +1471,17 @@ static void party_entry(XBOX_GAMEPAD local)
             memset(entry.replay,0,sizeof entry.replay);
             XBOX_GAMEPAD empty={0};
             for (unsigned i=0;i<roster.count;i++) {
+                if (stage==RESULTS && i!=leader) continue;
                 if (i && stage==SETTINGS) continue;
                 if (preview && !i) continue;
-                memcpy(&entry.replay[i],r->input[i].pad,sizeof local);
-                if (memcmp(&entry.replay[i],&empty,sizeof local)) entry.pulse=7;
+                XBOX_GAMEPAD *dest=&entry.replay[stage==RESULTS ? 0 : i];
+                memcpy(dest,r->input[i].pad,sizeof local);
+                if (memcmp(dest,&empty,sizeof local)) entry.pulse=7;
             }
         }
         entry.pending=0;
     }
+    if (stage==RESULTS) scoreboard();
     count=used=0;
     AcquireSRWLockExclusive(&lock);
     memset(pads,0,sizeof pads);
@@ -1466,6 +1503,33 @@ static void party_entry(XBOX_GAMEPAD local)
     ReleaseSRWLockExclusive(&lock);
 }
 
+/* Replay a persistent disagreement only. An ordinary swap should
+ * finish natively before we attempt to repair its third-person model. */
+uint32_t netplay_remote_weapon(unsigned i,uint32_t held)
+{
+    if (!netplay_active || !flow.active || !async_match || stage!=ROUND ||
+        netplay_transition || i>=roster.count || (!simulation && i==slot) ||
+        !(connected_mask&(1u<<i)) || (pending_death&(1u<<i)) ||
+        GetTickCount()-flow.last>250) return 0;
+    const PartyControl *q=&flow.rx.input[i];
+    if (q->screen!=ROUND || q->count!=roster.count || !q->equipped ||
+        q->movement_life!=deaths[i]+1 || q->equipped==held) {
+        flow.loadout[i].since=0;
+        return 0;
+    }
+    if (flow.loadout[i].definition!=q->equipped || flow.loadout[i].life!=q->movement_life ||
+        !flow.loadout[i].since) {
+        flow.loadout[i].definition=q->equipped;
+        flow.loadout[i].life=q->movement_life;
+        flow.loadout[i].since=flow.acked;
+        return 0;
+    }
+    if (flow.acked-flow.loadout[i].since<3 ||
+        (flow.loadout[i].attempt && flow.acked-flow.loadout[i].attempt<15)) return 0;
+    flow.loadout[i].attempt=flow.acked;
+    return q->equipped;
+}
+
 static PartyInput party_sample(XBOX_GAMEPAD local)
 {
     PartyInput out={0};
@@ -1474,6 +1538,9 @@ static PartyInput party_sample(XBOX_GAMEPAD local)
     if (flow.active && stage==ROUND && !authoritative()) {
         for (unsigned j=0;j<LAN_LAUNCH_BATCH && flow.sent_launches!=flow.launched;j++)
             out.control.launches[j]=flow.launches[flow.sent_launches++%128];
+        if (count==roster.count && prediction[slot].spawned && !(pending_death&(1u<<slot)) &&
+            *players[slot].health>0)
+            out.control.movement_life=deaths[slot]+1;
         LanDelivery event;
         /* A burst after a stall can span packets. Send the launch records
          * before asking the receiver to consume any of them. */
@@ -1500,6 +1567,11 @@ static PartyInput party_sample(XBOX_GAMEPAD local)
         PartyActor a={{p.xyz[0],p.xyz[1],p.xyz[2],*p.pitch,*p.yaw},
                       *p.health,*p.maximum,p.ammo ? *p.ammo : 0,p.weapon};
         out.world.actors[i]=a;
+        if (i==slot && !simulation && flow.active && stage==ROUND && a.health>0 &&
+            (authoritative() || out.control.movement_life)) {
+            out.control.movement_life=deaths[i]+1;
+            out.control.equipped=p.equipped;
+        }
         if (i==slot) { out.control.pitch=a.pose[3]; out.control.yaw=a.pose[4]; }
     }
     return out;
@@ -1584,6 +1656,7 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
         if (a.health<0) a.health=0;
         if (all.deaths[i]>deaths[i]) {
             deaths[i]=all.deaths[i];
+            memset(&prediction[i],0,sizeof prediction[i]);
             char message[48];
             snprintf(message,sizeof message,"%.15s was killed",roster.names[i]);
             if (!netplay_match_scores.valid) notice(message);
@@ -1607,25 +1680,11 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
             }
             reset |= gap>=1.f || consecutive<=2;
         }
-        /* Ordinary remote poses are presented once per local frame
-         * below. Spawns, death, damage and ammunition stay immediate. */
-        if (!flow.active || reset || (local && then && GetTickCount()-then<=1800)) {
-            DWORD now=GetTickCount();
-            float previous[3]={p.xyz[0],p.xyz[1],p.xyz[2]};
-            int changed=lan_live_pose(&prediction[i],p.xyz,a.pose,now,then,local,
-                                       reset,flow.active,alive);
-            if (flow.active && !reset && changed) {
-                if (changed==2) ++flow.warps;
-                else {
-                    if (local) flow.corrections++;
-                    float *d=prediction[i].pending;
-                    float correction=sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
-                    if (correction>flow.max_correction) flow.max_correction=correction;
-                }
-            }
-            if (local && flow.active && changed==2 && !reset)
-                fprintf(stderr,"[NET] Local position reset step %u ack %u age %lu ms gap %.2f m\n",
-                        step,ack,(unsigned long)(now-then),sqrtf(lan_distance2(previous,a.pose)));
+        /* An owner adopts its native spawn once. Later world snapshots
+         * describe the past and must never steer its living controller. */
+        if (!flow.active || reset) {
+            int changed=lan_live_pose(&prediction[i],p.xyz,a.pose,GetTickCount(),then,
+                                       local,reset,flow.active,alive);
             if (alive && (!local || changed==2)) { *p.pitch=a.pose[3]; *p.yaw=a.pose[4]; }
         }
         if (*p.health>0 && a.health>0 && a.health<=100) *p.health=a.health;
@@ -1682,12 +1741,6 @@ static void stream_frame(XBOX_GAMEPAD local)
 {
     DWORD now=GetTickCount();
     int moving=local.sThumbLX || local.sThumbLY;
-    if (stage==ROUND && !authoritative() && count==roster.count)
-        lan_moving(&prediction[slot],moving,now);
-    if (stage==ROUND && !authoritative() && count==roster.count)
-        for (unsigned i=0;i<count;i++)
-            if (*players[i].health>0 && !(pending_death&(1u<<i)))
-                lan_smooth(&prediction[i],players[i].xyz,now);
     DWORD last_reply=flow.last;
     uint32_t applied=flow.acked; /* input used by the frame just simulated */
     ++flow.frames;
@@ -1756,7 +1809,7 @@ static void stream_frame(XBOX_GAMEPAD local)
         }
         for (unsigned i=0;i<roster.count;i++) {
             PartyActor *actor=&flow.rx.world.actors[i];
-            if (i==slot || flow.rx.world_screen!=ROUND || flow.rx.world_count!=roster.count ||
+            if ((!simulation && i==slot) || flow.rx.world_screen!=ROUND || flow.rx.world_count!=roster.count ||
                 !(flow.rx.connected&(1u<<i)) || !(actor->health>0)) {
                 flow.tracks[i].count=0;
                 continue;
@@ -1780,38 +1833,53 @@ static void stream_frame(XBOX_GAMEPAD local)
         apply_party_step(flow.rx,flow.acked,flow.sent[flow.acked%STAMPS]);
         if (!netplay_active) return;
         memset(flow.remote,0,sizeof flow.remote);
-        flow.target_valid=0;
+        flow.owned=flow.rx.owned;
         for (unsigned i=0;i<roster.count;i++) {
             PartyControl *q=&flow.rx.input[i];
             if (!(connected_mask&(1u<<i)) || q->screen!=ROUND) continue;
-            /* Movement is state. A burst replaces the target, while
-             * presses above are consumed in order even on skipped steps. */
-            if (q->count==roster.count) {
-                memcpy(flow.target[i],flow.rx.feet[i],sizeof flow.target[i]);
-                flow.target_valid|=1u<<i;
-            }
             memcpy(&flow.remote[i],q->pad,sizeof local);
             flow.remote[i].wButtons&=~16;
         }
     }
     if (now-flow.last>10000) goto lost;
-    if (!authoritative() && stage==ROUND && async_match && count==roster.count) {
+    if (stage==ROUND && async_match && count==roster.count) {
         uint32_t clock_ms=enet_time_get();
         for (unsigned i=0;i<count;i++) {
             float target[5];
             Player p=players[i];
-            if (i==slot || !prediction[i].spawned || prediction[i].teleported ||
+            if ((!simulation && i==slot) || (authoritative() && !(flow.owned&(1u<<i))) ||
+                (!authoritative() && !prediction[i].spawned) || prediction[i].teleported ||
                 !(*p.health>0) || (pending_death&(1u<<i)) ||
                 !lan_track_render(&flow.tracks[i],clock_ms,now-flow.last,target)) continue;
-            int changed=lan_live_pose(&prediction[i],p.xyz,target,now,0,0,0,1,1);
-            if (changed==2) ++flow.warps;
-            if (changed==1) {
-                float *d=prediction[i].pending;
-                float length=sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
-                if (length>flow.max_correction) flow.max_correction=length;
+            /* The timeline already interpolates. Keep native animation
+             * input but discard duplicate movement from the remote pad. */
+            float gap=0;
+            for (int k=0;k<3;k++) {
+                float d=target[k]-p.xyz[k];
+                gap+=d*d;
+                p.xyz[k]=target[k];
             }
+            if (gap>.36f) {
+                prediction[i].teleported=1;
+                ++flow.warps;
+            }
+            if (sqrtf(gap)>flow.max_correction) flow.max_correction=sqrtf(gap);
+            if (authoritative()) continue; /* aim comes directly from the pad sample */
             *p.pitch=target[3];
             *p.yaw=target[4];
+        }
+    }
+    /* A death can be confirmed before the local actor enters its death
+     * animation. Drop held levels AND any queued burst edges at that point,
+     * so the guest receives a release even if the trigger stays down. */
+    unsigned quiet=pending_death;
+    if (stage==ROUND && count==roster.count) {
+        for (unsigned i=0;i<count;i++) {
+            if (players[i].health && *players[i].health<=0) quiet|=1u<<i;
+        }
+        if (!simulation && (quiet&(1u<<slot))) {
+            local.bAnalogButtons[7]=flow.buttons.bAnalogButtons[7]=0;
+            memset(&flow.send_fire,0,sizeof flow.send_fire);
         }
     }
     if (stage==ROUND) {
@@ -1868,7 +1936,6 @@ static void stream_frame(XBOX_GAMEPAD local)
             }
             flow.tx.control.stamp=applied;
             flow.sent[tick%STAMPS]=now;
-            if (!simulation && slot<count) lan_record(&prediction[slot],now,players[slot].xyz);
             flow.remaining=sizeof flow.tx;
             if (!stream_flush()) goto lost;
             /* A missed deadline must not cause a burst of historical inputs. */
@@ -1883,16 +1950,15 @@ static void stream_frame(XBOX_GAMEPAD local)
         if (flow.gap_max>gap) gap=flow.gap_max;
         fprintf(stderr,"[NET] Local frame %u step %u pending %u reply %lu ms, ping %lu ms, max gap %lu ms\n",
                 flow.frames,tick,tick-flow.acked,(unsigned long)reply_ms,(unsigned long)ping_ms,(unsigned long)gap);
-        fprintf(stderr,"[NET] Movement max burst %u packets, local corrections %u, correction %.3f m, warps %u\n",
-                flow.burst_max,flow.corrections,flow.max_correction,flow.warps);
-        flow.burst_max=flow.corrections=flow.warps=0;
+        fprintf(stderr,"[NET] Movement max burst %u packets, owner mask %x, remote gap %.3f m, remote resets %u\n",
+                flow.burst_max,flow.owned,flow.max_correction,flow.warps);
+        flow.burst_max=flow.warps=0;
         flow.max_correction=0;
         flow.gap_max=0;
     }
     /* Projectile callbacks can run midway through the actor walk. Use
      * one complete frame for both endpoints, never a partial table. */
     if (authoritative()) flow.latest=shot_view(flow.latest.step);
-    unsigned tracked=count;
     used=count=0;
     scoreboard();
     AcquireSRWLockExclusive(&lock);
@@ -1909,17 +1975,18 @@ static void stream_frame(XBOX_GAMEPAD local)
                     pad->sThumbRX=pad->sThumbRY=0;
                 if (now-flow.last>80) {
                     pad->sThumbLX=pad->sThumbLY=0;
-                } else if (authoritative() && tracked==roster.count && (flow.target_valid&(1u<<i)) &&
-                           players[i].xyz && players[i].health && *players[i].health>0) {
-                    lan_guide(&pad->sThumbLX,&pad->sThumbLY,players[i].xyz,
-                              flow.target[i],*players[i].yaw);
                 }
                 merge_buttons(&pads[i].Gamepad,&taps[i]);
             } else {
                 memset(&flow.fire[i],0,sizeof flow.fire[i]);
             }
-            pads[i].Gamepad.bAnalogButtons[7]=(!simulation && i==slot)
-                ? lan_trigger_read(&flow.fire[i],now,20) : lan_remote_fire(&flow.fire[i],now);
+            if ((quiet&(1u<<i)) || ((simulation || i!=slot) && now-flow.last>=250)) {
+                memset(&flow.fire[i],0,sizeof flow.fire[i]);
+                flow.remote[i].bAnalogButtons[7]=pads[i].Gamepad.bAnalogButtons[7]=0;
+            } else {
+                pads[i].Gamepad.bAnalogButtons[7]=(!simulation && i==slot)
+                    ? lan_trigger_read(&flow.fire[i],now,20) : lan_remote_fire(&flow.fire[i],now);
+            }
             pads[i].Gamepad.wButtons&=~16;
         }
         pads[i].dwPacketNumber=flow.frames;
@@ -1940,9 +2007,6 @@ lost:
     detach("Gameplay connection lost");
 }
 
-#ifdef LAN_TEST_LOOPBACK
-int test_shared_results;
-#endif
 static void party_frame(XBOX_GAMEPAD local)
 {
     PartyInput out=party_sample(local);
@@ -1986,7 +2050,7 @@ void netplay_frame(void)
     char out[PACKET] = {'M','E','A',LAN_VERSION}, in[PACKET]={0};
     if (InterlockedExchange(&leave_requested,0)) { detach("Left session"); return; }
     if (party && !entry.done && !entry.pending &&
-        ((stage==ROUND && !entry.frames) || stage==RESULTS || stage==PAUSE))
+        ((stage==ROUND && !entry.frames) || (stage==RESULTS && getenv("MOHEA_LOCKSTEP")) || stage==PAUSE))
         entry.done=1;
     if (flow.active && stage!=ROUND && flow.acked==tick) {
         if (!stream_mode(0)) { detach("Socket mode failed"); return; }
@@ -2044,7 +2108,12 @@ void netplay_frame(void)
             if (phase<20) local.Gamepad.bAnalogButtons[0]=255;
         }
     }
-    if (flow.active) { stream_frame(local.Gamepad); return; }
+    if (flow.active) {
+        /* Retain taps while the last in-flight gameplay packets drain. */
+        if (stage==RESULTS && !entry.done) queue_menu_press(raw);
+        stream_frame(local.Gamepad);
+        return;
+    }
     if (party && !entry.done) {
         /* The entry FIFO creates its own USB pulses. Gameplay's three-frame
          * hold would merge two taps separated by a short release. */

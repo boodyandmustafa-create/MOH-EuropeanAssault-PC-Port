@@ -40,8 +40,10 @@ typedef struct {
     LanShotView view;
     uint32_t launches[LAN_LAUNCH_BATCH];
     LanImpact hits[2];
+    uint32_t equipped; /* held inventory definition, independent of ballistics */
+    uint32_t movement_life; /* deaths + 1 after accepting a live spawn */
 } PartyControl;
-_Static_assert(sizeof(PartyControl)==172,"party input wire layout");
+_Static_assert(sizeof(PartyControl)==180,"party input wire layout");
 
 typedef struct {
     uint32_t captured_ms;
@@ -68,9 +70,7 @@ typedef struct {
 
 typedef struct {
     PartyControl input[PARTY_MAX];
-    /* Each seat can supply only its own movement hint. Authoritative
-     * actors, health and damage still come from world. */
-    float feet[PARTY_MAX][3];
+    uint32_t owned; /* bits for validated owner positions in world */
     PartyWorld world;
     uint32_t deaths[PARTY_MAX];
     unsigned char connected,leader,elapsed,world_screen,world_count;

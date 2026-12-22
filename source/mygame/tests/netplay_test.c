@@ -48,9 +48,15 @@ static XBOX_GAMEPAD sample(unsigned p)
     return pad;
 }
 
+static int result_press;
 DWORD xbox_InputPollLocal(DWORD port, XBOX_INPUT_STATE *state)
 {
     if (port) abort();
+    if (result_press) {
+        memset(state,0,sizeof *state);
+        if (!player && result_press==1) state->Gamepad.bAnalogButtons[getenv("TEST_STREAM_DROP")?2:0]=255;
+        return ERROR_SUCCESS;
+    }
     state->Gamepad = sample(player);
     if (getenv("TEST_PARTY") && !getenv("TEST_ENTRY") &&
         ((frame>=18 && frame<=21) || frame==25)) state->Gamepad.wButtons|=32;
@@ -115,7 +121,7 @@ int main(void)
             netplay_screen("mp_rounddescription");
             if (netplay_render_view()!=player+5) return 92;
             DWORD started=GetTickCount();
-            unsigned updates=0, last=0, angles=0, local_sight=0, hits=0;
+            unsigned updates=0, last=0, angles=0, local_sight=0, hits=0, saw_shotgun=0;
             float hp[4]={100,100,100,100},max=100,xyz[4][5]={{0}};
 #ifdef LAN_BENCH_JITTER
             const unsigned duration=22500,interval=16;
@@ -128,15 +134,29 @@ int main(void)
 #endif
                 /* A native mouse turn changes only the local camera, not
                  * the stick. Make every seat face a different direction. */
+                /* Move only on the owner, then stop. No remote pad simulation
+                 * advances the other three copies in this test. */
+                float owned=frame>60 ? (frame<110 ? (frame-60)*.04f : 2.f) : 0;
+                if (player==1) xyz[1][0]=owned;
                 xyz[player][3]=.125f*player;
                 xyz[player][4]=.75f*player;
                 for (int i=0;i<4;i++) {
                     netplay_track(xyz[i],xyz[i]+3,xyz[i]+4);
                     netplay_stats(&hp[i],&max,NULL,player==0 ? 987 : 123);
+                    extern void netplay_equipped(uint32_t);
+                    netplay_equipped(player==1 && i==1 && frame>=65 ? 0x3d07d75c : 0);
                 }
                 DWORD before=GetTickCount();
                 netplay_frame();
                 if (!xbox_network_input || netplay_view!=player+1 || netplay_elapsed) return 40;
+                for (unsigned i=0;i<4;i++) netplay_take_teleport(i,xyz[i]);
+                extern uint32_t netplay_remote_weapon(unsigned,uint32_t);
+                if (netplay_remote_weapon(player,0xd8f8c567)) return 111;
+                if (netplay_remote_weapon(1,0xd8f8c567)==0x3d07d75c) {
+                    if (netplay_remote_weapon(1,0xd8f8c567)) return 112;
+                    saw_shotgun=1;
+                }
+                if (player==1 && frame>60 && xyz[1][0]!=owned && !getenv("TEST_STREAM_DROP")) return 109;
                 if (GetTickCount()-before>200 && !getenv("TEST_STREAM_DROP")) return 41;
                 /* All four simulations see the same three impacts. Only
                  * the owner reports them, including a burst across packets. */
@@ -184,21 +204,47 @@ int main(void)
                 Sleep(interval);
             }
             if (!player && !getenv("TEST_STREAM_DROP") && hits!=3) return 108;
+            if (!getenv("TEST_STREAM_DROP") && xyz[1][0]!=2.f) return 110;
             if (updates<18 || frame<90) return 45;
             if (!player && angles!=14 && !getenv("TEST_STREAM_DROP")) return 97;
             if (!local_sight && !getenv("TEST_STREAM_DROP")) return 99;
+            if (player!=1 && !saw_shotgun && !getenv("TEST_STREAM_DROP")) return 113;
             /* A client may clear its view on the first outstanding reply.
              * Keep servicing the stream until every seat has drained it
              * and exchanged a results packet before any test process exits. */
             extern int test_shared_results;
             netplay_screen("mp_stats");
-            for (int j=0;j<150;j++) {
+            if (player==3) Sleep(400);
+            int delivered=0;
+            for (int j=0;j<300;j++) {
+                result_press=j+1;
+                DWORD before=GetTickCount();
                 netplay_frame();
-                if (!xbox_network_input) return 46;
-                if (test_shared_results) break;
+                if (GetTickCount()-before>200) return 114;
+                if (!xbox_network_input || xbox_network_input(0,&result)) return 46;
+                if (result.Gamepad.bAnalogButtons[getenv("TEST_STREAM_DROP")?2:0]) {
+                    delivered=1;
+                    break;
+                }
                 Sleep(5);
             }
-            if (netplay_view || !test_shared_results) return 47;
+            if (netplay_view || !test_shared_results || !delivered) return 47;
+            /* Continue visits setup. Play Again can load the map directly. */
+            if (!getenv("TEST_STREAM_DROP")) {
+                netplay_screen("mp_creategame");
+                for (int j=0;j<20;j++) { netplay_frame(); Sleep(5); }
+            }
+            netplay_screen("mp_rounddescription");
+            for (int j=0;j<300 && !netplay_view;j++) {
+                for (int i=0;i<4;i++) {
+                    netplay_track(xyz[i],xyz[i]+3,xyz[i]+4);
+                    netplay_stats(&hp[i],&max,NULL,123);
+                }
+                netplay_frame();
+                if (!xbox_network_input) return 115;
+                Sleep(5);
+            }
+            if (netplay_view!=player+1) return 116;
             printf("Seat %u streamed %u local frames, %u remote updates\n",player+1,frame,updates);
             return 0;
         }

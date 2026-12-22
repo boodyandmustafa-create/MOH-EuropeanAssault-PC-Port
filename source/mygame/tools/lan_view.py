@@ -171,6 +171,10 @@ def install_presentation(gen):
         0x187F75: "\n    { extern int game_fire_pending(uint32_t,int); game_fire_pending(ecx,-1); }",
         0x187F6D: "\n    { extern int game_fire_pending(uint32_t,int); game_fire_pending(ecx,-1); }",
         0x189C9B: "\n    { extern int game_fire_pending(uint32_t,int); game_fire_pending(esi,-1); }",
+        # Both pool allocation branches converge with ECX pointing at
+        # the node and four saved registers below the caller's stack.
+        0x1B0C48: "\n    { extern void game_bind_gun_voice(uint32_t,uint32_t); game_bind_gun_voice(ecx+8,esp+16); }",
+        0x1B1272: "\n    { extern void game_check_gun_voice(uint32_t); game_check_gun_voice(ebp); }",
         0x1B0B00: "\n    { extern void game_listener_emitter(uint32_t); game_listener_emitter(esp); }",
         0x183C90: "\n    { extern void game_online_shot(uint32_t); game_online_shot(esp); }",
         0x136DA0: "\n    { extern void game_movie_begin(void); game_movie_begin(); }",

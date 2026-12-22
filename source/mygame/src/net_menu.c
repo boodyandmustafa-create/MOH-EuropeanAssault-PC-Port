@@ -664,6 +664,14 @@ int net_menu_command(const char *name)
             message=host_info;
         } else {
             InterlockedExchange(&editing,1);
+            const char *mode=dedicated && !lan_menu ? "Dedicated":"LAN";
+            char saved[64];
+            struct in_addr ip;
+            if (GetPrivateProfileStringA(mode,"LastAddress","",saved,sizeof saved,profile) &&
+                InetPtonA(AF_INET,saved,&ip)==1 && ip.s_addr) {
+                strcpy_s(address,sizeof address,saved);
+                manual=1;
+            }
             replace_address = 1;
             message = "Type the host IPv4 address";
         }
@@ -852,6 +860,7 @@ void net_menu_frame(void)
     if (screen>0 && !local_server && ((hosting && phase==LISTENING) || (!hosting && phase==IDLE)))
         discover();
     poll_lobby();
+    char typed[sizeof address]={0};
     AcquireSRWLockExclusive(&entry_lock);
     if (screen>0 && phase==IDLE) for (unsigned i=0;i<queued;i++) {
         if (editing==2) { edit_key(keys[i]); if (editing!=2) break; continue; }
@@ -897,8 +906,13 @@ void net_menu_frame(void)
             address[n]=keys[i];
             address[n+1]=0;
         }
+        strcpy_s(typed,sizeof typed,address);
     }
     SecureZeroMemory(keys,sizeof keys);
     queued=0;
     ReleaseSRWLockExclusive(&entry_lock);
+    struct in_addr ip;
+    if (typed[0] && InetPtonA(AF_INET,typed,&ip)==1 && ip.s_addr)
+        WritePrivateProfileStringA(dedicated && !lan_menu ? "Dedicated":"LAN",
+                                   "LastAddress",typed,profile);
 }

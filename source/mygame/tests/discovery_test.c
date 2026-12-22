@@ -91,6 +91,16 @@ int main(int argc,char **argv)
         puts(net_menu_value("LANStatus"));
         return 10;
     }
+    if (argc==2 && !strcmp(argv[1],"restore")) {
+        net_menu_command("LANOnline");
+        net_menu_command("LANDedicated");
+        net_menu_command("LANServerJoin");
+        net_menu_frame();
+        if (strcmp(net_menu_value("LANAddress"),"127.0.0.2")) return 29;
+        net_address_key('9');
+        net_menu_frame();
+        return strcmp(net_menu_value("LANAddress"),"9") ? 30 : 0;
+    }
     if (argc==2 && !strcmp(argv[1],"manual")) {
         net_menu_command("LANOnline");
         net_menu_command("LANDedicated");

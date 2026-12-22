@@ -219,6 +219,8 @@ void game_movie_begin(void) { movies++; }
 void game_movie_end(void) { movies--; }
 int game_movie_skip_pressed(void) { return movies; }
 static unsigned emitter_sp;
+void game_bind_gun_voice(uint32_t copy,uint32_t sp) { assert(copy==108 && sp==48); }
+void game_check_gun_voice(uint32_t copy) { assert(copy==108); }
 void game_listener_emitter(uint32_t sp) { emitter_sp=sp; }
 #define PUSH32(a,b) ((void)0)
 uint32_t lan_local_actor(uint32_t fallback) { return online ? 42 : fallback; }
@@ -256,6 +258,9 @@ int main(void) {
     assert(repeat(1));
     netplay_active=0;
     assert(repeat(1));
+    uint32_t ecx=100,ebp=108;
+loc_001B0C48: ;
+loc_001B1272: ;
 loc_001B0B00: ;
     assert(emitter_sp==esp);
 loc_00183C90: ;
@@ -457,6 +462,11 @@ static uint32_t mem[65536];
 #define MEM32(a) mem[(a)&65535]
 #define MEM8(a) MEM32(a)
 uint32_t lan_local_actor(uint32_t fallback) { return MEM32(0x3E8D08); }
+int netplay_active=1,netplay_view=1,netplay_seats=4;
+unsigned life[4]={1,1,1,1};
+unsigned netplay_voice_life(unsigned seat) { return life[seat]; }
+uint32_t game_online_actor(unsigned seat) { return MEM32(0x3E8D08+4*seat); }
+""" + patches[patches.index("/* The registration input"):patches.index("/* USA emitter registration.")] + """
 """ + function(patches,"static void online_step_position(") + "\n" + function(patches,"void game_listener_emitter(") + """
 int main(void) {
     MEM32(0x3E8D54)=4;
@@ -467,6 +477,10 @@ int main(void) {
         MEM32(0x3E8D08+4*i)=actor;
         MEM32(actor+0x1CC)=soldier;
         MEM32(soldier+0x1128)=actor+0x600;
+        MEMF(actor+0x3b0)=100;
+        MEM32(0x1c)=0x14321D;
+        MEM32(0x28)=actor+0x600;
+        game_bind_gun_voice(0x600+256*i,0);
         unsigned sites[]={0x14321D,0x149F83,0x1437BB,0x1437BB,0x143540};
         unsigned owners[]={actor+0x600,soldier,actor,0,actor};
         for (int k=0;k<5;k++) {
@@ -506,6 +520,33 @@ int main(void) {
             }
         }
     }
+    /* No native stop for 1200 frames. Death cuts only one owner's sound. */
+    for (int frame=0;frame<1200;frame++)
+        for (unsigned i=0;i<4;i++) game_check_gun_voice(0x600+256*i);
+    assert(gun_voice_count==4);
+    MEMF(game_online_actor(1)+0x3b0)=0;
+    for (unsigned i=0;i<4;i++) {
+        game_check_gun_voice(0x600+256*i);
+        assert(MEM8(0x644+256*i)==(i==1));
+    }
+    MEM32(0x1c)=0x1437BB;
+    game_bind_gun_voice(0x600,0);
+    life[0]=0;
+    game_check_gun_voice(0x600);
+    assert(!MEM8(0x644)); /* pool reused for footsteps */
+    life[2]++;
+    game_check_gun_voice(0x800);
+    assert(MEM8(0x844));
+    MEM32(0x1c)=0x14321D;
+    MEM32(0x28)=game_online_actor(2)+0x600;
+    MEM8(0x844)=0;
+    game_bind_gun_voice(0x800,0);
+    game_check_gun_voice(0x800);
+    assert(!MEM8(0x844)); /* new life */
+    MEM32(MEM32(game_online_actor(3)+0x1cc)+0x1128)=0;
+    game_check_gun_voice(0x900);
+    assert(MEM8(0x944));
+
 }
 """)
     subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)

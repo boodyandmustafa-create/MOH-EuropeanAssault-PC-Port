@@ -9,6 +9,7 @@
 #include <string.h>
 #include "net_protocol.h"
 #include "lan_party.h"
+#include "lan_owner.h"
 
 static volatile LONG kick,quit,report;
 static void report_seats(const PartyRoster *roster, const SOCKET *seats)
@@ -251,11 +252,13 @@ int main(int argc,char **argv)
             roster.seat=(unsigned char)i;
             if (!party_io(seats[i],&roster,sizeof roster,1)) drop(seats,i);
         }
+        LanOwner owners[PARTY_MAX]={0};
         uint32_t deaths[PARTY_MAX]={0};
         unsigned alive=0;
         ULONGLONG previous=GetTickCount64()*60/1000;
         for (uint32_t tick=1;!quit;tick++) {
             PartyStep frame={0};
+            float reported[PARTY_MAX][3]={0};
             int connected=0;
             report_seats(&roster,seats);
             int k=InterlockedExchange(&kick,0);
@@ -279,7 +282,7 @@ int main(int argc,char **argv)
                 }
                 frame.input[i]=*input;
                 if (input->count==count && input->screen==4)
-                    memcpy(frame.feet[i],packet.world.actors[i].pose,sizeof frame.feet[i]);
+                    memcpy(reported[i],packet.world.actors[i].pose,sizeof reported[i]);
                 if (!connected++) {
                     frame.leader=(unsigned char)i;
                     if (!simulation) frame.world=packet.world;
@@ -312,8 +315,11 @@ int main(int argc,char **argv)
             frame.elapsed=(unsigned char)(elapsed>6 ? 6 : elapsed ? elapsed : 1);
             /* Keep the round totals across leader changes. Partial actor
              * lists during loading/respawn have no stable seat mapping. */
-            if (frame.world_screen==2 || frame.world_screen==3) {
+            /* Play Again can go straight from results to loading, skipping
+             * both setup screens. Start the next life sequence cleanly. */
+            if (frame.world_screen==2 || frame.world_screen==3 || frame.world_screen==5) {
                 memset(deaths,0,sizeof deaths);
+                memset(owners,0,sizeof owners);
                 alive=0;
             } else if (frame.world_screen==4 && frame.world_count==count) {
                 for (int i=0;i<count;i++) {
@@ -322,6 +328,22 @@ int main(int argc,char **argv)
                     unsigned bit=1u<<i;
                     if (health>0) alive|=bit;
                     else if (alive&bit) { alive&=~bit; deaths[i]++; }
+                    LanOwner *owner=&owners[i];
+                    PartyControl *q=&frame.input[i];
+                    if (!(alive&bit) || !(frame.connected&bit) || (!simulation && i==frame.leader)) {
+                        owner->active=0;
+                        continue;
+                    }
+                    float *pose=frame.world.actors[i].pose;
+                    uint32_t now=GetTickCount();
+                    if (!owner->active || owner->life!=deaths[i])
+                        lan_anchor(owner,pose,deaths[i],now);
+                    if (q->screen!=4 || q->count!=count || !q->movement_life) continue;
+                    lan_owner_move(owner,reported[i],q->movement_life-1,now);
+                    if (owner->accepted) {
+                        memcpy(pose,owner->feet,sizeof owner->feet);
+                        frame.owned|=bit;
+                    }
                 }
             }
             memcpy(frame.deaths,deaths,sizeof deaths);

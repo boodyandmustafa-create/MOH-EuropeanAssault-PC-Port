@@ -1,4 +1,5 @@
 #include "lan_motion.h"
+#include "lan_owner.h"
 #include "lan_impact.h"
 #include <assert.h>
 #include <stdio.h>
@@ -162,7 +163,7 @@ static void test_observer(void)
     float prev=out[0];
     for (int j=0;j<6;j++) {
         assert(lan_track_render(&t,350+16*j,16*j,out));
-        assert(out[0]>=prev && out[0]<=pose[0]);
+        assert(out[0]>=prev && out[0]<=pose[0] && out[0]-prev<=.251f);
         prev=out[0];
     }
     assert(!lan_track_render(&t,431,81,out));
@@ -179,37 +180,27 @@ static void test_observer(void)
 int main(void)
 {
     test_observer();
-    /* Hints can steer a moving remote pad, never move an idle one,
-     * exceed the received strength or switch to a different floor. */
-    float feet[3]={0},hint[3]={.45f,0,0};
-    int16_t x=0,y=30000;
-    lan_guide(&x,&y,feet,hint,0);
-    assert(x>0 && y>0 && hypotf(x,y)<=30000.f);
-    x=y=0;
-    lan_guide(&x,&y,feet,hint,0);
-    assert(!x && !y);
-    y=30000;
-    hint[2]=1;
-    lan_guide(&x,&y,feet,hint,0);
-    assert(!x && y==30000);
-    hint[2]=0;
-    hint[0]=NAN;
-    lan_guide(&x,&y,feet,hint,0);
-    assert(!x && y==30000);
-    hint[0]=3;
-    lan_guide(&x,&y,feet,hint,0);
-    assert(!x && y==30000);
-    /* Same hint under a quarter turn must still steer in world space.
-     * The server must not amplify analogue movement or follow spoofed
-     * coordinates across the map, even on a diagonal. */
-    x=0; y=30000;
-    hint[0]=0; hint[1]=.6f;
-    lan_guide(&x,&y,feet,hint,1.5707963f);
-    assert(x>0 && y>0 && hypotf(x,y)<=30000.f);
-    x=30000; y=30000;
-    hint[1]=100.f;
-    lan_guide(&x,&y,feet,hint,0);
-    assert(x==30000 && y==30000);
+    LanOwner owner={0};
+    float anchor[3]={0},feet[3]={0};
+    assert(!lan_owner_move(&owner,feet,1,0));
+    lan_anchor(&owner,anchor,1,0);
+    for (int i=1;i<=50;i++) {
+        feet[0]=i*.2f;
+        assert(lan_owner_move(&owner,feet,1,33*i));
+    }
+    feet[0]=100;
+    assert(!lan_owner_move(&owner,feet,1,1660));
+    feet[0]=NAN;
+    assert(!lan_owner_move(&owner,feet,1,1660));
+    assert(owner.feet[0]==10);
+    lan_anchor(&owner,anchor,2,2000);
+    feet[0]=1;
+    assert(!lan_owner_move(&owner,feet,1,2000)); /* previous life */
+    assert(lan_owner_move(&owner,feet,2,2000));
+    feet[0]=4;
+    assert(!lan_owner_move(&owner,feet,2,2000)); /* same burst shares credit */
+    assert(lan_owner_move(&owner,feet,2,2300));
+    memset(feet,0,sizeof feet);
     /* Whole command bursts must not force a series of backwards
      * corrections when only one delayed turn was out of alignment. */
     LanMotion walk={.spawned=1,.moving=1};
