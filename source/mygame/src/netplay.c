@@ -66,7 +66,8 @@ static struct {
     LanHistory poses;
     LanShotView latest;
     int sent_moving, was_moving;
-    unsigned travel_ticks;
+    unsigned travel_ticks,burst_max,queue_max,warps;
+    float max_correction;
     LanDrive drive[PARTY_MAX];
     unsigned char direct_serial, direct_down;
     LanPacing pacing;
@@ -124,8 +125,8 @@ void netplay_order(volatile float *host_xyz, volatile float *join_xyz)
 
 void netplay_order_four(volatile float **xyz)
 {
-    if (count!=4) return;
-    for (unsigned i=0;i<4;i++) for (unsigned j=i;j<4;j++)
+    if (count<3 || count>4) return;
+    for (unsigned i=0;i<count;i++) for (unsigned j=i;j<count;j++)
         if (players[j].xyz==xyz[i]) {
             Player temp=players[i]; players[i]=players[j]; players[j]=temp;
             break;
@@ -232,7 +233,7 @@ int netplay_render_view(void)
     if (leaving) return exit_view;
     if (!netplay_active || netplay_player < 1 || netplay_player > netplay_seats)
         return 0;
-    return netplay_player + (netplay_seats == 4 ? 4 : 0);
+    return netplay_player + (netplay_seats >= 3 ? 4 : 0);
 }
 static unsigned age, ready, previous, confirm, consecutive, quiet, cancel_mask;
 static DWORD ping_ms, last_rx, last_ping, reply_ms;
@@ -458,11 +459,11 @@ const char *netplay_label(const char *key)
             snprintf(status,sizeof status,"Match begins in %u   /   Back to cancel",(countdown+59)/60);
             return status;
         }
-        if (netplay_seats==4) {
+        if (netplay_seats>=3) {
             unsigned n=0;
-            for (int i=0;i<4;i++) n+=(ready>>i)&1;
-            snprintf(status,sizeof status,"%u / 4 ready   /   %s",n,
-                n==4 ? (slot ? "Waiting for host" : "Confirm to start") :
+            for (int i=0;i<netplay_seats;i++) n+=(ready>>i)&1;
+            snprintf(status,sizeof status,"%u / %d ready   /   %s",n,netplay_seats,
+                n==(unsigned)netplay_seats ? (slot ? "Waiting for host" : "Confirm to start") :
                 (ready & (1u<<slot)) ? "Back to change" : "Confirm when ready");
             return status;
         }
@@ -578,7 +579,7 @@ void netplay_screen(const char *name)
 static void lobby_preference(XBOX_GAMEPAD *pad)
 {
     if (stage!=LOBBY || age<40 || (ready&(1u<<slot)) || start_match) return;
-    const char *key=netplay_seats==4 ? "Selection4" : "Selection2";
+    const char *key=netplay_seats==4 ? "Selection4" : netplay_seats==3 ? "Selection3" : "Selection2";
     unsigned dir=pad->wButtons&15;
     if (InterlockedExchange(&recall_key,0) && !selection_len) {
         GetPrivateProfileStringA("Player",key,"",recall,sizeof recall,".\\online.ini");
@@ -611,11 +612,11 @@ static void lobby_input(void)
     XBOX_GAMEPAD *a=&pads[0].Gamepad, *b=&pads[1].Gamepad;
     if (stage==SEATS) {
         /* Join and confirm using the game's existing player setup callbacks. */
-        if (netplay_seats==4) {
+        if (netplay_seats>=3) {
             memset(pads,0,sizeof pads);
             /* Register every seat before anyone can trigger AreAllPlayersReady. */
             if (age>=90 && age<540 && age%30<8)
-                pads[(1+(age-90)/30)%4].Gamepad.bAnalogButtons[0]=255;
+                pads[(1+(age-90)/30)%netplay_seats].Gamepad.bAnalogButtons[0]=255;
             return;
         }
         if (age<460) {
@@ -1098,7 +1099,7 @@ void netplay_attach(SOCKET connected, int host)
 
 int netplay_attach_party(SOCKET connected,const PartyRoster *members)
 {
-    if ((members->count!=2 && members->count!=4) || members->seat>=members->count) return 0;
+    if ((members->count<2 || members->count>PARTY_MAX) || members->seat>=members->count) return 0;
     roster=*members;
     for (unsigned i=0;i<roster.count;i++) roster.names[i][15]=0;
     slot=roster.seat;
@@ -1173,7 +1174,7 @@ void netplay_start(void)
         if (!party_auth(peer,0,local_name,password,remote_name)) fail("server admission");
         SecureZeroMemory(secret,sizeof secret);
         fprintf(stderr,"[NET] Waiting for seats on %s\n",remote_name);
-        if (!party_io(peer,&roster,sizeof roster,0) || (roster.count!=2 && roster.count!=4) ||
+        if (!party_io(peer,&roster,sizeof roster,0) || (roster.count<2 || roster.count>PARTY_MAX) ||
             roster.seat>=roster.count) fail("invalid roster");
         for (unsigned i=0;i<roster.count;i++) roster.names[i][15]=0;
         slot=roster.seat;
@@ -1183,7 +1184,7 @@ void netplay_start(void)
     const char *windowed = getenv("MOHEA_WINDOWED");
     _putenv(simulation || (windowed && *windowed == '1') ? "RECOMP_FULLSCREEN=0" : "RECOMP_FULLSCREEN=1");
     _putenv("RECOMP_SPLIT_PADS=1");
-    _putenv(netplay_seats==4 ? "RECOMP_USB_PADS=4" : "RECOMP_USB_PADS=2");
+    _putenv(netplay_seats>=3 ? "RECOMP_USB_PADS=4" : "RECOMP_USB_PADS=2");
     _putenv("RECOMP_KEYBOARD=1");
     _putenv("RECOMP_MKB=1");
     _putenv("RECOMP_SKIP_MOVIES=1");
@@ -1524,6 +1525,12 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
         }
         if (!isfinite(a.health) || fabsf(a.health)>10000) { detach("Invalid health"); return 0; }
         if (a.health<0) a.health=0;
+        /* Do not spend any pre-death movement after a respawn, even if
+         * a burst skipped every snapshot of the dead actor. */
+        if (flow.active && (a.health<=0 || all.deaths[i]>deaths[i])) {
+            memset(&flow.drive[i],0,sizeof flow.drive[i]);
+            if (i==slot) flow.travel_ticks=flow.was_moving=0;
+        }
         if (all.deaths[i]>deaths[i]) {
             deaths[i]=all.deaths[i];
             char message[48];
@@ -1540,6 +1547,8 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
         int alive=a.health>0 && *p.health>0 && !(pending_death&(1u<<i));
         int reset=!alive || !prediction[i].spawned;
         uint32_t ack=host->stamp;
+        if (flow.active && !roster.simulation && host->motion.tag==LAN_MOVE_ACK)
+            ack=host->motion.step[i];
         DWORD then=flow.active && ack && step-ack<STAMPS ? flow.sent[ack%STAMPS] : 0;
         if (!flow.active) {
             float gap=0;
@@ -1554,6 +1563,14 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
             float previous[3]={p.xyz[0],p.xyz[1],p.xyz[2]};
             int changed=lan_live_pose(&prediction[i],p.xyz,a.pose,now,then,local,
                                        reset,flow.active,alive);
+            if (flow.active && !reset && changed) {
+                if (changed==2) ++flow.warps;
+                else {
+                    float *d=prediction[i].pending;
+                    float correction=sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+                    if (correction>flow.max_correction) flow.max_correction=correction;
+                }
+            }
             if (local && flow.active && changed==2 && !reset)
                 fprintf(stderr,"[NET] Local position reset step %u ack %u age %lu ms gap %.2f m\n",
                         step,ack,(unsigned long)(now-then),sqrtf(lan_distance2(previous,a.pose)));
@@ -1632,6 +1649,9 @@ static void stream_frame(XBOX_GAMEPAD local)
      * camera against a pose that predates its acknowledged input. */
     if (authoritative()) for (unsigned i=0;i<roster.count;i++)
         if (flow.drive[i].credit>2) applied=0;
+    uint32_t applied_seat[PARTY_MAX];
+    for (unsigned i=0;i<roster.count;i++)
+        applied_seat[i]=lan_drive_applied(&flow.drive[i],flow.acked);
     ++flow.frames;
     netplay_elapsed=0; /* use the local clock, never multiply by network delay */
     XBOX_GAMEPAD taps[PARTY_MAX]={0};
@@ -1674,7 +1694,8 @@ static void stream_frame(XBOX_GAMEPAD local)
                 lan_trigger_push(&flow.fire[i],p.bAnalogButtons[7]);
                 if ((q->timing&(LAN_TIMED|LAN_TAP))==(LAN_TIMED|LAN_TAP) &&
                     p.bAnalogButtons[7]>30) lan_trigger_push(&flow.fire[i],0);
-                lan_drive_receive(&flow.drive[i],p.sThumbLX,p.sThumbLY,q->timing);
+                lan_drive_receive(&flow.drive[i],p.sThumbLX,p.sThumbLY,q->timing,step);
+                if (flow.drive[i].credit>(int)flow.queue_max) flow.queue_max=flow.drive[i].credit;
             }
             merge_buttons(&taps[i],&p);
         }
@@ -1683,6 +1704,7 @@ static void stream_frame(XBOX_GAMEPAD local)
         if (action==1 || action==2) flow.action=action;
     }
     if (received) {
+        if (received>flow.burst_max) flow.burst_max=received;
         DWORD elapsed=now-flow.sent[flow.acked%STAMPS];
         if (now-last_reply>flow.gap_max) flow.gap_max=now-last_reply;
 #if defined(LAN_TEST_LOOPBACK) && defined(LAN_BENCH_JITTER)
@@ -1760,6 +1782,10 @@ static void stream_frame(XBOX_GAMEPAD local)
                 lan_trigger_read(&flow.send_fire,now,0);
             }
             flow.tx.control.stamp=applied;
+            if (authoritative() && !roster.simulation) {
+                flow.tx.control.motion.tag=LAN_MOVE_ACK;
+                for (unsigned i=0;i<roster.count;i++) flow.tx.control.motion.step[i]=applied_seat[i];
+            }
             flow.sent[tick%STAMPS]=now;
             if (!simulation && slot<count) lan_record(&prediction[slot],now,players[slot].xyz);
             flow.remaining=sizeof flow.tx;
@@ -1776,6 +1802,10 @@ static void stream_frame(XBOX_GAMEPAD local)
         if (flow.gap_max>gap) gap=flow.gap_max;
         fprintf(stderr,"[NET] Local frame %u step %u pending %u reply %lu ms, ping %lu ms, max gap %lu ms\n",
                 flow.frames,tick,tick-flow.acked,(unsigned long)reply_ms,(unsigned long)ping_ms,(unsigned long)gap);
+        fprintf(stderr,"[NET] Movement max burst %u packets, queue %u ticks, correction %.3f m, warps %u\n",
+                flow.burst_max,flow.queue_max,flow.max_correction,flow.warps);
+        flow.burst_max=flow.queue_max=flow.warps=0;
+        flow.max_correction=0;
         flow.gap_max=0;
     }
     /* Projectile callbacks can run midway through the actor walk. Use

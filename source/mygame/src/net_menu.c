@@ -9,7 +9,16 @@
 #include "lan_party.h"
 extern int netplay_attach_party(SOCKET,const PartyRoster *);
 static PartyRoster members;
-static int dedicated,local_server;
+static int dedicated,local_server,lan_menu;
+static LanLobby *lobby;
+static HANDLE lobby_handle;
+static void release_lobby(void)
+{
+    if (lobby) UnmapViewOfFile(lobby);
+    lobby=NULL;
+    if (lobby_handle) CloseHandle(lobby_handle);
+    lobby_handle=NULL;
+}
 static const char *section;
 static char host_info[64],server_password[128];
 static HANDLE ready_event,server_process;
@@ -40,12 +49,13 @@ static char server_name[16];
 static char draft[4][128],display_value[132];
 static const char profile[]=".\\online.ini";
 static const char config[]=".\\lan_server.ini";
-static const char *field_names[]={"Player name","Password","Server name","Players  (2 or 4)"};
+static const char *field_names[]={"Player name","Password","Server name","Players  (2 to 4)"};
 static char directory_host[128];
-static int field_count(void) { return local_server ? 4 : hosting || dedicated ? 3 : 2; }
+static int field_count(void) { return lan_menu ? (local_server ? 3 : 2) : local_server ? 4 : hosting || dedicated ? 3 : 2; }
 static void host_summary(void)
 {
-    snprintf(host_info,sizeof host_info,"%.15s   /   %d players   /   %s",server_name,seats,
+    snprintf(host_info,sizeof host_info,lan_menu ? "%.15s   /   Up to %d players   /   %s" :
+             "%.15s   /   %d players   /   %s",server_name,seats,
              server_password[0] ? "Locked":"Open");
 }
 
@@ -195,7 +205,7 @@ static void discover(void)
             close_discovery();
             return; /* manual TCP still works */
         }
-        if (!hosting) search_directory();
+        if (!hosting && !lan_menu) search_directory();
         last_probe=now-1200;
     }
     if (!hosting && now-last_probe>=1000) {
@@ -211,7 +221,7 @@ static void discover(void)
         a.sin_addr.s_addr=htonl(INADDR_BROADCAST);
         sendto(discovery,query,sizeof query,0,(struct sockaddr*)&a,sizeof a);
 #endif
-        if (dedicated) {
+        if (dedicated && !lan_menu) {
             AcquireSRWLockShared(&directory_lock);
             if (published.generation==directory_generation)
                 for (unsigned i=0;i<published.count;i++) {
@@ -255,7 +265,7 @@ static void discover(void)
             if (i==nservers) nservers++;
             servers[i].instance=id;
             servers[i].party=n==36;
-            servers[i].capacity=n==36 ? (buf[33]==4 ? 4 : 2) : 2;
+            servers[i].capacity=n==36 ? (buf[33]>=2 && buf[33]<=4 ? buf[33] : 2) : 2;
             servers[i].occupied=n==36 ? (unsigned char)buf[32] : 1;
             servers[i].locked=locked;
             servers[i].ip=a.sin_addr;
@@ -310,6 +320,7 @@ static void release_launch(void)
 
 static void reset(const char *status)
 {
+    release_lobby();
     release_launch();
     if (sock != INVALID_SOCKET) lan_close(sock);
     sock = INVALID_SOCKET;
@@ -399,8 +410,14 @@ static void launch_server(void)
     STARTUPINFOA si={0};
     PROCESS_INFORMATION pi={0};
     si.cb=sizeof si;
-    snprintf(event,sizeof event,"Local\\MOHEAReady%lu_%lu",GetCurrentProcessId(),GetTickCount());
+    snprintf(event,sizeof event,"Local\\MOHEAReady%s%lu_%lu",lan_menu ? "LAN" : "",GetCurrentProcessId(),GetTickCount());
     snprintf(cmd,sizeof cmd,"lan_server.exe lan_server.ini %s",event);
+    if (lan_menu) {
+        lobby=lan_lobby_map(event,&lobby_handle);
+        if (!lobby) { reset("Cannot create LAN lobby"); return; }
+        memset(lobby,0,sizeof *lobby);
+        strcpy_s(lobby->name,sizeof lobby->name,server_name);
+    }
     ready_event=CreateEventA(NULL,TRUE,FALSE,event);
     /* Only the spawned server needs this session password. Do not write
      * it to the INI, process arguments or logs. */
@@ -419,7 +436,7 @@ static void launch_server(void)
     server_process=pi.hProcess;
     started=GetTickCount();
     phase=STARTING;
-    message="Starting dedicated server...";
+    message=lan_menu ? "Starting LAN game..." : "Starting dedicated server...";
 }
 
 static void retry_join(int error)
@@ -477,6 +494,7 @@ static void poll_lobby(void)
         if (n<=0) goto failed;
         received+=n;
         if (received<sizeof members) return;
+        release_lobby();
         u_long blocking=0;
         if ((!lan_is_enet(sock) && ioctlsocket(sock,FIONBIO,&blocking)) || !netplay_attach_party(sock,&members)) goto failed;
         sock=INVALID_SOCKET;
@@ -612,8 +630,9 @@ int net_menu_command(const char *name)
         extern int netplay_active;
         if (screen) return 1;
         section=NULL;
-        dedicated=!strncmp(name,"LANServer",9);
-        local_server=!strcmp(name,"LANServerHost");
+        lan_menu=strncmp(name,"LANServer",9)!=0;
+        dedicated=1; /* Both browsers use the party transport. */
+        local_server=!strcmp(name,"LANServerHost") || !strcmp(name,"LANHost");
         if (netplay_active) {
             screen = -1;
             message = "Already connected";
@@ -626,16 +645,17 @@ int net_menu_command(const char *name)
         if (!display || !*display || strspn(display,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_")!=strlen(display))
             display=local_name;
         GetPrivateProfileStringA("LAN","Name",display,server_name,sizeof server_name,profile);
-        hosting = !strcmp(name,"LANHost");
-        GetPrivateProfileStringA("Dedicated","Directory","",directory_host,sizeof directory_host,profile);
+        hosting = 0;
+        if (lan_menu) directory_host[0]=0;
+        else GetPrivateProfileStringA("Dedicated","Directory","",directory_host,sizeof directory_host,profile);
         screen = WSAStartup(MAKEWORD(2,2),&data) ? -1 : 1;
         manual=show_error=0;
         strcpy_s(address,sizeof address,"127.0.0.1");
         if (screen<0) message = "Network unavailable";
         else if (hosting || local_server) {
             host_address();
-            seats=2;
-            if (local_server) {
+            seats=lan_menu ? PARTY_MAX : 2;
+            if (!lan_menu && local_server) {
                 GetPrivateProfileStringA("Server","Name","LAN Server",server_name,sizeof server_name,config);
                 GetPrivateProfileStringA("Server","Password","",server_password,sizeof server_password,config);
                 seats=GetPrivateProfileIntA("Server","Players",2,config);
@@ -662,7 +682,9 @@ int net_menu_command(const char *name)
         }
     } else if (!strcmp(name,"LANStartHost") || !strcmp(name,"LANStartJoin") ||
                !strcmp(name,"LANStartServerHost") || !strcmp(name,"LANStartServerJoin")) {
-        if (screen>0 && phase==IDLE && editing!=2) {
+        if (lobby && phase==WAIT_SEATS && lobby->occupied>=2) {
+            InterlockedExchange(&lobby->start,1);
+        } else if (screen>0 && phase==IDLE && editing!=2) {
             show_error=0;
             retries=0;
             if (local_server) launch_server();
@@ -715,7 +737,7 @@ const char *net_menu_value(const char *key)
             if (field==2 && dedicated && !local_server) return "Optional server directory";
             if (field!=1 && !draft[field][0]) return "Enter a value to continue";
             return field==1 ? "Leave empty for an open game" : field==3 ?
-                   "Choose two or four players" : "Type a name   /   15 characters";
+                   "Choose 2, 3 or 4 players" : "Type a name   /   15 characters";
         }
         if (!strcmp(key,"LANHints")) return "Tab   Next     Enter   Save     Esc   Cancel";
     }
@@ -737,7 +759,9 @@ const char *net_menu_value(const char *key)
         }
     }
     if (!strcmp(key,"LANHints")) {
+        if (phase==WAIT_SEATS && lobby && lobby->occupied>=2) return "Select Host Game again to start";
         if (phase==WAIT_SEATS) return "Back to disconnect";
+        if (lan_menu && local_server) return "Local network   /   2 to 4 players";
         if (phase!=IDLE) return "Back to cancel";
         if (local_server) return "Same network: use host LAN IP";
         if (hosting) return "Settings   /   Player and server";
@@ -745,25 +769,34 @@ const char *net_menu_value(const char *key)
     }
     if (!strcmp(key,"LANHeading")) {
         if (section) return section;
+        if (lan_menu) return local_server ? "HOST LAN GAME" : "LAN GAMES";
         if (dedicated) return local_server ? "HOST DEDICATED SERVER" : "DEDICATED SERVERS";
         return hosting ? "HOST LAN GAME" : "LAN GAMES";
     }
     if (!strcmp(key,"LANAddress")) {
+        if (lan_menu && local_server) return address;
         if (local_server) return "Internet: share public IPv4";
         return address[0] ? address : "_";
     }
     if (!strcmp(key,"LANStatus") && phase==WAIT_SEATS) {
         static char wait[48];
+        if (lobby) {
+            snprintf(wait,sizeof wait,"%ld / 4 players   /   %s",lobby->occupied,
+                     lobby->occupied>=2 ? "Ready to start" : "Waiting for players");
+            return wait;
+        }
         snprintf(wait,sizeof wait,"Waiting for players   %lus",(GetTickCount()-started)/1000);
         return wait;
     }
     if (!strcmp(key,"LANStatus") && !show_error && phase==IDLE && discovery_line[0]) return discovery_line;
     if (!strcmp(key,"LANStatus")) return message ? message : "";
     if (!strcmp(key,"LANHelp")) {
+        if (lan_menu && local_server) return "Automatic LAN discovery";
         if (local_server) return "IPv4 only   /   UDP 27963   TCP 27962";
         if (hosting) return phase==IDLE ? "TCP 27960   /   UDP 27960" : host_info;
         if (manual) return dedicated ? "F5 Check server   /   ENet + TCP" : "F5 Check server   /   TCP 27960";
         if (discovery_line[0]) return dedicated ? "Left / Right    27962    * Locked" : "Left / Right    27960    * Locked";
+        if (lan_menu) return "LAN   /   Automatic discovery";
         return dedicated ? "Dedicated   /   ENet + TCP" : "LAN   /   TCP 27960";
     }
     return netplay_label(key);
@@ -778,16 +811,16 @@ static void edit_key(char c)
         if (c==VK_RETURN) {
             if (!draft[0][0]) { field=0; return; }
             if ((local_server || hosting) && !draft[2][0]) { field=2; return; }
-            if (local_server && strcmp(draft[3],"2") && strcmp(draft[3],"4")) { field=3; return; }
+            if (!lan_menu && local_server && strcmp(draft[3],"2") && strcmp(draft[3],"3") && strcmp(draft[3],"4")) { field=3; return; }
             int saved=WritePrivateProfileStringA("Player","Name",draft[0],profile);
-            if (hosting) saved &= WritePrivateProfileStringA("LAN","Name",draft[2],profile);
-            if (local_server) {
+            if (hosting || (lan_menu && local_server)) saved &= WritePrivateProfileStringA("LAN","Name",draft[2],profile);
+            if (!lan_menu && local_server) {
                 saved &= WritePrivateProfileStringA("Server","Name",draft[2],config);
                 saved &= WritePrivateProfileStringA("Server","Players",draft[3],config);
             }
             strcpy_s(local_name,sizeof local_name,draft[0]);
             strcpy_s(server_password,sizeof server_password,draft[1]);
-            if (dedicated && !local_server) {
+            if (!lan_menu && dedicated && !local_server) {
                 saved &= WritePrivateProfileStringA("Dedicated","Directory",draft[2],profile);
                 strcpy_s(directory_host,sizeof directory_host,draft[2]);
                 close_discovery();
@@ -808,7 +841,7 @@ static void edit_key(char c)
         replace_field=0;
         size_t n=strlen(v);
         if (c==VK_BACK) { if (n) v[n-1]=0; }
-        else if (field==3) { if (c=='2' || c=='4') { v[0]=c; v[1]=0; } }
+        else if (field==3) { if (c>='2' && c<='4') { v[0]=c; v[1]=0; } }
         else if (n<(dns ? 127 : field==1 ? 63 : 15)) { v[n]=c; v[n+1]=0; }
     }
 }
@@ -823,7 +856,7 @@ void net_menu_frame(void)
     if (screen>0 && phase==IDLE) for (unsigned i=0;i<queued;i++) {
         if (editing==2) { edit_key(keys[i]); if (editing!=2) break; continue; }
         if (hosting || local_server) continue;
-        const char *mode=dedicated ? "Dedicated":"LAN";
+        const char *mode=dedicated && !lan_menu ? "Dedicated":"LAN";
         if (keys[i]==1) {
             close_discovery();
             show_error=0;

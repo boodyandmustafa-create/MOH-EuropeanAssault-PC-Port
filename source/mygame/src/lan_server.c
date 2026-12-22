@@ -82,7 +82,15 @@ int main(int argc,char **argv)
     GetPrivateProfileStringA("Server","Name","LAN Server",name,sizeof name,path);
     GetPrivateProfileStringA("Server","Password","",password,sizeof password,path);
     int count=GetPrivateProfileIntA("Server","Players",2,path);
-    if (count!=2 && count!=4) { fputs("Players must be 2 or 4\n",stderr); return 1; }
+    static const char lan_prefix[]="Local\\MOHEAReadyLAN";
+    int local_lan=argc==3 && !strncmp(argv[2],lan_prefix,sizeof lan_prefix-1);
+    LanLobby *lobby=local_lan ? lan_lobby_map(argv[2],NULL) : NULL;
+    if (local_lan && !lobby) return 1;
+    if (lobby) {
+        count=PARTY_MAX;
+        snprintf(name,sizeof name,"%.15s",lobby->name);
+    }
+    if (count<2 || count>PARTY_MAX) { fputs("Players must be 2, 3 or 4\n",stderr); return 1; }
     WSADATA data;
     if (WSAStartup(MAKEWORD(2,2),&data)) return 1;
     SOCKET listener=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
@@ -148,6 +156,25 @@ int main(int argc,char **argv)
                 else {
                     occupied++;
                     if (!lan_is_enet(seats[i])) FD_SET(seats[i],&readset);
+                }
+            }
+            if (lobby) {
+                InterlockedExchange(&lobby->occupied,occupied);
+                if (InterlockedExchange(&lobby->start,0) && occupied>=2 && seats[0]!=INVALID_SOCKET) {
+                    /* A departure can leave a hole. Seats have not been
+                     * assigned to clients yet, so compact before tickets. */
+                    int next=0;
+                    for (int i=0;i<count;i++) if (seats[i]!=INVALID_SOCKET) {
+                        if (next!=i) {
+                            seats[next]=seats[i];
+                            seats[i]=INVALID_SOCKET;
+                            memcpy(roster.names[next],roster.names[i],sizeof roster.names[i]);
+                        }
+                        next++;
+                    }
+                    count=next;
+                    roster.count=(unsigned char)next;
+                    break;
                 }
             }
             if (once && seats[0]==INVALID_SOCKET && (admitted || GetTickCount()-launched>15000)) quit=1;

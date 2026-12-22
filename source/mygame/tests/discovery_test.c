@@ -3,12 +3,21 @@
 #include <string.h>
 #include <stdint.h>
 int netplay_active;
-static int attached;
+static int attached,expected=4;
 #include "net_protocol.h"
 #include "lan_party.h"
 int netplay_attach_party(SOCKET s,const PartyRoster *r) {
-    if (r->count!=4 || r->seat>3) return 0;
+    if (r->count!=expected || r->seat>=expected) return 0;
     attached=netplay_active=1;
+    PartyInput leave={0};
+    leave.control.step=1;
+    PartyStep frame;
+    if (!party_io(s,&leave,sizeof leave,1) || !party_io(s,&frame,sizeof frame,0) ||
+        frame.connected!=(1u<<expected)-1) exit(15);
+    leave.control.action=3;
+    leave.control.step=2;
+    party_io(s,&leave,sizeof leave,1);
+    if (lan_is_enet(s)) lan_read(s,&frame,sizeof frame,100);
     lan_close(s); WSACleanup();
     return 1;
 }
@@ -106,10 +115,15 @@ int main(int argc,char **argv)
         net_menu_command("LANCancel");
         if (strcmp(net_menu_value("LANEditing"),"0")) return 9;
     }
+    if (!server && argc>=3) expected=atoi(argv[2]);
+    if (host && (!strstr(net_menu_value("LANStatus"),"Up to 4 players") ||
+                 strstr(net_menu_value("LANAddress"),"public"))) return 16;
     if (host) net_menu_command("LANStartHost");
     if (host) puts(net_menu_value("LANStatus"));
     for (int i=0;i<500 && !netplay_active;i++) {
         net_menu_frame();
+        if (host && expected<4 && atoi(net_menu_value("LANStatus"))==expected)
+            net_menu_command("LANStartHost");
         if (!host && !found && strstr(net_menu_value("LANStatus"),"TestPlayer")) {
             puts(net_menu_value("LANStatus"));
             found=1;
@@ -117,5 +131,6 @@ int main(int argc,char **argv)
         }
         Sleep(10);
     }
+    if (!attached) fprintf(stderr,"Failed lobby: %s / %s\n",net_menu_value("LANStatus"),net_menu_value("LANAddress"));
     return !(attached && netplay_active && (host || found) && !strcmp(net_menu_value("LANReady"),"1"));
 }

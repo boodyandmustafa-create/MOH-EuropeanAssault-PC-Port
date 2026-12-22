@@ -272,9 +272,9 @@ uint32_t game_online_actor(unsigned seat)
 {
     extern int netplay_seats;
     if (seat>=4) return 0;
-    if (netplay_seats==4) {
+    if (netplay_seats>=3) {
         unsigned entry=((unsigned)g_lan_actor_order>>(seat*4))&15;
-        if (entry && entry<=4) seat=entry-1;
+        if (entry && entry<=(unsigned)netplay_seats) seat=entry-1;
     }
     return MEM32(0x3E8D08+4*seat);
 }
@@ -393,10 +393,10 @@ void game_patch_000137C0(void)
         if (first>=0x80000000u && first<0x83fffc00u && second>=0x80000000u && second<0x83fffc00u)
             netplay_order(&MEMF(first+0x90),&MEMF(second+0x90));
         extern int netplay_seats;
-        if (netplay_seats==4) {
+        if (netplay_seats>=3) {
             extern void netplay_order_four(volatile float **);
             volatile float *xyz[4]={0};
-            for (int i=0;i<4;i++) {
+            for (int i=0;i<netplay_seats;i++) {
                 uint32_t pc=game_online_actor(i);
                 if (pc>=0x80000000u && pc<0x83fffc00u) xyz[i]=&MEMF(pc+0x90);
             }

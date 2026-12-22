@@ -86,6 +86,29 @@ static void test_walking_reconciliation(void)
 
 int main(void)
 {
+    /* A packet describes elapsed movement since the preceding command.
+     * A late turn, reversal or stop must never rewrite this history. */
+    LanDrive turns={0};
+    lan_drive_receive(&turns,30000,0,LAN_TIMED,10);
+    assert(!lan_drive_read(&turns));
+    lan_drive_receive(&turns,0,30000,LAN_TIMED|3,11);
+    lan_drive_receive(&turns,0,-30000,LAN_TIMED|2,12);
+    lan_drive_receive(&turns,0,0,LAN_TIMED|4,13);
+    for (int i=0;i<9;i++) {
+        assert(lan_drive_applied(&turns,13)==(i<3 ? 10 : i<5 ? 11 : 12));
+        assert(lan_drive_read(&turns));
+        assert(turns.x==(i<3 ? 30000 : 0));
+        assert(turns.y==(i<3 ? 0 : i<5 ? 30000 : -30000));
+        lan_drive_tick(&turns,1);
+    }
+    assert(!lan_drive_read(&turns));
+    /* A late observer update is not a teleport. */
+    LanMotion observer={.spawned=1};
+    float seen[3]={0},past[3]={2.3f,0,0};
+    assert(lan_live_pose(&observer,seen,past,200,0,0,0,1,1)==1);
+    assert(!observer.teleported && seen[0]==0);
+    lan_smooth(&observer,seen,217);
+    assert(seen[0]>0 && seen[0]<.22f);
     test_walking_reconciliation();
     test_contact();
     LanTrigger short_tap={0};
@@ -234,24 +257,24 @@ int main(void)
         int frames=0;
         for (int f=0;f<25;f++) {
             lan_drive_tick(&d,1);
-            if (!f) lan_drive_receive(&d,31000,0,LAN_TIMED);
+            if (!f) lan_drive_receive(&d,31000,0,LAN_TIMED,14);
             if (burst && f==7)
-                for (int i=0;i<4;i++) lan_drive_receive(&d,31000,0,LAN_TIMED|2);
+                for (int i=0;i<4;i++) lan_drive_receive(&d,31000,0,LAN_TIMED|2,15);
             if (!burst && f && f<10 && !(f%2))
-                lan_drive_receive(&d,31000,0,LAN_TIMED|2);
-            if (f==10) lan_drive_receive(&d,0,0,LAN_TIMED|2);
+                lan_drive_receive(&d,31000,0,LAN_TIMED|2,16);
+            if (f==10) lan_drive_receive(&d,0,0,LAN_TIMED|2,17);
             if (lan_drive_read(&d)) ++frames;
         }
         assert(frames==10 && !d.advancing);
-        lan_drive_receive(&d,0,0,0);
+        lan_drive_receive(&d,0,0,0,18);
         assert(!d.timed);
     }
     /* A delayed batch covers 300 ms. Every commanded tick should
      * eventually reach the controller, with no extra tick on release. */
     LanDrive burst_drive={0};
-    lan_drive_receive(&burst_drive,32000,0,LAN_TIMED);
-    for (unsigned i=0;i<9;i++) lan_drive_receive(&burst_drive,32000,0,LAN_TIMED|2);
-    lan_drive_receive(&burst_drive,0,0,LAN_TIMED);
+    lan_drive_receive(&burst_drive,32000,0,LAN_TIMED,19);
+    for (unsigned i=0;i<9;i++) lan_drive_receive(&burst_drive,32000,0,LAN_TIMED|2,20);
+    lan_drive_receive(&burst_drive,0,0,LAN_TIMED,21);
     for (unsigned i=0;i<18;i++) {
         assert(lan_drive_read(&burst_drive));
         lan_drive_tick(&burst_drive,1);

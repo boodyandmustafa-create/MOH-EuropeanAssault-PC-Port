@@ -24,9 +24,9 @@ static unsigned render(uint32_t ebx, unsigned rotation) {
     for (unsigned i=0; i<ebx; i++) {
         unsigned slot = (i + rotation) % ebx;
         float *r = rects + (i+1)*28;
-        r[16] = ebx==4 && (slot&1) ? 321 : 0;
-        r[17] = slot >= ebx/2 ? 241 : 0;
-        r[22] = ebx==4 ? 319 : 640;
+        r[16] = ebx>=3 && (slot&1) ? 321 : 0;
+        r[17] = slot >= (ebx+1)/2 ? 241 : 0;
+        r[22] = ebx>=3 ? 319 : 640;
         r[23] = 239;
     }
 loc_00080C0E: ;
@@ -46,15 +46,15 @@ int main(void) {
             unsigned expected = (1u << seats) - 1;
             if (seats > 1 && view) expected = 0;
             if (seats == 2 && view >= 1 && view <= 2) expected = 1u << (view-1);
-            if (seats == 4 && view >= 5 && view <= 8) expected = 1u << (view-5);
+            if (seats >= 3 && view >= 5 && view <= 4+seats) expected = 1u << (view-5);
             for (unsigned r=0; r<seats; r++) {
                 g_lan_listener = 0;
                 assert(render(seats,r) == expected);
                 if (expected && expected != (1u << seats) - 1) {
-                    unsigned slot = (unsigned)view - (seats==4 ? 5 : 1);
+                    unsigned slot = (unsigned)view - (seats>=3 ? 5 : 1);
                     assert(g_lan_listener == 1 + (slot + seats - r) % seats);
-                    if (seats==4) for (unsigned i=0;i<4;i++)
-                        assert(((g_lan_actor_order>>(4*i))&15)==1+(i+4-r)%4);
+                    if (seats>=3) for (unsigned i=0;i<seats;i++)
+                        assert(((g_lan_actor_order>>(4*i))&15)==1+(i+seats-r)%seats);
                 } else assert(!g_lan_listener);
                 g_online_return = 1;
                 assert(render(seats,r) == 0);

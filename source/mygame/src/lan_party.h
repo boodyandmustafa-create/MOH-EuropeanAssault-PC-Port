@@ -6,7 +6,23 @@
 #define PARTY_PORT (LAN_PORT+2)
 #define SIM_PORT (PARTY_PORT+2)
 #define PARTY_MAX 4
-enum { FLIGHTS=4 };
+
+/* Shared only by the menu and its child process. No network client can
+ * request an early start. The server owns admission and the final count. */
+typedef struct { volatile LONG occupied, start; char name[16]; } LanLobby;
+static inline LanLobby *lan_lobby_map(const char *event, HANDLE *owner)
+{
+    char key[96];
+    snprintf(key,sizeof key,"%s_lobby",event);
+    HANDLE h=owner ? CreateFileMappingA(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,sizeof(LanLobby),key)
+                    : OpenFileMappingA(FILE_MAP_WRITE,FALSE,key);
+    if (!h) return NULL;
+    LanLobby *l=MapViewOfFile(h,FILE_MAP_WRITE,0,0,sizeof(LanLobby));
+    if (owner && l) *owner=h;
+    else CloseHandle(h);
+    return l;
+}
+enum { FLIGHTS=4, LAN_MOVE_ACK=0x4D4F5645 };
 typedef struct { uint32_t kind; float pos[3], life; } Flight;
 typedef struct {
     float pose[5],health,limit;
@@ -21,7 +37,13 @@ typedef struct {
     unsigned char timing;
     uint32_t latency;
     float pitch,yaw;
-    LanShotView view;
+    /* A relay leader owns the world and never sends a shot witness.
+     * Use its otherwise empty witness for per-seat movement acknowledgments.
+     * The worker mode still needs every player's shot witness. */
+    union {
+        LanShotView view;
+        struct { uint32_t tag,step[PARTY_MAX]; } motion;
+    };
 } PartyControl;
 _Static_assert(sizeof(PartyControl)==100,"party input wire layout");
 

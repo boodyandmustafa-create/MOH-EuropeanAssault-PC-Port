@@ -79,7 +79,10 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
      * Preserve that displacement for ordinary horizontal disagreement.
      * Native respawns, major warps and vertical impulses still snap. */
     int walking_error=stream && local && reference && fabsf(delta[2])<1.f && dist<25.f;
-    if (snap || (dist>=4.f && !walking_error) || !isfinite(dist)) {
+    /* A delayed remote actor can be several metres behind on a burst.
+     * Bound ordinary motion and keep large warps and spawns immediate. */
+    int remote_motion=stream && !local && dist<25.f && fabsf(delta[2])<2.f;
+    if (snap || (dist>=4.f && !walking_error && !remote_motion) || !isfinite(dist)) {
         for (int k=0;k<3;k++) xyz[k]=host[k];
         m->settling=m->count=m->remaining=0;
         m->teleported=1;
@@ -91,8 +94,10 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
     if (stream && local && m->moving && dist<.01f) return 0;
     if (dist<(local ? .0001f : .000001f)) return 0;
     if (dt>50) dt=50;
-    float factor=1.f-expf(-(float)dt/(idle ? 36.f : local ? 155.f : 32.f));
-    float max_step=(idle ? .005f : local ? .003f : .012f)*dt;
+    float factor=1.f-expf(-(float)dt/(idle ? 36.f : local ? 155.f : stream ? 58.f : 32.f));
+    /* The guest moves remote actors too. Limit the extra velocity when
+     * correcting the delayed observer view, particularly around turns. */
+    float max_step=(idle ? .005f : local ? .003f : stream ? .004f : .012f)*dt;
     if (factor*factor*dist>max_step*max_step) factor=max_step/sqrtf(dist);
     if (stream) {
         /* Replace unsmoothed error with the latest measurement. Do not
@@ -100,7 +105,7 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
         /* A burst can deliver an update every render frame. Giving a
          * 16 ms correction a 33 ms lifetime throws away half its budget
          * when the next measurement replaces it. */
-        m->remaining=walking_error && has_interval && dt ? dt : (dt<33 ? 33 : dt);
+        m->remaining=(walking_error || remote_motion) && has_interval && dt ? dt : (dt<33 ? 33 : dt);
         m->applied=now;
         for (int k=0;k<3;k++) m->pending[k]=delta[k]*factor;
         return 1;
@@ -158,35 +163,54 @@ static void lan_smooth(LanMotion *m, volatile float *xyz, uint32_t now)
     m->remaining-=dt;
 }
 
-/* A relay can deliver five commands together, or leave the last stick
- * value on screen for several frames. Spend the sender's movement time
- * once. Predict up to two frames while waiting for the next command.
- * Only the native controller moves the actor, so collisions still apply. */
-enum { LAN_TIMED=128, LAN_TAP=64, LAN_DURATION=63 };
+/* Each timed command reports travel accrued BEFORE its current stick
+ * sample. Store that path in simulation ticks, including turns received
+ * together. Never move on an empty queue. Native collision stays active. */
+enum { LAN_TIMED=128, LAN_TAP=64, LAN_DURATION=63, LAN_DRIVE_CAP=24 };
 typedef struct {
-    int16_t x,y;
-    int credit, active, timed, advancing;
+    int16_t x,y,last_x,last_y;
+    struct { int16_t x,y; uint32_t step; } path[LAN_DRIVE_CAP];
+    int head, credit, timed, advancing;
 } LanDrive;
 
-static void lan_drive_receive(LanDrive *d,int16_t x,int16_t y,unsigned timing)
+static void lan_drive_receive(LanDrive *d,int16_t x,int16_t y,unsigned timing,uint32_t step)
 {
     if (!(timing&LAN_TIMED)) { memset(d,0,sizeof *d); return; }
     d->timed=1;
-    int moving=x || y;
-    if (moving && (!d->active || (int64_t)d->x*x+(int64_t)d->y*y<=0))
-        d->credit=0;
-    if (moving) { d->x=x; d->y=y; }
-    if (moving || d->active) {
-        d->credit+=(int)(timing&LAN_DURATION);
-        /* A 300 ms delivery gap already spans 18 simulation ticks. */
-        if (d->credit>24) d->credit=24;
+    /* A short tap can start and finish between two samples. */
+    int16_t dx=d->last_x,dy=d->last_y;
+    if (!dx && !dy) { dx=x; dy=y; }
+    d->last_x=x;
+    d->last_y=y;
+    if (!dx && !dy) return;
+    unsigned ticks=timing&LAN_DURATION;
+    if (ticks>LAN_DRIVE_CAP) ticks=LAN_DRIVE_CAP;
+    while (ticks--) {
+        if (d->credit<0) { ++d->credit; continue; }
+        if (d->credit==LAN_DRIVE_CAP) {
+            d->head=(d->head+1)%LAN_DRIVE_CAP;
+            --d->credit;
+        }
+        int i=(d->head+d->credit++)%LAN_DRIVE_CAP;
+        d->path[i].x=dx;
+        d->path[i].y=dy;
+        d->path[i].step=step;
     }
-    d->active=moving;
+}
+
+/* Compare the returned position with the last completed sample on
+ * this seat. A burst on another seat must not suspend reconciliation. */
+static uint32_t lan_drive_applied(const LanDrive *d,uint32_t received)
+{
+    return d->credit>0 ? d->path[d->head].step-1 : received;
 }
 
 static void lan_drive_tick(LanDrive *d,unsigned elapsed)
 {
     if (!d->advancing) return;
+    /* A long physics frame can spend more ticks than were queued. */
+    unsigned used=elapsed>(unsigned)d->credit ? (unsigned)d->credit : elapsed;
+    d->head=(d->head+used)%LAN_DRIVE_CAP;
     d->credit-=(int)elapsed;
     if (d->credit< -6) d->credit= -6;
     d->advancing=0;
@@ -194,7 +218,9 @@ static void lan_drive_tick(LanDrive *d,unsigned elapsed)
 
 static int lan_drive_read(LanDrive *d)
 {
-    d->advancing=d->active ? d->credit> -2 : d->credit>0;
+    d->advancing=d->credit>0;
+    d->x=d->advancing ? d->path[d->head].x : 0;
+    d->y=d->advancing ? d->path[d->head].y : 0;
     return d->advancing;
 }
 

@@ -50,19 +50,27 @@ with tempfile.TemporaryDirectory() as tmp:
             host.wait()
 
     browser = Path(tmp) / "browser.exe"
-    subprocess.run(["gcc", "-std=c11", "-DLAN_TEST_LOOPBACK","-DLAN_PORT=37966","-I",root/"src", root/"src/net_menu.c", root/"tests/discovery_test.c",
+    subprocess.run(["gcc", "-std=c11", "-DLAN_TEST_LOOPBACK","-I",root/"src", root/"src/net_menu.c", root/"tests/discovery_test.c",
                     *transport,"-lws2_32","-lbcrypt", "-o", browser], check=True)
     os.environ.update(MOHEA_PASSWORD="LAN test", MOHEA_SERVER_NAME="TestPlayer")
     subprocess.run([browser,"refused"],cwd=tmp,timeout=27,check=True)
-    with subprocess.Popen([browser, "host"]) as host:
-        time.sleep(.3)
-        subprocess.run([browser], timeout=12, check=True)
-        if host.wait(12):
-            raise RuntimeError("Discovery host failed")
-
     server = Path(tmp) / "lan_server.exe"
     subprocess.run(["gcc","-std=c11","-DLAN_TEST_LOOPBACK",root/"src/lan_server.c",
                     *transport,"-lws2_32","-lbcrypt","-o",server],check=True)
+    for size in ("2","3","4"):
+        peers=[subprocess.Popen([browser,"host",size],cwd=tmp)]
+        try:
+            time.sleep(.4)
+            for _ in range(int(size)-1):
+                peers.append(subprocess.Popen([browser,"join",size],cwd=tmp))
+            codes=[p.wait(12) for p in peers]
+            if any(codes):
+                raise RuntimeError(f"LAN lobby {size} failed {codes}")
+        finally:
+            for p in peers:
+                p.kill()
+                p.wait()
+        time.sleep(2)
     config=Path(tmp)/"server.ini"
     config.write_text("[Server]\nName=TestPlayer\nPlayers=4\nPassword=LAN test\n")
     proc=subprocess.Popen([server,config],stdin=subprocess.PIPE)

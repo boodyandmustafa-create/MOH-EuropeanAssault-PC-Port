@@ -18,8 +18,10 @@ This fork adds **internet and LAN multiplayer**. Each player gets a full-screen 
 
 | Connection | Host | Join |
 | --- | --- | --- |
-| LAN (2 players) | **Online → LAN → Host → Host Game** | **Online → LAN → Join**, then select the host or enter their LAN IPv4 address. |
-| Dedicated (2 or 4 players) | **Online → Dedicated → Host → Start Server** | **Online → Dedicated → Join**, then enter the server’s public IPv4 address when connecting over the internet. |
+| LAN (2–4 players) | **Online → LAN → Host → Host Game** | **Online → LAN → Join**, then select the host or enter their LAN IPv4 address. |
+| Dedicated (2–4 players) | **Online → Dedicated → Host → Start Server** | **Online → Dedicated → Join**, then enter the server’s public IPv4 address when connecting over the internet. |
+
+LAN hosting starts a server in the background. With two or three players connected, select **Host Game** again to start. At four, setup begins automatically. LAN play requires no internet connection or port forwarding.
 
 Automatic discovery only finds servers on your local network. For internet play, the dedicated server needs to be reachable on **UDP 27963** and **TCP 27962**.
 
@@ -376,7 +378,9 @@ not published.
 يدعم هذا الإصدار التجريبي اللعب الجماعي عبر الإنترنت أو الشبكة المحلية. يلعب كل شخص بملء الشاشة على جهازه. استخدموا الإصدار نفسه على كل الأجهزة والخادم، مع ملفات النسخة الأمريكية من اللعبة.
 
 - **على الشبكة المحلية** يختار المضيف **Online → LAN → Host → Host Game**، ويختار اللاعب الآخر **Online → LAN → Join** ثم يحدّد جهاز المضيف.
-- **عبر الإنترنت** يدعم الخادم المخصص لاعبين أو أربعة. يختار المضيف **Online → Dedicated → Host → Start Server**. يختار الآخرون **Online → Dedicated → Join** ويدخلون عنوان IPv4 العام للخادم. يقتصر الاكتشاف التلقائي على الشبكة المحلية.
+- **عبر الإنترنت** يدعم الخادم المخصص من لاعبين إلى أربعة لاعبين. يختار المضيف **Online → Dedicated → Host → Start Server**. يختار الآخرون **Online → Dedicated → Join** ويدخلون عنوان IPv4 العام للخادم. يقتصر الاكتشاف التلقائي على الشبكة المحلية.
+
+في الشبكة المحلية يعمل الخادم تلقائياً في الخلفية دون اتصال بالإنترنت أو تحويل للمنافذ. عند اتصال لاعبين أو ثلاثة يختار المضيف **Host Game** مرة أخرى للبدء. يبدأ الإعداد تلقائياً عند اكتمال أربعة لاعبين.
 
 يختار المضيف الخريطة ونمط اللعب، ويختار كل لاعب شخصيته. راجع [دليل الشبكة بالإنجليزية](source/mygame/NETPLAY.md) لإعداد الخادم ومعرفة أزرار التحكم.
 

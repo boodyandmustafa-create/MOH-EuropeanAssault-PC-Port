@@ -96,6 +96,13 @@ def install(gen):
         extern int netplay_waiting_camera(void);
         if (view && ebx == 1 && netplay_waiting_camera()) goto loc_00080CD4;
         if (view && ebx > 1) {""")
+    previous_guard = hook
+    hook = hook.replace("(ebx == 4 && view >= 5 && view <= 8)",
+                        "((ebx == 3 || ebx == 4) && view >= 5 && view <= 4 + ebx)")
+    hook = hook.replace("if (ebp == 3 && seen == 15)", "if (ebp + 1 == ebx && seen == (1u << ebx) - 1)")
+    if previous_guard in body:
+        chunk.write_text(body.replace(previous_guard,hook))
+        return
     if before_guard in body:
         chunk.write_text(body.replace(before_guard,hook))
         return

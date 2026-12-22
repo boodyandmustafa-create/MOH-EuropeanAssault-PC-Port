@@ -2745,7 +2745,7 @@ static void rs_path_rewrite(const WCHAR *rel, WCHAR *host, DWORD host_size)
         return;
     }
     extern int netplay_seats;
-    const wchar_t *hud_file = netplay_seats==4 ? L"lan_hd\\hudMP4.xml" : L"lan_hd\\hudMP.xml";
+    const wchar_t *hud_file = netplay_seats>=3 ? L"lan_hd\\hudMP4.xml" : L"lan_hd\\hudMP.xml";
     if (netplay_player && leaf && !_wcsicmp(leaf,L"\\hudMP.xml") &&
         GetFileAttributesW(hud_file) != INVALID_FILE_ATTRIBUTES) {
         GetFullPathNameW(hud_file,host_size,host,NULL);
