@@ -117,6 +117,8 @@ typedef enum _ENetPacketFlag
      * if it exceeds the MTU */
    ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT = (1 << 3),
 
+   /* MOHEA local scheduling hint. Never encoded as a wire flag. */
+   ENET_PACKET_FLAG_BACKUP = (1<<9),
    /** whether the packet has been sent from all queues it has been entered into */
    ENET_PACKET_FLAG_SENT = (1<<8)
 } ENetPacketFlag;

@@ -287,11 +287,22 @@ static unsigned char lan_remote_fire(LanTrigger *t, uint32_t now)
     return lan_poll_trigger(t,now,20,1);
 }
 
+/* 250 ms display samples. Smooth ordinary fluctuation but converge
+ * quickly on a route change. Limit pathological samples to the timeout. */
+static unsigned lan_display_rtt(unsigned previous,unsigned sample)
+{
+    if (sample>30000) sample=30000;
+    if (!previous || previous>30000) return sample;
+    if (sample>previous+100 || previous>sample+100) return (previous+sample+1)/2;
+    if (sample>previous) return previous+(sample-previous+3)/4;
+    return previous-(previous-sample+3)/4;
+}
+
 /* Bound the input pipeline by the recent round trip and the
  * relay's actual throughput. A slow peer must not inflate its own budget
  * by making our queued updates older. One spare packet absorbs jitter. */
 typedef struct {
-    unsigned rtt, spacing;
+    unsigned rtt, spacing, span, samples;
     int measured;
 } LanPacing;
 
@@ -304,9 +315,17 @@ static void lan_observe(LanPacing *p, unsigned rtt, unsigned elapsed, unsigned r
     else p->rtt=(7*p->rtt+rtt+4)/8;
     p->measured=1;
     if (replies && elapsed<1000) {
-        unsigned spacing=elapsed/replies;
-        if (spacing>150) spacing=150;
-        p->spacing=p->spacing ? (7*p->spacing+spacing+4)/8 : spacing;
+        /* A delivery gap followed by a burst is not a drop in server
+         * tick rate. Count all packets in the interval before shrinking
+         * the window, rather than overweighting one slow receive. */
+        p->span+=elapsed;
+        p->samples+=replies;
+        if (p->samples>=8) {
+            unsigned spacing=p->span/p->samples;
+            if (spacing>150) spacing=150;
+            p->spacing=p->spacing ? (p->spacing+spacing+1)/2 : spacing;
+            p->span=p->samples=0;
+        }
     }
 }
 

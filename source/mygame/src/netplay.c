@@ -57,7 +57,7 @@ enum { WINDOW=32, STAMPS=WINDOW*4 };
 static struct {
     int active, remaining, have;
     uint32_t acked, frames, action;
-    DWORD last, due, last_fire, sent[STAMPS];
+    DWORD last, due, last_fire, gap_max, sent[STAMPS];
     struct { uint32_t weapon, value; DWORD changed; } ammo[PARTY_MAX];
     PartyInput tx;
     PartyStep rx;
@@ -229,7 +229,21 @@ int netplay_render_view(void)
     return netplay_player + (netplay_seats == 4 ? 4 : 0);
 }
 static unsigned age, ready, previous, confirm, consecutive, quiet, cancel_mask;
-static DWORD ping_ms, last_rx, last_ping;
+static DWORD ping_ms, last_rx, last_ping, reply_ms;
+/* Match replies include other seats' wait time. ENet already smooths
+ * independent transport ACKs. TCP has only the application sample. */
+static void measure_party(DWORD elapsed)
+{
+    reply_ms=elapsed;
+    DWORD now=GetTickCount();
+    if (ping_ms && now-last_ping<250) return;
+    DWORD sample=lan_rtt(peer,elapsed);
+    /* Display only. Never feed the presentation filter back into pacing,
+     * hit validation or ammo reconciliation. */
+    if (ping_ms) sample=lan_display_rtt(ping_ms,sample);
+    ping_ms=sample;
+    last_ping=now;
+}
 static int stalled;
 static int local_paused;
 static volatile LONG leave_requested, show_score;
@@ -1027,7 +1041,7 @@ static void activate_peer(void)
     memset(&entry,0,sizeof entry);
     tick=last_sequence=tx=rx=consecutive=quiet=age=ready=previous=confirm=0;
     last_rx=GetTickCount();
-    remote_stamp=ping_ms=mismatches=corrections=count=0;
+    remote_stamp=last_ping=reply_ms=ping_ms=mismatches=corrections=count=0;
     have_latest=async_match=had_round=start_match=local_paused=0;
     InterlockedExchange(&g_network_menu_input,0);
     stage=OTHER;
@@ -1087,6 +1101,9 @@ void netplay_start(void)
     atexit(shutdown_net);
     addr.sin_family = AF_INET;
     addr.sin_port = htons(simulation ? SIM_PORT : party ? PARTY_PORT : LAN_PORT);
+#if defined(LAN_TEST_LOOPBACK) && defined(LAN_BENCH_JITTER)
+    if (getenv("DELAYED")) addr.sin_port=htons(PARTY_PORT+8);
+#endif
     peer = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (peer == INVALID_SOCKET) fail("socket");
     if (!slot) {
@@ -1301,8 +1318,8 @@ static void party_entry(XBOX_GAMEPAD local)
             detach("Invalid entry response");
             return;
         }
-        ping_ms=GetTickCount()-entry.request.control.stamp;
-        lan_observe(&entry.pacing,lan_rtt(peer,ping_ms),0,0);
+        measure_party(GetTickCount()-entry.request.control.stamp);
+        lan_observe(&entry.pacing,lan_rtt(peer,reply_ms),0,0);
         if (tick==1 || (ping_ms>200 && tick%10==0))
             fprintf(stderr,"[NET] Entry step %u, %lu ms, %u local frames\n",
                     tick,(unsigned long)ping_ms,entry.frames);
@@ -1400,7 +1417,7 @@ static void reconcile_ammo(unsigned i, Player p, uint32_t weapon, uint32_t value
             /* Remote animation can precede its matching snapshot by a few frames. */
             if (age<100) return;
             if (local && age<1800 && (!echo || (LONG)(echo-flow.ammo[i].changed)<100)) return;
-            if (local && age<500 && flow.last_fire && now-flow.last_fire<500+2*ping_ms) return;
+            if (local && age<500 && flow.last_fire && now-flow.last_fire<500+2*(party ? reply_ms : ping_ms)) return;
         }
     }
     if (weapon!=p.weapon || (value>>16)>1000 || (value&65535)>10000) return;
@@ -1415,7 +1432,7 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
     if (all.leader!=leader) notice(all.leader==slot?"You are now host":"Host changed");
     else if (connected_mask && connected_mask!=all.connected) notice("A player disconnected");
     leader=all.leader;
-    ping_ms=GetTickCount()-sent;
+    measure_party(GetTickCount()-sent);
     PartyControl *host=&all.input[leader];
     connected_mask=all.connected;
     for (int i=0;i<roster.count;i++) delays[i]=all.input[i].latency;
@@ -1503,7 +1520,8 @@ static int stream_mode(int enable)
         flow.pacing=entry.pacing;
         flow.acked=tick;
         flow.frames=tick;
-        flow.last=flow.due=GetTickCount();
+        flow.last=GetTickCount();
+        flow.due=enet_time_get();
         memset(prediction,0,sizeof prediction);
         consecutive=2;
         async_match=1;
@@ -1526,7 +1544,7 @@ static int stream_flush(void)
 {
     while (flow.remaining) {
         const char *end=(const char*)(&flow.tx+1);
-        int n=lan_write(peer,end-flow.remaining,flow.remaining);
+        int n=lan_write_frame(peer,end-flow.remaining,flow.remaining);
         if (n<0 && WSAGetLastError()==WSAEWOULDBLOCK) break;
         if (n<=0) return 0;
         flow.remaining-=n;
@@ -1609,6 +1627,11 @@ static void stream_frame(XBOX_GAMEPAD local)
     }
     if (received) {
         DWORD elapsed=now-flow.sent[flow.acked%STAMPS];
+        if (now-last_reply>flow.gap_max) flow.gap_max=now-last_reply;
+#if defined(LAN_TEST_LOOPBACK) && defined(LAN_BENCH_JITTER)
+        fprintf(stderr,"BENCH %lu %lu %lu %lu %u\n",(unsigned long)now,(unsigned long)elapsed,
+                (unsigned long)lan_rtt(peer,elapsed),(unsigned long)ping_ms,received);
+#endif
         lan_observe(&flow.pacing,lan_rtt(peer,elapsed),now-last_reply,received);
         flow.rx.input[flow.rx.leader].action=(unsigned char)flow.action;
         flow.action=0;
@@ -1640,9 +1663,10 @@ static void stream_frame(XBOX_GAMEPAD local)
         }
         /* Send a stop or new press up to one frame early without changing
          * the 30 Hz rate. A whole flick between sends gets one sample. */
+        DWORD clock_ms=enet_time_get();
         int urgent=(flow.sent_moving && !moving) || flow.send_fire.count;
         if (!first_press && !flow.remaining && tick-flow.acked<lan_window(&flow.pacing) &&
-            (LONG)(now-flow.due)>=(urgent ? -16 : 0)) {
+            (LONG)(clock_ms-flow.due)>=(urgent ? -16 : 0)) {
             XBOX_GAMEPAD sendpad=local;
             merge_buttons(&sendpad,&flow.buttons);
             if (!moving && !flow.sent_moving) {
@@ -1685,12 +1709,18 @@ static void stream_frame(XBOX_GAMEPAD local)
             if (!stream_flush()) goto lost;
             /* A missed deadline must not cause a burst of historical inputs. */
             flow.due+=(tick%3==0 ? 34 : 33);
-            if ((LONG)(now-flow.due)>=0) flow.due=now+33;
+            /* Recover one missed deadline over the next frame. Never
+             * emit a backlog of stale inputs after a long interruption. */
+            if ((LONG)(clock_ms-flow.due)>16) flow.due=clock_ms+17;
         }
     }
-    if (flow.frames%300==0)
-        fprintf(stderr,"[NET] Local frame %u step %u pending %u reply %lu ms\n",
-                flow.frames,tick,tick-flow.acked,(unsigned long)ping_ms);
+    if (flow.frames%300==0) {
+        DWORD gap=now-flow.last;
+        if (flow.gap_max>gap) gap=flow.gap_max;
+        fprintf(stderr,"[NET] Local frame %u step %u pending %u reply %lu ms, ping %lu ms, max gap %lu ms\n",
+                flow.frames,tick,tick-flow.acked,(unsigned long)reply_ms,(unsigned long)ping_ms,(unsigned long)gap);
+        flow.gap_max=0;
+    }
     /* Projectile callbacks can run midway through the actor walk. Use
      * one complete frame for both endpoints, never a partial table. */
     if (authoritative()) flow.latest=shot_view(flow.latest.step);
@@ -1738,12 +1768,18 @@ lost:
     detach("Gameplay connection lost");
 }
 
+#ifdef LAN_TEST_LOOPBACK
+int test_shared_results;
+#endif
 static void party_frame(XBOX_GAMEPAD local)
 {
     PartyInput out=party_sample(local);
     PartyStep all;
     if (!party_exchange(&out,&all)) { detach("Session ended"); return; }
     int same=apply_party_step(all,tick,out.control.stamp);
+#ifdef LAN_TEST_LOOPBACK
+    test_shared_results=same && stage==RESULTS;
+#endif
     if (!netplay_active) return;
     scoreboard();
     count=0;

@@ -16,6 +16,7 @@ SOCKET lan_dial(const struct sockaddr_in *endpoint);
 int lan_connected(SOCKET s,DWORD timeout);
 int lan_endpoint(SOCKET s,struct sockaddr_in *endpoint);
 void lan_close(SOCKET s);
+int lan_write_frame(SOCKET s,const void *data,int size);
 int lan_write(SOCKET s,const void *data,int size);
 int lan_read(SOCKET s,void *data,int size,DWORD wait);
 DWORD lan_rtt(SOCKET s,DWORD fallback);

@@ -111,8 +111,15 @@ int main(void)
             DWORD started=GetTickCount();
             unsigned updates=0, last=0, angles=0, local_sight=0;
             float hp[4]={100,100,100,100},max=100,xyz[4][5]={{0}};
-            for (frame=1;GetTickCount()-started<2750;frame++) {
+#ifdef LAN_BENCH_JITTER
+            const unsigned duration=22500,interval=16;
+#else
+            const unsigned duration=2750,interval=10;
+#endif
+            for (frame=1;GetTickCount()-started<duration;frame++) {
+#ifndef LAN_BENCH_JITTER
                 if (frame==28 && player==3) Sleep(600);
+#endif
                 /* A native mouse turn changes only the local camera, not
                  * the stick. Make every seat face a different direction. */
                 xyz[player][3]=.125f*player;
@@ -151,19 +158,23 @@ int main(void)
                 unsigned remote=(unsigned short)result.Gamepad.sThumbLX;
                 if (remote && last!=remote) ++updates;
                 last=remote;
-                Sleep(10);
+                Sleep(interval);
             }
             if (updates<18 || frame<90) return 45;
             if (!player && angles!=14 && !getenv("TEST_STREAM_DROP")) return 97;
             if (!local_sight && !getenv("TEST_STREAM_DROP")) return 99;
+            /* A client may clear its view on the first outstanding reply.
+             * Keep servicing the stream until every seat has drained it
+             * and exchanged a results packet before any test process exits. */
+            extern int test_shared_results;
             netplay_screen("mp_stats");
             for (int j=0;j<150;j++) {
                 netplay_frame();
                 if (!xbox_network_input) return 46;
-                if (!netplay_view) break;
+                if (test_shared_results) break;
                 Sleep(5);
             }
-            if (netplay_view) return 47;
+            if (netplay_view || !test_shared_results) return 47;
             printf("Seat %u streamed %u local frames, %u remote updates\n",player+1,frame,updates);
             return 0;
         }

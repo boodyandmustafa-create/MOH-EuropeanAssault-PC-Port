@@ -298,7 +298,11 @@ int main(int argc,char **argv)
             memcpy(frame.deaths,deaths,sizeof deaths);
             if (simulation && !party_io(worker,&frame,sizeof frame,1)) break;
             for (int i=0;i<count;i++) {
-                if (seats[i]!=INVALID_SOCKET && !party_io(seats[i],&frame,sizeof frame,1)) {
+                if (seats[i]==INVALID_SOCKET) continue;
+                int sent=lan_is_enet(seats[i]) && frame.world_screen==4
+                    ? lan_write_frame(seats[i],&frame,sizeof frame)==sizeof frame
+                    : party_io(seats[i],&frame,sizeof frame,1);
+                if (!sent) {
                     /* A broken send is recovered at the next input barrier. */
                     if (!lan_is_enet(seats[i])) shutdown(seats[i],SD_BOTH);
                 }

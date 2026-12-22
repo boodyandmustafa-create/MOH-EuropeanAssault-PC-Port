@@ -1596,6 +1596,53 @@ enet_protocol_check_outgoing_commands (ENetHost * host, ENetPeer * peer, ENetLis
     return canPing;
 }
 
+/* MOHEA: carry one recent, unacknowledged game update in spare space
+ * on a later datagram. Reuse its reliable sequence number, so the normal
+ * receiver discards duplicates. Leave the original timeout, ordering,
+ * reference count and retry accounting intact. Prefer piggybacking, but
+ * after 50 ms allow a single standalone copy: a missing final packet can
+ * otherwise block the next relay response until the full retry timeout.
+ * Never fragment or back up a retransmission. */
+static void
+enet_protocol_backup_update (ENetHost * host, ENetPeer * peer)
+{
+    ENetListIterator it;
+    size_t header = sizeof (ENetProtocolSendReliable);
+    if (host -> commandCount >= ENET_PROTOCOL_MAXIMUM_PACKET_COMMANDS ||
+        host -> bufferCount + 2 > ENET_BUFFER_MAXIMUM ||
+        host -> packetSize + header >= peer -> mtu)
+      return;
+    for (it = enet_list_begin (& peer -> sentReliableCommands);
+         it != enet_list_end (& peer -> sentReliableCommands); it = enet_list_next (it))
+    {
+        ENetOutgoingCommand * cmd = (ENetOutgoingCommand *) it;
+        ENetPacket * packet = cmd -> packet;
+        enet_uint32 age;
+        if (packet == NULL || ! (packet -> flags & ENET_PACKET_FLAG_BACKUP))
+          continue;
+        age = host -> serviceTime - cmd -> sentTime;
+        if (age < (host -> commandCount ? 18u : 50u))
+          continue;
+        if (age > 120 || cmd -> sendAttempts != 1 ||
+            (cmd -> command.header.command & ENET_PROTOCOL_COMMAND_MASK) != ENET_PROTOCOL_COMMAND_SEND_RELIABLE)
+        {
+            packet -> flags &= ~ ENET_PACKET_FLAG_BACKUP;
+            continue;
+        }
+        if (host -> packetSize + header + cmd -> fragmentLength > peer -> mtu)
+          continue;
+        packet -> flags &= ~ ENET_PACKET_FLAG_BACKUP;
+        host -> headerFlags |= ENET_PROTOCOL_HEADER_FLAG_SENT_TIME;
+        host -> buffers [host -> bufferCount].data = & cmd -> command;
+        host -> buffers [host -> bufferCount ++].dataLength = header;
+        host -> buffers [host -> bufferCount].data = packet -> data;
+        host -> buffers [host -> bufferCount ++].dataLength = cmd -> fragmentLength;
+        host -> packetSize += header + cmd -> fragmentLength;
+        ++ host -> commandCount;
+        break;
+    }
+}
+
 static int
 enet_protocol_send_outgoing_commands (ENetHost * host, ENetEvent * event, int checkForTimeouts)
 {
@@ -1649,6 +1696,8 @@ enet_protocol_send_outgoing_commands (ENetHost * host, ENetEvent * event, int ch
             enet_protocol_check_outgoing_commands (host, currentPeer, & sentUnreliableCommands);
         }
 
+        if (currentPeer -> state == ENET_PEER_STATE_CONNECTED)
+          enet_protocol_backup_update (host, currentPeer);
         if (host -> commandCount == 0)
           goto nextPeer;
 

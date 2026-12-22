@@ -113,7 +113,15 @@ Update lan_server.exe as well as every game executable, including any separate s
 
 ## Online movement and sights
 
-ENet clients size the input queue from link acknowledgements. The relay reply time in the log also includes waiting for other seats. TCP uses the measured reply time. On respawn the game waits for both actors to be alive, discards old input history and resets the local physics controller through the native teleport routine. Ordinary position errors are still smoothed.
+ENet clients size the input queue from link acknowledgements. Delivery rate is measured across at least eight updates so that one delayed packet followed by a burst does not immediately shrink the queue. The in-game ping display samples the transport RTT four times per second and smooths brief fluctuations. TCP falls back to relay reply time. Only the display uses this extra smoothing.
+
+For dedicated matches, compare the periodic entries in play_log.txt. **Ping** estimates the connection to the relay. **Reply** includes time waiting for the other seats. **Max gap** is the longest interval without a complete update observed during the reporting period. A high gap with low ping can indicate a stalled peer, lost packet or local frame stall.
+
+On ENet links with RTT of at least 60 ms, the receiver flushes acknowledgements promptly. When RTT variation reaches 12 ms, the sender enables redundancy for two seconds after the last noisy sample. One unacknowledged gameplay update aged 18â€“80 ms can ride in spare room on a later packet. It retains its original sequence number and normal retry timeout. This can increase bandwidth on noisy connections. The feature works with protocol 12. Update clients and relay for coverage in both directions.
+
+Run `python tests/bench_jitter.py` from source/mygame on Windows with GCC to test four local clients. The fourth connects through a loopback UDP proxy. The test progresses from fixed delay to variable delay and then adds packet loss. Output shows median, 95th percentile and maximum values in milliseconds for each phase. It exercises networking without rendering a game.
+
+On respawn the game waits for both actors to be alive, discards old input history and resets the local physics controller through the native teleport routine. Ordinary position errors are still smoothed.
 
 Gameplay samples trigger transitions separately from button state. Each press stays visible to the guest controller for at least two frames and 20 ms. Local firing begins immediately. The relay sender waits one local sample to distinguish a tap from a held trigger and carries a completed tap in one command. A held trigger stays down until release or the 250 ms input timeout. Direct matches include a rolling press count in the round packet so a later snapshot can recover a missing tap. Weapon cooldowns, semi-automatic actions, reloads and projectile creation remain in the native simulation.
 

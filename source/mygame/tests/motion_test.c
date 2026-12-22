@@ -250,6 +250,14 @@ int main(void)
     assert(lan_live_pose(&m,here,late,250,230,1,0,1,1));
     lan_smooth(&m,here,300);
     assert(here[0]<1.f && here[0]>.75f);
+    assert(lan_display_rtt(200,240)==210);
+    assert(lan_display_rtt(200,160)==190);
+    assert(lan_display_rtt(100,500)==300);
+    LanPacing burst={0};
+    lan_observe(&burst,200,165,1);
+    lan_observe(&burst,200,33,5);
+    lan_observe(&burst,200,66,2);
+    assert(burst.spacing==33 && lan_window(&burst)==8);
     LanPacing pace={0};
     lan_observe(&pace,200,33,1);
     assert(lan_window(&pace)==8);

@@ -8,7 +8,7 @@
 typedef struct {
     ENetPeer *peer;
     int ready, accepted, lost;
-    DWORD timeout, since;
+    DWORD timeout, since, protect_until;
     unsigned used;
     unsigned char data[32768];
 } Link;
@@ -129,6 +129,9 @@ static int pump(DWORD wait)
         if (l && len && len<=sizeof l->data-l->used && (ev.packet->flags&ENET_PACKET_FLAG_RELIABLE)) {
             memcpy(l->data+l->used,ev.packet->data,len);
             l->used+=(unsigned)len;
+            /* ACK a WAN input before waiting on another seat. The ACK
+             * also has room for a previous full-size world snapshot. */
+            if (ev.peer->roundTripTime>=60) enet_host_flush(host);
         } else if (l) discard(l);
         enet_packet_destroy(ev.packet);
     }
@@ -204,16 +207,31 @@ DWORD lan_rtt(SOCKET id,DWORD fallback)
 
 void lan_timeout(SOCKET id,DWORD ms) { link_for(id)->timeout=ms; }
 
-int lan_write(SOCKET id,const void *data,int size)
+static int write_packet(SOCKET id,const void *data,int size,int frame)
 {
     if (!lan_is_enet(id)) return send(id,data,size,0);
     Link *l=link_for(id);
     if (!l->peer || !l->ready || size<=0 || size>2048) return 0;
     ENetPacket *p=enet_packet_create(data,size,ENET_PACKET_FLAG_RELIABLE);
     if (!p) return 0;
+    /* Keep LAN, clean links and menu/auth traffic on the normal path. */
+    if (frame && l->peer->roundTripTime>=60) {
+        DWORD now=enet_time_get();
+        if (l->peer->roundTripTimeVariance>=12) l->protect_until=now+2000;
+        if (l->protect_until && (LONG)(l->protect_until-now)>0)
+            p->flags|=ENET_PACKET_FLAG_BACKUP;
+    }
     if (enet_peer_send(l->peer,0,p)) { enet_packet_destroy(p); return 0; }
     enet_host_flush(host);
     return size;
+}
+int lan_write(SOCKET id,const void *data,int size)
+{
+    return write_packet(id,data,size,0);
+}
+int lan_write_frame(SOCKET id,const void *data,int size)
+{
+    return write_packet(id,data,size,1);
 }
 int lan_read(SOCKET id,void *data,int size,DWORD wait)
 {
