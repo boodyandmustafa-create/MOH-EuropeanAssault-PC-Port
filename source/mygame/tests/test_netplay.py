@@ -72,6 +72,23 @@ with tempfile.TemporaryDirectory() as tmp:
                 p.kill()
                 p.wait()
         time.sleep(2)
+    # Simulate an upgraded install carrying the old standalone two-seat default.
+    (Path(tmp)/"lan_server.ini").write_text("[Server]\nName=TestPlayer\nPlayers=2\nPassword=LAN test\n")
+    (Path(tmp)/"online.ini").write_text("[Dedicated]\nDirectory=localhost\n")
+    for size in ("2","3","4"):
+        peers=[subprocess.Popen([browser,"dedicated-host",size],cwd=tmp)]
+        try:
+            for _ in range(int(size)-1):
+                time.sleep(.75)
+                peers.append(subprocess.Popen([browser,"server",size],cwd=tmp))
+            codes=[p.wait(12) for p in peers]
+            if any(codes):
+                raise RuntimeError(f"Dedicated menu lobby {size} failed {codes}")
+        finally:
+            for p in peers:
+                p.kill()
+                p.wait()
+        time.sleep(2)
     config=Path(tmp)/"server.ini"
     config.write_text("[Server]\nName=TestPlayer\nPlayers=4\nPassword=LAN test\n")
     proc=subprocess.Popen([server,config],stdin=subprocess.PIPE)

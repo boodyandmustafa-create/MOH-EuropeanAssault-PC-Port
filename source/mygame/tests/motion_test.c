@@ -10,42 +10,21 @@ static void test_impacts(void)
     uint32_t lives[4]={3,0,0,0};
     LanShooter s={0};
     LanImpact h={1,3,123,20,0,12};
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,1)); /* no projectile */
-    lan_launch(&s,10,123);
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,10)); /* previously rejected */
+    assert(!lan_hit_error(&s,h,1,4,15,lives)); /* contact without launch */
+    assert(lan_hit_error(&s,h,1,4,15,lives)); /* duplicate */
+    h.serial++; h.weapon=456;
+    assert(!lan_hit_error(&s,h,1,4,15,lives)); /* swapped gun */
     h.serial++;
-    assert(lan_confirm_hit(&s,h,1,4,15,lives,10));
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,11)); /* duplicate */
-    h.serial++;
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,11)); /* same round, new serial */
-    lan_launch(&s,11,123);
-    lan_launch(&s,12,124);
-    lan_launch(&s,13,125);
-    h.serial++;
-    assert(lan_confirm_hit(&s,h,1,4,15,lives,32)); /* switch in flight */
-    lan_launch(&s,10,123);
-    h.serial++;
-    assert(!lan_confirm_hit(&s,h,1,4,14,lives,32)); /* disconnected */
-    h.serial++;
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,101)); /* expired */
-    h.serial++;
-    h.weapon=321;
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,32));
-    h.weapon=124;
-    h.serial++;
-    h.damage=NAN;
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,32));
-    h.serial++;
-    h.damage=101;
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,32));
-    h.serial++;
-    h.damage=20;
-    h.victim=65535;
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,32));
-    h.serial++;
-    h.victim=0;
-    lives[0]++;
-    assert(!lan_confirm_hit(&s,h,1,4,15,lives,32)); /* previous life */
+    assert(lan_hit_error(&s,h,1,4,14,lives)); /* disconnected */
+    assert(lan_hit_error(&s,h,1,4,15,lives)); /* previously rejected */
+    h.serial++; h.damage=NAN;
+    assert(lan_hit_error(&s,h,1,4,15,lives));
+    h.serial++; h.damage=101;
+    assert(lan_hit_error(&s,h,1,4,15,lives));
+    h.serial++; h.damage=20; h.victim=65535;
+    assert(lan_hit_error(&s,h,1,4,15,lives));
+    h.serial++; h.victim=0; lives[0]++;
+    assert(lan_hit_error(&s,h,1,4,15,lives)); /* previous life */
     LanImpacts q={0};
     LanDelivery d;
     for (unsigned i=1;i<=LAN_HIT_QUEUE;i++) {
@@ -227,6 +206,17 @@ static void test_visual(void)
     assert(!lan_visual_step(&v,4,2,.064,4,.1f,0,&dx,&dy,&turn));
     assert(!lan_visual_step(&v,4,2,.5,4,.1f,0,&dx,&dy,&turn));
     assert(!lan_visual_step(&v,4,2,.52,NAN,0,0,&dx,&dy,&turn));
+    LanHeight height={0};
+    assert(lan_height_step(&height,4,1,0,0)==0);
+    float rise=lan_height_step(&height,4,1,.016,.1f);
+    assert(rise<0 && rise>=-.12f);
+    for (unsigned i=2;i<40;i++) {
+        float z=i<20 ? .1f*(i/2) : .1f*((39-i)/2);
+        float offset=lan_height_step(&height,4,1,.016*i,z);
+        assert(fabsf(offset)<=.12f && height.z>=0 && height.z<=.9f+.00001f);
+    }
+    assert(lan_height_step(&height,4,1,.64,3)==0);
+    assert(lan_height_step(&height,4,2,.66,3.3f)==0);
     LanStride stride={0};
     for (int i=0;i<90;i++) {
         float sx=(i&1) ? .12f : 0,sy=0;

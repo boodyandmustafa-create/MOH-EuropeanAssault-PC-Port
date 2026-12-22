@@ -9,11 +9,8 @@ typedef struct {
     uint16_t victim, region;
 } LanImpact;
 
-enum { LAN_HIT_QUEUE=256, LAN_FLIGHT_STEPS=90 };
-typedef struct {
-    uint32_t serial, next;
-    struct { uint32_t weapon,step; } rounds[128];
-} LanShooter;
+enum { LAN_HIT_QUEUE=256 };
+typedef struct { uint32_t serial; } LanShooter;
 
 typedef struct {
     LanImpact hit;
@@ -43,32 +40,18 @@ static inline int lan_pop_hit(LanImpacts *q,LanDelivery *out)
 }
 
 enum { LAN_LAUNCH_BATCH=8 };
-/* The remote replica can be holding another gun. Match the projectile
- * type from the owner's launch to the type on its later body contact. */
-static inline void lan_launch(LanShooter *s,uint32_t step,uint32_t weapon)
+/* Contact is authoritative on the shooter's machine. Launch records
+ * remain on the wire for earlier protocol 18 hosts, but are not proof
+ * of contact and may arrive separately. Consume each serial only once. */
+static inline const char *lan_hit_error(LanShooter *s,LanImpact h,unsigned from,
+    unsigned seats,unsigned connected,const uint32_t deaths[4])
 {
-    if (!weapon || weapon==UINT32_MAX) return;
-    unsigned i=s->next++%128;
-    s->rounds[i].step=step;
-    s->rounds[i].weapon=weapon;
-}
-
-/* Serial numbers belong to the ordered seat stream. Burn a rejected
- * serial as well, so it cannot become valid on a later life. */
-static inline int lan_confirm_hit(LanShooter *s,LanImpact h,unsigned from,
-    unsigned seats,unsigned connected,const uint32_t deaths[4],uint32_t step)
-{
-    if (!h.serial || (int32_t)(h.serial-s->serial)<=0) return 0;
+    if (!h.serial || (int32_t)(h.serial-s->serial)<=0) return "duplicate";
     s->serial=h.serial;
-    if (h.victim>=seats || h.victim==from || !(connected&(1u<<h.victim)) ||
-        h.life!=deaths[h.victim] || !(h.damage>0 && h.damage<=100) ||
-        h.region>=64 || !h.weapon) return 0;
-    for (unsigned j=0;j<128;j++) {
-        unsigned i=(s->next+j)%128;
-        if (s->rounds[i].weapon==h.weapon && step-s->rounds[i].step<=LAN_FLIGHT_STEPS) {
-            s->rounds[i].weapon=0;
-            return 1;
-        }
-    }
+    if (from>=seats || h.victim>=seats || h.victim==from) return "seat";
+    if (!(connected&(1u<<from)) || !(connected&(1u<<h.victim))) return "disconnected";
+    if (h.life!=deaths[h.victim]) return "previous-life";
+    if (!(h.damage>0 && h.damage<=100)) return "damage";
+    if (h.region>=64 || !h.weapon || h.weapon==UINT32_MAX) return "projectile";
     return 0;
 }

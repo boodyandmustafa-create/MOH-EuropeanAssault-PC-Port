@@ -85,10 +85,13 @@ int main(int argc,char **argv)
     int count=GetPrivateProfileIntA("Server","Players",2,path);
     static const char lan_prefix[]="Local\\MOHEAReadyLAN";
     int local_lan=argc==3 && !strncmp(argv[2],lan_prefix,sizeof lan_prefix-1);
-    LanLobby *lobby=local_lan ? lan_lobby_map(argv[2],NULL) : NULL;
-    if (local_lan && !lobby) return 1;
+    static const char host_prefix[]="Local\\MOHEAReadyHost";
+    int menu_host=argc==3 && !strncmp(argv[2],host_prefix,sizeof host_prefix-1);
+    LanLobby *lobby=(local_lan || menu_host) ? lan_lobby_map(argv[2],NULL) : NULL;
+    if ((local_lan || menu_host) && !lobby) return 1;
     if (lobby) {
-        count=PARTY_MAX;
+        count=menu_host ? GetPrivateProfileIntA("Server","MenuCapacity",PARTY_MAX,path) : PARTY_MAX;
+        if (count<2 || count>PARTY_MAX) count=PARTY_MAX;
         snprintf(name,sizeof name,"%.15s",lobby->name);
     }
     if (count<2 || count>PARTY_MAX) { fputs("Players must be 2, 3 or 4\n",stderr); return 1; }

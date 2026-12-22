@@ -419,7 +419,7 @@ typedef struct { uint32_t node; float original[16]; } DrawNode;
 static DrawNode draw_nodes[4*6];
 static unsigned draw_count;
 
-static void shift_draw_node(uint32_t node,float x,float y,float dx,float dy,float angle)
+static void shift_draw_node(uint32_t node,float x,float y,float dx,float dy,float dz,float angle)
 {
     if (node<0x80000000u || node>=0x83ffff00u || (node&3) ||
         draw_count>=sizeof draw_nodes/sizeof draw_nodes[0]) return;
@@ -438,12 +438,14 @@ static void shift_draw_node(uint32_t node,float x,float y,float dx,float dy,floa
     }
     m[12]+=x+dx;
     m[13]+=y+dy;
+    m[14]+=dz;
 }
 
 void game_remote_draw(int begin)
 {
     extern int netplay_view,netplay_seats;
     static LanVisual history[4];
+    static LanHeight height[4];
     while (draw_count) {
         DrawNode *d=&draw_nodes[--draw_count];
         memcpy((void*)&MEM32(d->node+0x30),d->original,sizeof d->original);
@@ -452,25 +454,26 @@ void game_remote_draw(int begin)
         netplay_seats>4) return;
     double now=patch_tick(1000000)*.000001;
     for (int i=0;i<netplay_seats;i++) {
-        if (i+1==netplay_view) { history[i].actor=0; continue; }
+        if (i+1==netplay_view) { history[i].actor=height[i].actor=0; continue; }
         uint32_t actor=game_online_actor(i),life=netplay_voice_life(i);
         if (!life || actor<0x80000000u || actor>=0x83ffe000u || !(MEMF(actor+0x3b0)>0)) {
-            history[i].actor=0;
+            history[i].actor=height[i].actor=0;
             continue;
         }
         uint32_t body=MEM32(actor+0x54);
         if (body<0x80000000u || body>=0x83ffe000u || MEM32(body)!=0x3157f0) continue;
         float x=MEMF(body+0x60),y=MEMF(body+0x64),dx,dy,angle;
         float yaw=atan2f(MEMF(body+0x34),MEMF(body+0x30));
+        float dz=lan_height_step(&height[i],actor,life,now,MEMF(body+0x68));
         if (!lan_visual_step(&history[i],actor,life,now,x,y,yaw,&dx,&dy,&angle)) continue;
-        shift_draw_node(body,x,y,dx,dy,angle);
+        shift_draw_node(body,x,y,dx,dy,dz,angle);
         /* The world gun is attached to AvatarBody. The inventory item
          * and its first-person mesh belong to a separate hierarchy. */
         uint32_t attachment=MEM32(body+0x1c);
         for (int j=0;j<5;j++) {
             if (attachment<0x80000000u || attachment>=0x83ffff00u ||
                 (attachment&3) || MEM32(attachment+0x18)!=body) break;
-            shift_draw_node(attachment,x,y,dx,dy,angle);
+            shift_draw_node(attachment,x,y,dx,dy,dz,angle);
             attachment=MEM32(attachment+0x24);
         }
     }

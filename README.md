@@ -23,6 +23,8 @@ This fork adds **internet and LAN multiplayer**. Each player gets a full-screen 
 
 LAN hosting starts a server in the background. With two or three players connected, select **Host Game** again to start. At four, setup begins automatically. LAN play requires no internet connection or port forwarding.
 
+In-game Dedicated hosting opens four slots by default. Wait for friends or select **Start Server** again with two or three players to begin setup. A full lobby starts automatically. Use **Settings → Max players** to lower the limit. A standalone server still uses the Players setting in lan_server.ini.
+
 Automatic discovery only finds servers on your local network. For internet play, the dedicated server needs to be reachable on **UDP 27963** and **TCP 27962**.
 
 The host picks the map and rules. Each player chooses their own character. Press **Tab** or **Back/Select** on a controller to toggle the scoreboard. For local play on one PC, choose **Splitscreen**.

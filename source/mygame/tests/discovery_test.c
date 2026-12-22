@@ -127,7 +127,9 @@ int main(int argc,char **argv)
     }
     int host=argc>1 && !strcmp(argv[1],"host"), found=0;
     int launch=argc>1 && !strcmp(argv[1],"launch");
-    int server=launch || (argc>1 && !strcmp(argv[1],"server"));
+    int dedicated_host=argc>1 && !strcmp(argv[1],"dedicated-host");
+    host|=dedicated_host;
+    int server=dedicated_host || launch || (argc>1 && !strcmp(argv[1],"server"));
     net_menu_command("LANOnline");
     if (strcmp(net_menu_value("LANHeading"),"ONLINE")) return 2;
     net_menu_command(server ? "LANDedicated":"LANLocal");
@@ -157,8 +159,8 @@ int main(int argc,char **argv)
         puts(net_menu_value("LANStatus"));
         return 5;
     }
-    net_menu_command(server ? "LANServerJoin" : host ? "LANHost" : "LANJoin");
-    if (server) {
+    net_menu_command(dedicated_host ? "LANServerHost" : server ? "LANServerJoin" : host ? "LANHost" : "LANJoin");
+    if (server && !host) {
         net_menu_command("LANEditServerJoin");
         if (strcmp(net_menu_value("LANEditing"),"1")) return 8;
         net_menu_command("LANNext");
@@ -166,15 +168,15 @@ int main(int argc,char **argv)
         net_menu_command("LANCancel");
         if (strcmp(net_menu_value("LANEditing"),"0")) return 9;
     }
-    if (!server && argc>=3) expected=atoi(argv[2]);
+    if (argc>=3) expected=atoi(argv[2]);
     if (host && (!strstr(net_menu_value("LANStatus"),"Up to 4 players") ||
-                 strstr(net_menu_value("LANAddress"),"public"))) return 16;
-    if (host) net_menu_command("LANStartHost");
+                 (!!strstr(net_menu_value("LANAddress"),"public")!=dedicated_host))) return 16;
+    if (host) net_menu_command(dedicated_host ? "LANStartServerHost" : "LANStartHost");
     if (host) puts(net_menu_value("LANStatus"));
     for (int i=0;i<500 && !netplay_active;i++) {
         net_menu_frame();
         if (host && expected<4 && atoi(net_menu_value("LANStatus"))==expected)
-            net_menu_command("LANStartHost");
+            net_menu_command(dedicated_host ? "LANStartServerHost" : "LANStartHost");
         if (!host && !found && strstr(net_menu_value("LANStatus"),"TestPlayer")) {
             puts(net_menu_value("LANStatus"));
             found=1;

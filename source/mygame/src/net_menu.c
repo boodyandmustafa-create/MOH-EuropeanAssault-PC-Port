@@ -49,13 +49,12 @@ static char server_name[16];
 static char draft[4][128],display_value[132];
 static const char profile[]=".\\online.ini";
 static const char config[]=".\\lan_server.ini";
-static const char *field_names[]={"Player name","Password","Server name","Players  (2 to 4)"};
+static const char *field_names[]={"Player name","Password","Server name","Max players  (2 to 4)"};
 static char directory_host[128];
 static int field_count(void) { return lan_menu ? (local_server ? 3 : 2) : local_server ? 4 : hosting || dedicated ? 3 : 2; }
 static void host_summary(void)
 {
-    snprintf(host_info,sizeof host_info,lan_menu ? "%.15s   /   Up to %d players   /   %s" :
-             "%.15s   /   %d players   /   %s",server_name,seats,
+    snprintf(host_info,sizeof host_info,"%.15s   /   Up to %d players   /   %s",server_name,seats,
              server_password[0] ? "Locked":"Open");
 }
 
@@ -410,9 +409,9 @@ static void launch_server(void)
     STARTUPINFOA si={0};
     PROCESS_INFORMATION pi={0};
     si.cb=sizeof si;
-    snprintf(event,sizeof event,"Local\\MOHEAReady%s%lu_%lu",lan_menu ? "LAN" : "",GetCurrentProcessId(),GetTickCount());
+    snprintf(event,sizeof event,"Local\\MOHEAReady%s%lu_%lu",lan_menu ? "LAN" : "Host",GetCurrentProcessId(),GetTickCount());
     snprintf(cmd,sizeof cmd,"lan_server.exe lan_server.ini %s",event);
-    if (lan_menu) {
+    {
         lobby=lan_lobby_map(event,&lobby_handle);
         if (!lobby) { reset("Cannot create LAN lobby"); return; }
         memset(lobby,0,sizeof *lobby);
@@ -654,11 +653,14 @@ int net_menu_command(const char *name)
         if (screen<0) message = "Network unavailable";
         else if (hosting || local_server) {
             host_address();
-            seats=lan_menu ? PARTY_MAX : 2;
+            seats=PARTY_MAX;
             if (!lan_menu && local_server) {
                 GetPrivateProfileStringA("Server","Name","LAN Server",server_name,sizeof server_name,config);
                 GetPrivateProfileStringA("Server","Password","",server_password,sizeof server_password,config);
-                seats=GetPrivateProfileIntA("Server","Players",2,config);
+                /* Players is the fixed roster for standalone servers. Old ZIPs
+                 * shipped Players=2, which must not close a menu lobby. */
+                seats=GetPrivateProfileIntA("Server","MenuCapacity",PARTY_MAX,config);
+                if (seats<2 || seats>PARTY_MAX) seats=PARTY_MAX;
             }
             host_summary();
             message=host_info;
@@ -767,7 +769,7 @@ const char *net_menu_value(const char *key)
         }
     }
     if (!strcmp(key,"LANHints")) {
-        if (phase==WAIT_SEATS && lobby && lobby->occupied>=2) return "Select Host Game again to start";
+        if (phase==WAIT_SEATS && lobby && lobby->occupied>=2) return lan_menu ? "Select Host Game again to start" : "Select Start Server again to play";
         if (phase==WAIT_SEATS) return "Back to disconnect";
         if (lan_menu && local_server) return "Local network   /   2 to 4 players";
         if (phase!=IDLE) return "Back to cancel";
@@ -789,7 +791,7 @@ const char *net_menu_value(const char *key)
     if (!strcmp(key,"LANStatus") && phase==WAIT_SEATS) {
         static char wait[48];
         if (lobby) {
-            snprintf(wait,sizeof wait,"%ld / 4 players   /   %s",lobby->occupied,
+            snprintf(wait,sizeof wait,"%ld / %d players   /   %s",lobby->occupied,seats,
                      lobby->occupied>=2 ? "Ready to start" : "Waiting for players");
             return wait;
         }
@@ -824,7 +826,7 @@ static void edit_key(char c)
             if (hosting || (lan_menu && local_server)) saved &= WritePrivateProfileStringA("LAN","Name",draft[2],profile);
             if (!lan_menu && local_server) {
                 saved &= WritePrivateProfileStringA("Server","Name",draft[2],config);
-                saved &= WritePrivateProfileStringA("Server","Players",draft[3],config);
+                saved &= WritePrivateProfileStringA("Server","MenuCapacity",draft[3],config);
             }
             strcpy_s(local_name,sizeof local_name,draft[0]);
             strcpy_s(server_password,sizeof server_password,draft[1]);
@@ -833,7 +835,7 @@ static void edit_key(char c)
                 strcpy_s(directory_host,sizeof directory_host,draft[2]);
                 close_discovery();
             } else strcpy_s(server_name,sizeof server_name,draft[2]);
-            if (local_server) seats=atoi(draft[3]);
+            if (local_server && !lan_menu) seats=atoi(draft[3]);
             if (hosting || local_server) { host_summary(); message=host_info; }
             show_error=!saved;
             if (!saved) message="Could not save settings";

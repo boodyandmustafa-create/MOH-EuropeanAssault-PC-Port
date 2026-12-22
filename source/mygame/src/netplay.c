@@ -68,10 +68,8 @@ static struct {
     XBOX_GAMEPAD remote[PARTY_MAX],buttons;
     LanTrigger send_fire, fire[PARTY_MAX];
     LanHistory poses;
-    LanShooter shooter[PARTY_MAX];
-    LanImpacts outgoing, incoming;
-    uint32_t hit_serial, launches[128];
-    unsigned launched, sent_launches, rejected, accepted;
+    uint32_t launches[128];
+    unsigned launched, sent_launches;
     LanShotView latest;
     int sent_moving;
     unsigned burst_max,warps;
@@ -303,6 +301,15 @@ int netplay_take_death(unsigned seat,volatile float *health)
     return *health>0;
 }
 
+/* Hit IDs belong to a round, not a socket. Rebuilding flow on a TCP
+ * resume must not turn new shots into duplicates of earlier contacts. */
+static struct {
+    LanShooter shooter[PARTY_MAX];
+    LanImpacts outgoing, incoming;
+    uint32_t hit_serial;
+    unsigned rejected, accepted;
+} contacts;
+
 void netplay_launch(unsigned from,uint32_t weapon)
 {
     if (!netplay_active || !flow.active || stage!=ROUND || authoritative() ||
@@ -321,9 +328,9 @@ int netplay_bullet(unsigned from,unsigned victim,uint32_t weapon,unsigned region
     if (authoritative()) return simulation || from!=slot;
     if (from==slot && (connected_mask&(1u<<victim)) && damage>0 && isfinite(damage) &&
         region<64 && weapon && weapon!=UINT32_MAX) {
-        LanImpact h={++flow.hit_serial,deaths[victim],weapon,fminf(damage,100.f),
+        LanImpact h={++contacts.hit_serial,deaths[victim],weapon,fminf(damage,100.f),
                      (uint16_t)victim,(uint16_t)region};
-        if (!lan_enqueue_hit(&flow.outgoing,from,h))
+        if (!lan_enqueue_hit(&contacts.outgoing,from,h))
             fprintf(stderr,"[NET] Bullet report queue full\n");
     }
     return 0;
@@ -333,7 +340,7 @@ int netplay_take_hit(LanDelivery *out)
 {
     if (!netplay_active || !flow.active || !authoritative() || !async_match ||
         stage!=ROUND || netplay_transition) return 0;
-    while (lan_pop_hit(&flow.incoming,out)) {
+    while (lan_pop_hit(&contacts.incoming,out)) {
         unsigned victim=out->hit.victim;
         if (out->hit.life==deaths[victim] && (connected_mask&(1u<<victim)) &&
             (connected_mask&(1u<<out->shooter))) return 1;
@@ -1543,10 +1550,8 @@ static PartyInput party_sample(XBOX_GAMEPAD local)
             *players[slot].health>0)
             out.control.movement_life=deaths[slot]+1;
         LanDelivery event;
-        /* A burst after a stall can span packets. Send the launch records
-         * before asking the receiver to consume any of them. */
-        for (int j=0;j<2 && flow.sent_launches==flow.launched &&
-                         lan_pop_hit(&flow.outgoing,&event);j++)
+        /* Contacts must not wait behind a backlog of unrelated launches. */
+        for (int j=0;j<2 && lan_pop_hit(&contacts.outgoing,&event);j++)
             out.control.hits[j]=event.hit;
     }
     out.world.captured_ms=enet_time_get();
@@ -1700,6 +1705,7 @@ static int stream_mode(int enable)
 {
     u_long mode=enable;
     if (!lan_is_enet(peer) && ioctlsocket(peer,FIONBIO,&mode)) return 0;
+    if (!enable || !flow.active) memset(&contacts,0,sizeof contacts);
     memset(&flow,0,sizeof flow);
     if (enable) {
         flow.active=1;
@@ -1776,19 +1782,17 @@ static void stream_frame(XBOX_GAMEPAD local)
             memcpy(&p,q->pad,sizeof p);
             if ((simulation || i!=slot) && q->screen==ROUND) {
                 if (stage==ROUND && (simulation || (!roster.simulation && slot==flow.rx.leader))) {
-                    LanShooter *sender=&flow.shooter[i];
-                    for (unsigned j=0;j<LAN_LAUNCH_BATCH;j++)
-                        lan_launch(sender,step,q->launches[j]);
+                    LanShooter *sender=&contacts.shooter[i];
                     for (int j=0;j<2;j++) {
                         LanImpact h=q->hits[j];
                         if (!h.serial) continue;
-                        if (lan_confirm_hit(sender,h,i,roster.count,flow.rx.connected,
-                                            flow.rx.deaths,step) &&
-                            lan_enqueue_hit(&flow.incoming,i,h)) {
-                            ++flow.accepted;
-                        } else if (++flow.rejected<=20 || flow.rejected%100==0) {
-                            fprintf(stderr,"[NET] Hit rejected seat=%u serial=%u weapon=%08x victim=%u life=%u step=%u accepted=%u rejected=%u\n",
-                                i+1,h.serial,h.weapon,h.victim+1,h.life,step,flow.accepted,flow.rejected);
+                        const char *error=lan_hit_error(sender,h,i,roster.count,
+                                                        flow.rx.connected,flow.rx.deaths);
+                        if (!error && !lan_enqueue_hit(&contacts.incoming,i,h)) error="queue-full";
+                        if (!error) ++contacts.accepted;
+                        else if (++contacts.rejected<=20 || contacts.rejected%100==0) {
+                            fprintf(stderr,"[NET] Hit rejected seat=%u serial=%u weapon=%08x victim=%u life=%u step=%u accepted=%u rejected=%u reason=%s\n",
+                                i+1,h.serial,h.weapon,h.victim+1,h.life,step,contacts.accepted,contacts.rejected,error);
                         }
                     }
                 }
@@ -1915,7 +1919,7 @@ static void stream_frame(XBOX_GAMEPAD local)
         /* Send a stop or new press up to one frame early without changing
          * the 30 Hz rate. A whole flick between sends gets one sample. */
         DWORD clock_ms=enet_time_get();
-        int urgent=(flow.sent_moving && !moving) || flow.send_fire.count || flow.outgoing.count;
+        int urgent=(flow.sent_moving && !moving) || flow.send_fire.count || contacts.outgoing.count;
         if (!first_press && !flow.remaining && tick-flow.acked<lan_window(&flow.pacing) &&
             (LONG)(clock_ms-flow.due)>=(urgent ? -16 : 0)) {
             XBOX_GAMEPAD sendpad=local;

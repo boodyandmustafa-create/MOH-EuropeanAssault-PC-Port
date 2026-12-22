@@ -37,7 +37,7 @@ This launcher runs a hidden, muted game process on the server PC. It needs a GPU
 
 ### Two to four players through a server
 
-For in-game hosting, put lan_server.exe and lan_server.ini beside the game. Choose **Online > Dedicated > Host > Start Server**. The game starts a background server for one session and connects locally with the configured password. Back cancels the wait. Edit the adjacent INI before opening Host to set the server name, capacity (2, 3 or 4) and password.
+For in-game hosting, put lan_server.exe and lan_server.ini beside the game. Choose **Online > Dedicated > Host > Start Server**. The game starts a background server for one session and connects locally with the configured password. The lobby defaults to four slots. With two or three players connected, wait for friends or select **Start Server** again to begin setup. A full lobby starts automatically. Back cancels the wait. Settings lets you set the server name, password and maximum players. The in-game limit uses MenuCapacity in lan_server.ini. Existing standalone Players=2 settings no longer force a two-person menu lobby.
 
 For a persistent server running separately, follow these steps.
 
@@ -149,7 +149,7 @@ This correction is bounded to 700 ms of history. It skips stale samples, discont
 
 ### Direct bullet hits
 
-In streamed LAN and Dedicated matches the shooter's game reports direct player impacts for aimed shots and hip fire. The relay identifies the sender by seat. The host or simulation worker checks the victim's current life, report order, an unused matching projectile launch from the shooter in the last 90 network steps and damage bounds. It applies the contact through the game's multiplayer damage handler once, even if its own simulated bullet misses. The authority decides health, kills and score. Reports carry no guest addresses or replacement health totals.
+In streamed LAN and Dedicated matches the shooter's game reports direct player impacts for aimed shots and hip fire. The relay identifies the sender by seat. The host or simulation worker checks the victim's current life, report order, connected seats and damage bounds. It trusts the shooter’s contact without requiring a separate launch record. A modified client can fabricate hits with new serial numbers. It applies the contact through the game's multiplayer damage handler once, even if its own simulated bullet misses. The authority decides health, kills and score. Reports carry no guest addresses or replacement health totals.
 
 Play with trusted peers. The checks cannot prove where a modified client aimed or whether a shot went through cover. A delayed hit can arrive after the victim moves behind cover. A report for a previous life cannot damage a respawned player. Melee, splash damage, environmental hazards, offline splitscreen, legacy direct connections and forced lockstep retain their existing damage paths.
 

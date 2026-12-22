@@ -346,13 +346,18 @@ int main(void) {
     }
     game_remote_draw(1); game_remote_draw(0);
     tick+=16000;
-    for(unsigned i=0;i<4;i++) MEMF(game_online_actor(i)+0x1060)=.05f;
+    for(unsigned i=0;i<4;i++) {
+        MEMF(game_online_actor(i)+0x1060)=.05f;
+        MEMF(game_online_actor(i)+0x1068)=.08f;
+    }
     memcpy(saved,mem,sizeof mem);
     game_remote_draw(1);
     for(unsigned i=0;i<4;i++) {
         unsigned a=game_online_actor(i);
         assert((MEMF(a+0x1060)<.05f)==(i!=1));
         assert((MEMF(a+0x1860)<0)==(i!=1));
+        assert((MEMF(a+0x1068)<.08f)==(i!=1));
+        assert(fabsf(MEMF(a+0x1068)-MEMF(a+0x1868)-.08f)<.00001f);
     }
     game_remote_draw(0); game_remote_draw(0);
     assert(!memcmp(saved,mem,sizeof mem));

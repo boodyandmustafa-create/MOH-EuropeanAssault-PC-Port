@@ -47,6 +47,27 @@ static int lan_visual_step(LanVisual *v,uint32_t actor,uint32_t life,double now,
     return 1;
 }
 
+/* Vertical displacement is independent of the horizontal gait. Follow
+ * jump arcs in render time, never coast past a landing or blend a warp. */
+typedef struct { uint32_t actor,life; double stamp; float z,v; } LanHeight;
+
+static float lan_height_step(LanHeight *s,uint32_t actor,uint32_t life,double now,float z)
+{
+    float dt=(float)(now-s->stamp), error=s->z-z;
+    if (!isfinite(z)) { s->actor=0; return 0; }
+    if (s->actor!=actor || s->life!=life || dt<0 || dt>.15f || fabsf(error)>.65f) {
+        *s=(LanHeight){actor,life,now,z,0};
+        return 0;
+    }
+    float rate=50.f, decay=expf(-rate*dt), r=error*rate+s->v;
+    float offset=(error+dt*r)*decay;
+    float v=(s->v-rate*dt*r)*decay;
+    if (offset*error<=0 || fabsf(offset)>fabsf(error)) offset=v=0;
+    offset=fmaxf(-.12f,fminf(.12f,offset));
+    *s=(LanHeight){actor,life,now,z+offset,v};
+    return offset;
+}
+
 /* USA 11EFAC has already moved the controller. Its horizontal displacement
  * per simulation tick drives the run blend. A packet-sized correction is
  * not a change of gait. Average two overlapping four-tick windows so a

@@ -161,7 +161,7 @@ int main(void)
                 /* All four simulations see the same three impacts. Only
                  * the owner reports them, including a burst across packets. */
                 if (frame==58) {
-                    for (int j=0;j<3;j++) netplay_launch(1,123);
+                    /* No matching launch. Only the shooter observed contact. */
                     netplay_launch(1,456);
                     netplay_launch(1,789);
                 }
@@ -170,8 +170,12 @@ int main(void)
                         if (netplay_bullet(1,0,123,12,10.f+j)!=(player==0)) return 106;
                 }
                 LanDelivery d;
+                int drop=getenv("TEST_STREAM_DROP")!=NULL;
+                if (drop && (frame==15 || frame==145)) {
+                    if (netplay_bullet(2,0,123,12,frame==15 ? 10.f : 11.f)!=(player==0)) return 117;
+                }
                 while (netplay_take_hit(&d)) {
-                    if (player || d.shooter!=1 || d.hit.victim!=0 || d.hit.damage!=10.f+hits)
+                    if (player || d.shooter!=(drop ? 2 : 1) || d.hit.victim!=0 || d.hit.damage!=10.f+hits)
                         return 107;
                     ++hits;
                 }
@@ -203,7 +207,7 @@ int main(void)
                 last=remote;
                 Sleep(interval);
             }
-            if (!player && !getenv("TEST_STREAM_DROP") && hits!=3) return 108;
+            if (!player && hits!=(getenv("TEST_STREAM_DROP") ? 2 : 3)) return 108;
             if (!getenv("TEST_STREAM_DROP") && xyz[1][0]!=2.f) return 110;
             if (updates<18 || frame<90) return 45;
             if (!player && angles!=14 && !getenv("TEST_STREAM_DROP")) return 97;
