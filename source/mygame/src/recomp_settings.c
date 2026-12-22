@@ -176,6 +176,7 @@ void   game_fire_set(int idx);
 const char *game_fire_name(int idx);
 const char *game_lod_name(int idx);
 extern volatile int g_gpu_fxaa;
+volatile LONG g_auto_aim=1;
 int  mkb_get_icon_mode(void);
 void mkb_set_icon_mode(int mode);
 int  mkb_get_icon_style(void);
@@ -372,6 +373,7 @@ static void rs_save_known(FILE *f)
     fprintf(f, "fog=%.1f\n", nv2a_fog_mult_get());
     fprintf(f, "aniso=%d\n", g_gpu_aniso);
     fprintf(f, "fxaa=%d\n", g_gpu_fxaa);
+    fprintf(f, "auto_aim=%ld\n", g_auto_aim);
     fprintf(f, "language=%s\n", s_lang_list[s_lang]);
     fprintf(f, "menu_lang=%s\n", s_mlang_list[s_mlang]);
     if (s_win_user)
@@ -578,6 +580,8 @@ void rs_startup(void)
         } else if (!strncmp(line, "aniso=", 6)) {
             int a = atoi(line + 6);
             g_gpu_aniso = a == 2 || a == 4 || a == 8 || a == 16 ? a : 1;
+        } else if (!strncmp(line, "auto_aim=", 9)) {
+            g_auto_aim = atoi(line + 9) != 0;
         } else if (!strncmp(line, "fxaa=", 5)) {
             g_gpu_fxaa = atoi(line + 5) != 0;
         } else if (!strncmp(line, "widescreen=", 11)) {          /* written by the launcher; the ini wins over the environment */
@@ -969,6 +973,8 @@ static void a_sens(int d)
     double v = mkb_get_sens() + 0.1 * d;
     mkb_set_sens(v < 0.1 ? 0.1 : v > 5.0 ? 5.0 : (double)(int)(v * 10.0 + 0.5) / 10.0);
 }
+static void t_autoaim(char *o, size_t n) { snprintf(o,n,"%s",g_auto_aim ? "On" : "Off"); }
+static void a_autoaim(int d) { (void)d; InterlockedExchange(&g_auto_aim,!g_auto_aim); }
 static void t_inv(char *o, size_t n)  { snprintf(o, n, "%s", mkb_get_invert_y() ? "On" : "Off"); }
 static void a_inv(int d)              { (void)d; mkb_set_invert_y(!mkb_get_invert_y()); }
 static void t_fps(char *o, size_t n)  { snprintf(o, n, "%d", s_fps_list[s_fps]); }
@@ -1120,6 +1126,7 @@ static const RsRow k_rows[] = {
     { "Rain size",           "size of the rain particles", t_rsize, a_rsize, NULL, rain_is_on, "turn Rain on first" },
     { "Rain speed",          "how fast the rain falls", t_rspeed, a_rspeed, NULL, rain_is_on, "turn Rain on first" },
     { "FPS counter",         "live",             t_fpsc, a_fpsc, NULL   },
+    { "Auto aim",            "Off disables automatic camera tracking of enemy targets. Recoil and scope sway stay active.", t_autoaim, a_autoaim, NULL },
     { "Mouse sensitivity",   "live",             t_sens, a_sens, NULL   },
     { "Invert mouse Y",      "live",             t_inv,  a_inv,  NULL   },
     { "Cutscenes",           "Enter / Space / Esc / A / Start skips", t_cut, a_cut, NULL },
@@ -1170,7 +1177,7 @@ static const struct { const char *name; const char *rows[RS_CATMAX]; } k_cat_def
                    "Blood duration", "Keep corpses (experimental)", "Corpse fix (60 Hz physics)", "Screen blood", "Blood stains", "Stain limit", "Screen dirt", "Rain", "Screen rain",
                    "Rain amount", "Rain size", "Rain speed", NULL } },
     { "Audio", { "Stereo sound", "Pain sounds", "Pain volume", "Breathing sound", "Breathing volume", NULL } },
-    { "Controls", { "Controls", "Button prompts", "Gamepad icons", "Mouse sensitivity", "Invert mouse Y",
+    { "Controls", { "Controls", "Button prompts", "Gamepad icons", "Auto aim", "Mouse sensitivity", "Invert mouse Y",
                     "Grenade macro", "Split-screen pads", NULL } },
     { "Mods and tools", { "Freecam", "Freecam world", "Freecam speed", "Map editor", "Replaced textures", "Dump textures", "Dump sounds (WAV)", NULL } },
     { "Cheats", { "Cheats: *", "Super Accuracy", "Squad mates", NULL } },

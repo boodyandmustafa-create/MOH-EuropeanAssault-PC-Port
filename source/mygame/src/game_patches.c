@@ -464,7 +464,10 @@ void game_remote_draw(int begin)
         if (body<0x80000000u || body>=0x83ffe000u || MEM32(body)!=0x3157f0) continue;
         float x=MEMF(body+0x60),y=MEMF(body+0x64),dx,dy,angle;
         float yaw=atan2f(MEMF(body+0x34),MEMF(body+0x30));
-        float dz=lan_height_step(&height[i],actor,life,now,MEMF(body+0x68));
+        extern float netplay_draw_height(unsigned,unsigned,float);
+        float raw_z=MEMF(body+0x68);
+        float z=netplay_draw_height(i,life,raw_z);
+        float dz=(z-raw_z)+lan_height_step(&height[i],actor,life,now,z);
         if (!lan_visual_step(&history[i],actor,life,now,x,y,yaw,&dx,&dy,&angle)) continue;
         shift_draw_node(body,x,y,dx,dy,dz,angle);
         /* The world gun is attached to AvatarBody. The inventory item

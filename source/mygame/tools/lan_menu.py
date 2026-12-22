@@ -90,7 +90,7 @@ def menu(apt, const):
         struct.pack_into('<6f',clip,16,scale,0,0,scale,x,y)
         put(clip,40,0xffffffff,0,0,string(name),0xffffffff,0)
         return add(a,clip)
-    def update(branch,parent=None):
+    def update(branch,parent,back):
         # field.text = extern.LAN... through the same accessor as extern.sku
         code = bytearray()
         def op(opcode,*args):
@@ -103,6 +103,8 @@ def menu(apt, const):
         for field in fields:
             pool += ['read'+field,'LAN'+field]
         pool += ['LANReady', 'MP_SplitScreen', 'LANEditing']
+        if back:
+            pool.append('LANReturn'+back[0])
         op(0x88,len(pool),add(a,words(*(new(text(v)) for v in pool))))
         for i in range(len(fields)):
             push(2+i*2)
@@ -111,6 +113,13 @@ def menu(apt, const):
             code.append(0x1c)
             push(3+i*2)
             code.extend([0x4e,0x4f])
+        if back:
+            push(1)
+            code.append(0x1c)
+            push(len(pool)-1)
+            code.extend([0x4e,0x12])
+            op(0x9d,9)
+            code.extend(words(0x81,back[1])+bytes([6]))
         if branch: return code
         if parent is not None:
             # Keyboard save/cancel and controller buttons both leave this
@@ -131,6 +140,31 @@ def menu(apt, const):
         op(0x96,2,add(a,words(0xa45,new((8,3+2*len(fields))))))
         code.extend([0x3d,0x17])
         return code
+
+    def clear_footer():
+        # _level0.mcHelp.killIcons() removes the previous prompt layout.
+        def push(*args, after_op=False):
+            return bytes([0x96]) + bytes(2 if after_op else 3) + words(len(args),add(a,words(*args)))
+        return script(words(0x88,3,add(a,words(0xa00,0xa01,0xa61))) +
+                      push(new((7,0)),new((8,0))) + bytes([0x1c]) +
+                      push(new((8,1)),after_op=True) + bytes([0x4e]) +
+                      push(new((8,2)),after_op=True) + bytes([0x52,0x17,0]))
+
+    def select_back_footer():
+        # Copy only the title movie's two-icon mcHelp.displayIcons call.
+        # Stop before it registers the campaign back handler. Each page
+        # needs private operands because APT fixes pointers up in place.
+        code = bytearray(a[0x1dbcc:0x1dc2e])
+        code[12:14] = bytes([0x96,0])  # omit stop() so page updates run
+        for off in range(8, len(code), 12):
+            ptr = read(code, off)
+            size = 4 * read(code, off-4)
+            put(code, off, add(a, a[ptr:ptr+size]))
+        return script(code + bytes([0]))
+
+    # Returning to the title restores its single Select prompt.
+    n,start = struct.unpack_from('<II',frames,139*8)
+    put(frames,139*8,n+1,add(a,a[start:start+4*n]+words(clear_footer())))
 
     def focus(names):
         # Clone the title's active__mainmenu controller with the visible controls.
@@ -156,17 +190,19 @@ def menu(apt, const):
         return add(a,clip)
 
     # Each page has its own timeline and explicit parent. Back never opens a socket.
+    parents = {'Online':'Back','Local':'Online','Dedicated':'Online'}
     pages = {
-        'Online': [('LAN','Local'),('Dedicated','Dedicated'),('Back','Back')],
-        'Local': [('Host','Host'),('Join','Join'),('Back','Online')],
-        'Dedicated': [('Host','ServerHost'),('Join','ServerJoin'),('Back','Online')],
+        'Online': [('LAN','Local'),('Dedicated','Dedicated')],
+        'Local': [('Host','Host'),('Join','Join')],
+        'Dedicated': [('Host','ServerHost'),('Join','ServerJoin')],
     }
     for role in ('Host','Join','ServerHost','ServerJoin'):
         pages[role] = [('Start Server' if role=='ServerHost' else 'Host Game' if role=='Host' else 'Join Game',
-                        'Start'+role),('Settings','Edit'+role),('Back','Dedicated' if role.startswith('Server') else 'Local')]
+                        'Start'+role),('Settings','Edit'+role)]
+        parents[role] = 'Dedicated' if role.startswith('Server') else 'Local'
     for role in ('Host','Join','ServerHost','ServerJoin'):
-        pages['Edit'+role] = [('Next Field','Next'+role),('Save','Save'+role),('Cancel','Cancel'+role)]
-    callbacks = [('Back',139)]
+        pages['Edit'+role] = [('Next Field','Next'+role),('Save','Save'+role)]
+    callbacks = []
     targets = {}
     for page,items in pages.items():
         first = len(frames)//8
@@ -178,7 +214,12 @@ def menu(apt, const):
             callbacks.extend((action,first) for _,action in items)
         elif not branch:
             callbacks.append(('Start'+page,first))
-        names = ['lanStart','lanSecond','lanBack']
+        # Back is a mapped action, never a third focusable row.
+        back = None
+        if parent is None:
+            dest = parents[page]
+            back = (dest,139 if dest=='Back' else targets[dest])
+        names = ['lanStart','lanSecond']
         controls = []
         for i,(label,action) in enumerate(items):
             clip = button(names[i],names[i-1],names[(i+1)%len(items)],45-i,label,action)
@@ -200,9 +241,9 @@ def menu(apt, const):
         put(logo,52,string('lanLogo'))
         frame(add(a,backdrop),add(a,logo),add(a,a[0x8c00:0x8c40]),decoration(0x19ed8,22,38.75),decoration(0x19f18,23,-31.5),
               decoration(0x19f18,24,197.5))
-        frame(*controls,*labels)
-        frame(focus(names))
-        frame(script(update(branch,parent)+bytes([0])))
+        frame(*controls,*labels,clear_footer())
+        frame(focus(names),select_back_footer())
+        frame(script(update(branch,parent,back)+bytes([0])))
         frame(script(words(0x81,first+2)+bytes([6,0])))
         frame(*(add(a,words(4,depth)) for depth in (1,8,22,23,24,25,26,27,28,29,43,44,45,48,57)))
     put(a,0x91c,len(frames)//8,add(a,frames))

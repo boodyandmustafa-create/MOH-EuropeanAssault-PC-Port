@@ -239,6 +239,30 @@ int netplay_result_name(unsigned seat, char *out) {
     return 1;
 }
 static unsigned eax,esp;
+#undef MEM32
+#undef MEM8
+static unsigned profile;
+volatile long g_auto_aim=1;
+static unsigned tracking[128];
+#define MEM32(a) tracking[(a)/4]
+static int track_target(void) {
+    unsigned edi=0;
+loc_0011C65E: ;
+    return 1;
+loc_0011C6C7: ;
+    return 0;
+}
+#undef MEM32
+#define MEM32(a) ((a)==0x3888C0 ? profile : 0)
+#define MEM8(a) mem[(a)&255]
+static void medkit(void) {
+loc_00158650: ;
+    eax=99;
+}
+#undef MEM32
+#undef MEM8
+#define MEM32(a) mem[a]
+#define MEM8(a) mem[a]
 uint32_t xbox_HeapAlloc(uint32_t size,uint32_t align) {
     assert(size==64 && align==16);
     return 128;
@@ -248,6 +272,15 @@ loc_0012146C: ;
     eax=99;
 }
 int main(void) {
+    tracking[0x190/4]=123;
+    assert(track_target() && tracking[0x190/4]==123);
+    g_auto_aim=0;
+    assert(!track_target() && !tracking[0x190/4]);
+    netplay_active=0; medkit(); assert(eax==99 && esp==0);
+    netplay_active=1; medkit(); assert(eax==0x51D63C && mem[60]=='0' && !mem[61]);
+    netplay_active=0; profile=0x3864D8; mem[(profile+0x1ED4)&255]=16;
+    medkit(); assert(eax==0x51D63C);
+    esp=0;
     actor_name();
     assert(eax==99 && esp==0);
     online=1;
@@ -344,6 +377,7 @@ static unsigned tick;
 static unsigned patch_tick(int n) { return tick; }
 static unsigned game_online_actor(unsigned i) { return 0x80001000+i*0x3000; }
 static unsigned netplay_voice_life(unsigned i) { return 1; }
+float netplay_draw_height(unsigned i,unsigned life,float body) { return i==0 ? 0 : body; }
 """ + draw + """
 int main(void) {
     for(unsigned i=0;i<4;i++) {
@@ -382,6 +416,14 @@ int main(void) {
     }
     game_remote_draw(0); game_remote_draw(0);
     assert(!memcmp(saved,mem,sizeof mem));
+    for (int i=0;i<60;i++) {
+        tick+=16667;
+        unsigned b=game_online_actor(0)+0x1000;
+        MEMF(b+0x68)=i%2 ? .125f : -.125f;
+        game_remote_draw(1);
+        assert(fabsf(MEMF(b+0x68))<.00001f);
+        game_remote_draw(0);
+    }
 }
 """)
     subprocess.run(["gcc","-std=c11","-O2","-I",Path(__file__).resolve().parents[1]/"src",src,"-o",exe],check=True)

@@ -26,6 +26,7 @@ void netplay_name(char *s) { strcpy(s,"TestPlayer"); }
 void netplay_remote_name(const char *s) { if (!strcmp(s,"TestPlayer")) attached=1; }
 void netplay_attach(SOCKET s,int host) { netplay_active=1; lan_close(s); WSACleanup(); }
 const char *netplay_label(const char *s) { return NULL; }
+volatile LONG g_online_back_presses;
 void netplay_title_active(void) {}
 int netplay_key(unsigned key) { return 0; }
 int net_menu_command(const char *);
@@ -35,6 +36,11 @@ int net_address_key(unsigned);
 
 static int test_fragments(void)
 {
+    net_menu_command("LANOnline");
+    if (strcmp(net_menu_value("LANReturnBack"),"0")) return 130;
+    g_online_back_presses++;
+    if (strcmp(net_menu_value("LANReturnBack"),"1") ||
+        strcmp(net_menu_value("LANReturnBack"),"0")) return 131;
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2,2),&wsa)) return 20;
     struct sockaddr_in a={0};

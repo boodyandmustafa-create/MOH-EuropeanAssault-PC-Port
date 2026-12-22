@@ -23,7 +23,7 @@ def setup():
                 shutil.copytree(item,dst,dirs_exist_ok=True)
             else: os.replace(item,dst)
         os.replace(temp/'lan_menu.viv',root/'lan_menu.viv')
-        (root/'lan_host'/'menu-v2.ready').touch()
+        (root/'lan_host'/'menu-v3.ready').touch()
 
 if __name__=='__main__':
     try: setup()

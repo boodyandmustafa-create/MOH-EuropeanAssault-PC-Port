@@ -601,9 +601,12 @@ failed:
 
 /* The game dispatches APT callbacks and frame ticks on the same thread. */
 static void edit_key(char c);
+extern volatile LONG g_online_back_presses;
+static LONG page_back;
 int net_menu_command(const char *name)
 {
     if (strncmp(name,"LAN",3)) return 0;
+    page_back=g_online_back_presses;
     fprintf(stderr,"[LAN] %s\n",name);
     if (!strcmp(name,"LANOnline") || !strcmp(name,"LANLocal") ||
         !strcmp(name,"LANDedicated") || !strcmp(name,"LANBack")) {
@@ -708,7 +711,20 @@ const char *net_menu_value(const char *key)
 {
     extern int netplay_active;
     static int resumed;
-    if (!strcmp(key,"LANEditing")) return editing==2 ? "1" : "0";
+    if (!strcmp(key,"LANEditing")) {
+        if (editing==2 && page_back!=g_online_back_presses) net_menu_command("LANCancel");
+        return editing==2 ? "1" : "0";
+    }
+    if (!strncmp(key,"LANReturn",9)) {
+        if (netplay_active || page_back==g_online_back_presses) return "0";
+        const char *parent=key+9;
+        if (!strcmp(parent,"Back")) net_menu_command("LANBack");
+        else if (!strcmp(parent,"Online")) net_menu_command("LANOnline");
+        else if (!strcmp(parent,"Local")) net_menu_command("LANLocal");
+        else if (!strcmp(parent,"Dedicated")) net_menu_command("LANDedicated");
+        else return "0";
+        return "1";
+    }
     if (!strcmp(key,"LANReady")) {
         if (!enter_setup || !netplay_active) return "0";
         enter_setup = 0;

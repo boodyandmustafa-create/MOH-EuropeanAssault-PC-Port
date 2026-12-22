@@ -63,6 +63,7 @@ static struct {
     PartyStep rx;
     PartyReader reader;
     LanTrack tracks[PARTY_MAX];
+    struct { float z; uint32_t life,stamp; } height[PARTY_MAX];
     LanLook look[PARTY_MAX];
     unsigned track_leader;
     XBOX_GAMEPAD remote[PARTY_MAX],buttons;
@@ -1826,6 +1827,16 @@ static void reconnect_frame(void)
     if (netplay_pause) netplay_pause();
 }
 
+/* Use the remote owner's feet for rendering. The guest's vertical
+ * controller integrates gravity a second time between network updates. */
+float netplay_draw_height(unsigned seat,unsigned life,float body)
+{
+    if (seat>=PARTY_MAX || seat==slot || !flow.active || !life ||
+        flow.height[seat].life!=life || GetTickCount()-flow.height[seat].stamp>200)
+        return body;
+    return flow.height[seat].z;
+}
+
 static void stream_frame(XBOX_GAMEPAD local)
 {
     DWORD now=GetTickCount();
@@ -1951,6 +1962,9 @@ static void stream_frame(XBOX_GAMEPAD local)
                 (!authoritative() && !prediction[i].spawned) || prediction[i].teleported ||
                 !(*p.health>0) || (pending_death&(1u<<i)) ||
                 !lan_track_render(&flow.tracks[i],clock_ms,now-flow.last,target)) continue;
+            flow.height[i].z=target[2];
+            flow.height[i].life=flow.rx.deaths[i]+1;
+            flow.height[i].stamp=now;
             /* The timeline already interpolates. Keep native animation
              * input but discard duplicate movement from the remote pad. */
             float gap=0;

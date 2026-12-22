@@ -196,6 +196,30 @@ def install_presentation(gen):
             MEM32(edi+4)=(uint32_t)points;
         }
     }"""
+    # After enemy identification, use the game's own tracking-disabled
+    # branch. Forget the old target so enabling it cannot replay a turn.
+    edits[0x11C65E] = """
+    {
+        extern volatile long g_auto_aim;
+        if (!g_auto_aim) {
+            MEM32(edi+0x190)=0;
+            MEM32(edi+0x1B0)=MEM32(edi+0x1B4)=0;
+            goto loc_0011C6C7;
+        }
+    }"""
+    # MedkitCount formats the campaign inventory into a shared HUD string.
+    # Return a zero only for multiplayer and leave actual inventory alone.
+    edits[0x158650] = """
+    {
+        extern int netplay_active;
+        if (netplay_active || (MEM32(0x3888C0)==0x3864D8 && (MEM8(0x3864D8+0x1ED4)&0x10))) {
+            eax=0x51D63C;
+            MEM8(eax)='0';
+            MEM8(eax+1)=0;
+            esp+=4;
+            return;
+        }
+    }"""
     # Actor name getter. EAX is the zero-based seat returned by the
     # actor's controller lookup. Keep the profile untouched, even if
     # several seats share the same local profile.

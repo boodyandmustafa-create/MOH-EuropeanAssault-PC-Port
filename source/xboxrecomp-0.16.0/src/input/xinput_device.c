@@ -103,13 +103,23 @@ void (*g_xbox_input_filter)(XBOX_INPUT_STATE *pState);
 volatile long g_input_block;                 /* the settings overlay owns the input */
 volatile unsigned long g_input_inject_b_until;
 
+volatile LONG g_online_back_presses;
 DWORD (*xbox_network_input)(DWORD, XBOX_INPUT_STATE *);
 DWORD xbox_InputPollLocal(DWORD dwPort, XBOX_INPUT_STATE *pState);
 
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     if (xbox_network_input) return xbox_network_input(dwPort, pState);
-    return xbox_InputPollLocal(dwPort, pState);
+    DWORD rc=xbox_InputPollLocal(dwPort, pState);
+    /* Observe the final mapped Back action without polling the pad twice.
+     * The online movie samples the counter on its own slower timeline. */
+    if (!dwPort) {
+        static LONG held;
+        LONG down=rc==ERROR_SUCCESS && pState && pState->Gamepad.bAnalogButtons[XBOX_BUTTON_B]>32;
+        if (!InterlockedExchange(&held,down) && down)
+            InterlockedIncrement(&g_online_back_presses);
+    }
+    return rc;
 }
 
 DWORD xbox_InputPollLocal(DWORD dwPort, XBOX_INPUT_STATE *pState)
