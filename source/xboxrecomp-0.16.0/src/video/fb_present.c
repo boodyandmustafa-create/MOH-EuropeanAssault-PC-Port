@@ -369,6 +369,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 
     case WM_KEYDOWN: {
         extern int (*g_net_address_key)(unsigned);
+        if (w==VK_TAB && (l & (1L<<30)) && g_net_address_key) return 0;
         if (g_net_address_key && g_net_address_key((unsigned)w)) return 0;
     }
     case WM_SYSKEYDOWN:

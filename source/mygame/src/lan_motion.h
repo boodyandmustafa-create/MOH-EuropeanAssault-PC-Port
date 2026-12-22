@@ -71,9 +71,15 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
         } else if (m->moving) m->settling=0;
         else if (dist<.0064f) { m->remaining=0; return 0; }
     }
-    unsigned dt=m->last ? now-m->last : 17;
+    int has_interval=m->last!=0;
+    unsigned dt=has_interval ? now-m->last : 17;
     m->last=now;
-    if (snap || dist>=4.f || !isfinite(dist)) {
+    /* A late snapshot describes the acknowledged input, not the current
+     * pose. Snapping to it also deletes every step taken after that input.
+     * Preserve that displacement for ordinary horizontal disagreement.
+     * Native respawns, major warps and vertical impulses still snap. */
+    int walking_error=stream && local && reference && fabsf(delta[2])<1.f && dist<25.f;
+    if (snap || (dist>=4.f && !walking_error) || !isfinite(dist)) {
         for (int k=0;k<3;k++) xyz[k]=host[k];
         m->settling=m->count=m->remaining=0;
         m->teleported=1;
@@ -91,7 +97,10 @@ static int lan_correction(LanMotion *m, volatile float *xyz, const float *host,
     if (stream) {
         /* Replace unsmoothed error with the latest measurement. Do not
          * accumulate corrections during a burst or pause live movement. */
-        m->remaining=dt<33 ? 33 : dt;
+        /* A burst can deliver an update every render frame. Giving a
+         * 16 ms correction a 33 ms lifetime throws away half its budget
+         * when the next measurement replaces it. */
+        m->remaining=walking_error && has_interval && dt ? dt : (dt<33 ? 33 : dt);
         m->applied=now;
         for (int k=0;k<3;k++) m->pending[k]=delta[k]*factor;
         return 1;

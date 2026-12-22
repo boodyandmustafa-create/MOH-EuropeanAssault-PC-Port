@@ -2706,6 +2706,10 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
         const unsigned short *keys = in_menu && s_bind_menu[i][0] ? s_bind_menu[i] : s_bind[i];
         for (j = 0; j < 4 && keys[j] && !on; j++) {
             unsigned code = keys[j];
+            /* The online window handler owns Tab. Do not synthesize a
+             * second Back edge from the same raw keyboard press. */
+            extern volatile LONG g_netplay_view;
+            if (i==MKC_BACK && code==VK_TAB && g_netplay_view) continue;
             if (in_menu && keys == s_bind[i] && mkb_menu_key(code))
                 continue;                   /* that key belongs to the menu */
             if ((in_menu || g_network_menu_input) && (code == VK_UP || code == VK_DOWN || code == VK_LEFT || code == VK_RIGHT)

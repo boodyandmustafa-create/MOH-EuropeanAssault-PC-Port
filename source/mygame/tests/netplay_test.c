@@ -3,8 +3,8 @@
 #include "lan_scores.h"
 extern int netplay_key(unsigned);
 extern void (*netplay_board)(const char *);
-static int saw_board,saw_vote;
-static void check_board(const char *text) { if (text && strstr(text,"PLAYER") && strstr(text,"SCORE")) saw_board=1; if (text && strstr(text,"Vote: Up in Flames")) saw_vote=1; }
+static int saw_board,saw_vote,visible;
+static void check_board(const char *text) { visible=text!=NULL; if (text && strstr(text,"PLAYER") && strstr(text,"SCORE")) saw_board=1; if (text && strstr(text,"Vote: Up in Flames")) saw_vote=1; }
 #include <stdlib.h>
 #include "input/xinput_xbox.h"
 
@@ -48,6 +48,8 @@ DWORD xbox_InputPollLocal(DWORD port, XBOX_INPUT_STATE *state)
 {
     if (port) abort();
     state->Gamepad = sample(player);
+    if (getenv("TEST_PARTY") && !getenv("TEST_ENTRY") &&
+        ((frame>=18 && frame<=21) || frame==25)) state->Gamepad.wButtons|=32;
     return ERROR_SUCCESS;
 }
 
@@ -204,6 +206,7 @@ int main(void)
                 if (!xbox_network_input || xbox_network_input(0,&result)) return 29;
                 unsigned buttons=result.Gamepad.wButtons |
                     (result.Gamepad.bAnalogButtons[0] ? 16 : 0);
+                if (!player && frame==12 && buttons!=8) return 108;
                 if (buttons && buttons!=last) {
                     if (presses>=4 || buttons!=expected[presses++]) return 32;
                 }
@@ -217,12 +220,16 @@ int main(void)
             netplay_screen("mp_creategame");
             if (player==3) Sleep(500);
             start=GetTickCount();
-            for (frame=1;frame<=50;frame++) netplay_frame();
+            for (frame=1;frame<=50;frame++) {
+                netplay_frame();
+                if (!player && frame==12 && (xbox_network_input(0,&result) ||
+                    result.Gamepad.wButtons!=8)) return 109;
+            }
             if (!xbox_network_input || GetTickCount()-start>300) return 33;
             for (;frame<650;frame++) {
                 netplay_frame();
                 if (!xbox_network_input || xbox_network_input(0,&result)) return 34;
-                if (result.Gamepad.wButtons==8) break;
+                if (result.Gamepad.bAnalogButtons[0]) break;
                 Sleep(4);
             }
             if (frame==650) return 35;
@@ -235,7 +242,7 @@ int main(void)
         if (g_network_menu_input) return 22;
         netplay_board=check_board;
         for (frame=1;frame<=180;frame++) {
-            if (frame==12) netplay_key(VK_TAB);
+            if (frame==12 || frame==15) netplay_key(VK_TAB);
             netplay_local_scores.valid=1;
             netplay_local_scores.row[1].score=worker?77:player+11;
             netplay_local_scores.row[0].kills=frame>20;
@@ -250,6 +257,7 @@ int main(void)
             if (frame>=2 && netplay_view!=player+1) return 21;
             int migrated=getenv("TEST_MIGRATE") && frame>80;
             if (frame>=2 && xyz[3][0]!=3+(independent?17:migrated)) return 22;
+            if (!worker && frame>=12 && visible!=((frame<15) || (frame>=18 && frame<25))) return 106;
             if (frame>=12 && (!saw_board || netplay_match_scores.row[1].score!=(independent?77:11+migrated) ||
                 netplay_match_scores.row[0].kills!=(frame>20))) return 24;
             if (getenv("TEST_MIGRATE") && !worker && !player && frame==80) return 0;
@@ -265,6 +273,10 @@ int main(void)
             netplay_key(player==3 ? VK_F7 : VK_F6);
             netplay_frame();
             if (!saw_vote) return 25;
+            extern int netplay_result_row(unsigned,int *,int *);
+            int score,points;
+            if (!worker && (independent || player) &&
+                (!netplay_result_row(1,&score,&points) || score!=(independent?77:11))) return 107;
         }
         printf("Seat %u passed 180 frames\n",player+1);
         return 0;

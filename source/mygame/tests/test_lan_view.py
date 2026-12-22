@@ -14,7 +14,8 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <stdint.h>
 #include <assert.h>
 volatile long g_netplay_view, g_lan_listener, g_lan_actor_order, g_online_return;
-static int invalid;
+static int invalid, waiting;
+int netplay_waiting_camera(void) { return waiting; }
 #define MEM32(addr) (invalid ? 0 : ebp + 1)
 #define MEMF(addr) (rects[((addr)-0x3C2FD0)/4])
 static float rects[5*28];
@@ -39,6 +40,9 @@ int main(void) {
     for (int seats = 1; seats <= 4; seats++) {
         for (int view = -1; view <= 9; view++) {
             g_netplay_view = view;
+            waiting=1;
+            if (view && seats==1) assert(render(1,0)==0);
+            waiting=0;
             unsigned expected = (1u << seats) - 1;
             if (seats > 1 && view) expected = 0;
             if (seats == 2 && view >= 1 && view <= 2) expected = 1u << (view-1);
@@ -218,6 +222,12 @@ static unsigned emitter_sp;
 void game_listener_emitter(uint32_t sp) { emitter_sp=sp; }
 #define PUSH32(a,b) ((void)0)
 uint32_t lan_local_actor(uint32_t fallback) { return online ? 42 : fallback; }
+int netplay_result_row(unsigned seat,int *score,int *points) {
+    if (!online) return 0;
+    *score=17+seat;
+    *points=3+seat;
+    return 1;
+}
 int netplay_result_name(unsigned seat, char *out) {
     if (!online) return 0;
     strcpy(out,seat ? "Second" : "First");
@@ -262,6 +272,9 @@ loc_00179187: ;
 loc_0013738B: ;
     assert(!movies);
     strcpy((char*)mem+80,"PLAYER 2");
+    unsigned edi=96,edx=0;
+loc_001753F6: ;
+    assert(!edx && !MEM32(edi+4));
 loc_001754D5: ;
     assert(!strcmp((char*)mem+80,"PLAYER 2"));
 loc_00149707: ;
@@ -270,6 +283,8 @@ loc_00149707: ;
 loc_00149894: ;
     assert(eax==42);
     mem[esi]=1;
+loc_001756D0: ;
+    assert(edx==18 && MEM32(edi+4)==4);
 loc_001757A8: ;
     assert(!strcmp((char*)mem+80,"Second") && eax==6);
     return 0;

@@ -80,6 +80,8 @@ static struct {
     LanPacing pacing;
     int pending, done, shared, sent;
     unsigned pulse, queued, repeat;
+    unsigned previewed, preview_pulse;
+    XBOX_GAMEPAD preview_pad;
     XBOX_GAMEPAD previous, queue[32], replay[PARTY_MAX];
 } entry;
 /* Only retain locally observed players between the look update and the
@@ -216,6 +218,10 @@ int netplay_shot_angles(unsigned i, float *pitch, float *yaw)
 
 enum Screen { OTHER, SEATS, SETTINGS, LOBBY, ROUND, RESULTS, PAUSE };
 static enum Screen stage;
+int netplay_waiting_camera(void)
+{
+    return netplay_active && stage==ROUND && netplay_player>1 && !leaving;
+}
 
 /* The guest can draw split cameras behind the lobby and round description
  * before the first synchronized look updates. The renderer filters only
@@ -245,7 +251,7 @@ static void measure_party(DWORD elapsed)
     last_ping=now;
 }
 static int stalled;
-static int local_paused;
+static int local_paused, score_down;
 static volatile LONG leave_requested, show_score;
 void (*netplay_pause)(void);
 void (*netplay_notice)(const char *);
@@ -255,7 +261,7 @@ static unsigned deaths[4], was_alive[4];
 LanScores netplay_local_scores,netplay_match_scores;
 int netplay_apply_scores;
 static unsigned delays[4], connected_mask;
-static DWORD board_until;
+static int board_open;
 void (*netplay_board)(const char *);
 void (*netplay_preview)(int);
 static float confirmed_hp[4];
@@ -339,7 +345,7 @@ static void result_choice(void)
     if (key==VK_F7) *choice=*choice==1 ? 0 : 1;
     else if (key==VK_F6) *choice=(*choice<2 || *choice==OPTIONS-1) ? 2 : *choice+1;
     else *choice=*choice<=2 ? OPTIONS-1 : *choice-1;
-    InterlockedExchange(&show_score,1);
+    InterlockedExchange(&show_score,2); /* vote feedback always opens */
 }
 
 /* Map votes recommend a choice. Only the host drives the native setup
@@ -358,11 +364,14 @@ static int result_winner(void)
 
 static void scoreboard(void)
 {
-    if (InterlockedExchange(&show_score,0)) board_until=GetTickCount()+4500;
-    if (!netplay_board || !board_until) return;
-    if ((!netplay_view && stage!=RESULTS) || (LONG)(board_until-GetTickCount())<=0) {
-        netplay_board(NULL);
-        board_until=0;
+    LONG request=InterlockedExchange(&show_score,0);
+    if (!netplay_board) return;
+    int was_open=board_open;
+    if (request==1) board_open=!board_open;
+    if (request==2) board_open=1;
+    if (!netplay_view && stage!=RESULTS) board_open=0;
+    if (!board_open) {
+        if (was_open) { netplay_board(NULL); if (netplay_preview) netplay_preview(0); }
         return;
     }
     char board[512];
@@ -408,6 +417,18 @@ static void clean_name(char *out,const char *input)
 
 /* MP_Stats sorts rows before formatting. Use its stored player index,
  * never the displayed row number. Leave offline profile strings alone. */
+/* The guest builds two temporary arrays before sorting the final rows.
+ * Read by controller, never by sorted rank. Leave profile totals alone. */
+int netplay_result_row(unsigned seat, int *score, int *points)
+{
+    const LanScores *s=&netplay_match_scores;
+    if (!netplay_active || authoritative() || !s->valid || seat>=(unsigned)netplay_seats ||
+        (stage!=ROUND && stage!=RESULTS)) return 0;
+    *score=s->teams ? s->team_score[s->team[seat]] : s->row[seat].score;
+    *points=s->row[seat].points;
+    return 1;
+}
+
 int netplay_result_name(unsigned seat, char *out)
 {
     if (!netplay_active || seat >= (unsigned)netplay_seats) return 0;
@@ -511,6 +532,11 @@ void netplay_screen(const char *name)
         int best=result_winner();
         if (best) notice(best<0 ? "Map vote tied" : maps[best]);
     }
+    if (board_open && netplay_board) netplay_board(NULL);
+    if (board_open && netplay_preview) netplay_preview(0);
+    board_open=0;
+    InterlockedExchange(&show_score,0);
+    entry.previewed=entry.preview_pulse=0;
     stage=next;
     if (party && entry.done && (next==SETTINGS || next==LOBBY || next==SEATS)) {
         /* Re-enter setup after results without resetting the wire sequence. */
@@ -784,7 +810,8 @@ static void detach(const char *reason)
     WSACleanup();
     if (netplay_notice) netplay_notice(reason);
     if (netplay_board) netplay_board(NULL);
-    board_until=0;
+    if (netplay_preview) netplay_preview(0);
+    board_open=score_down=0;
     netplay_transition=0;
     exit_view=netplay_render_view();
     if (stage!=OTHER)
@@ -1289,11 +1316,25 @@ static void party_entry(XBOX_GAMEPAD local)
     int state=0;
     ++entry.frames;
     queue_menu_press(local);
+    /* Only the settings owner previews navigation. Keep the ordered wire
+     * queue intact for other players. Never predict confirms or exits. */
+    if (!simulation && !slot && stage==SETTINGS && !entry.pulse && !entry.preview_pulse &&
+        entry.previewed<entry.queued) {
+        XBOX_GAMEPAD pad=entry.queue[entry.previewed];
+        XBOX_GAMEPAD direction={0};
+        direction.wButtons=pad.wButtons&15;
+        if (direction.wButtons && !memcmp(&direction,&pad,sizeof pad)) {
+            entry.preview_pad=direction;
+            entry.preview_pulse=7;
+            ++entry.previewed;
+        }
+    }
     if (!entry.pending && !entry.pulse) {
         memset(&entry.request,0,sizeof entry.request);
         /* Let the native controls initialize, but retain taps made during
          * the transition. Every peer must apply an accepted Ready together. */
         entry.sent=entry.queued && (stage!=LOBBY || age>=40);
+        if (stage==SETTINGS && entry.preview_pulse && !entry.previewed) entry.sent=0;
         if (entry.sent) memcpy(entry.request.control.pad,entry.queue,sizeof local);
         entry.request.control.count=(unsigned char)count;
         entry.request.control.latency=ping_ms;
@@ -1340,6 +1381,8 @@ static void party_entry(XBOX_GAMEPAD local)
             if (!entry.shared)
                 fprintf(stderr,"[NET] Shared menu %d at step %u\n",stage,tick);
             entry.shared=1;
+            int preview=entry.sent && entry.previewed;
+            if (preview) --entry.previewed;
             if (entry.sent && entry.queued) {
                 --entry.queued;
                 memmove(entry.queue,entry.queue+1,entry.queued*sizeof local);
@@ -1348,6 +1391,7 @@ static void party_entry(XBOX_GAMEPAD local)
             XBOX_GAMEPAD empty={0};
             for (unsigned i=0;i<roster.count;i++) {
                 if (i && stage==SETTINGS) continue;
+                if (preview && !i) continue;
                 memcpy(&entry.replay[i],r->input[i].pad,sizeof local);
                 if (memcmp(&entry.replay[i],&empty,sizeof local)) entry.pulse=7;
             }
@@ -1367,6 +1411,10 @@ static void party_entry(XBOX_GAMEPAD local)
         ++age;
         lobby_input();
     }
+    if (stage==SETTINGS && entry.preview_pulse) {
+        if (entry.preview_pulse>3) pads[0].Gamepad=entry.preview_pad;
+        --entry.preview_pulse;
+    }
     for (int i=0;i<netplay_seats;i++) pads[i].dwPacketNumber=entry.frames;
     ReleaseSRWLockExclusive(&lock);
 }
@@ -1377,6 +1425,8 @@ static PartyInput party_sample(XBOX_GAMEPAD local)
     out.control.step=tick;
     out.control.latency=ping_ms;
     out.world.scores=netplay_local_scores;
+    if (authoritative() && stage==RESULTS && netplay_match_scores.valid)
+        out.world.scores=netplay_match_scores;
     if (authoritative() && used) memcpy(out.world.flights,flights,used*sizeof(Flight));
     used=0;
     out.control.stamp=GetTickCount();
@@ -1436,7 +1486,9 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
     PartyControl *host=&all.input[leader];
     connected_mask=all.connected;
     for (int i=0;i<roster.count;i++) delays[i]=all.input[i].latency;
-    if (stage==ROUND && all.world_screen==ROUND && async_match) accept_scores(&all.world.scores);
+    if ((stage==ROUND || stage==RESULTS) &&
+        (all.world_screen==ROUND || all.world_screen==RESULTS) &&
+        (async_match || stage==RESULTS)) accept_scores(&all.world.scores);
     if (!authoritative() && async_match) {
         memcpy(flights,all.world.flights,sizeof flights);
         flight_stamp=GetTickCount();
@@ -1498,8 +1550,13 @@ static int apply_party_step(PartyStep all,uint32_t step,DWORD sent)
             reset |= gap>=1.f || consecutive<=2;
         }
         if (!flow.active || !local || reset || (then && GetTickCount()-then<=1800)) {
-            int changed=lan_live_pose(&prediction[i],p.xyz,a.pose,GetTickCount(),then,local,
+            DWORD now=GetTickCount();
+            float previous[3]={p.xyz[0],p.xyz[1],p.xyz[2]};
+            int changed=lan_live_pose(&prediction[i],p.xyz,a.pose,now,then,local,
                                        reset,flow.active,alive);
+            if (local && flow.active && changed==2 && !reset)
+                fprintf(stderr,"[NET] Local position reset step %u ack %u age %lu ms gap %.2f m\n",
+                        step,ack,(unsigned long)(now-then),sqrtf(lan_distance2(previous,a.pose)));
             if (alive && (!local || changed==2)) { *p.pitch=a.pose[3]; *p.yaw=a.pose[4]; }
         }
         if (*p.health>0 && a.health>0 && a.health<=100) *p.health=a.health;
@@ -1833,6 +1890,12 @@ void netplay_frame(void)
         local_paused=start;
         local.Gamepad.wButtons &= ~16;
     }
+    int score=(local.Gamepad.wButtons & XBOX_GAMEPAD_BACK)!=0;
+    if (!simulation && (netplay_view || stage==RESULTS)) {
+        if (score && !score_down) InterlockedExchange(&show_score,1);
+        local.Gamepad.wButtons &= ~XBOX_GAMEPAD_BACK;
+    }
+    score_down=score;
     int back=local.Gamepad.bAnalogButtons[1]>32;
     int leave=back && !back_down && (stage==SETTINGS || stage==SEATS ||
         (stage==LOBBY && !start_match && !(ready & (1u<<slot))));

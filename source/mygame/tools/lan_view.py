@@ -89,6 +89,16 @@ def install(gen):
             g_lan_listener = (long)ebp + 1;
         }
     }"""
+    # During loading the client can briefly receive the single-camera pass
+    # before its assigned split rectangle exists. Never expand that pass.
+    before_guard = hook
+    hook = hook.replace("        if (view && ebx > 1) {", """
+        extern int netplay_waiting_camera(void);
+        if (view && ebx == 1 && netplay_waiting_camera()) goto loc_00080CD4;
+        if (view && ebx > 1) {""")
+    if before_guard in body:
+        chunk.write_text(body.replace(before_guard,hook))
+        return
     if hook in body:
         return
     if mapped in body:
@@ -161,6 +171,17 @@ def install_presentation(gen):
     }
     callbacks = {0x7F260: 0x7F2E7, 0x179100: 0x179187}
     edits.update(callbacks)
+    # Supply the two values before the USA results code sorts the rows.
+    for site in (0x1753F6, 0x1756D0):
+        edits[site] = """
+    {
+        extern int netplay_result_row(unsigned, int *, int *);
+        int score, points;
+        if (netplay_result_row(esi, &score, &points)) {
+            edx=(uint32_t)score;
+            MEM32(edi+4)=(uint32_t)points;
+        }
+    }"""
     for site in (0x1754D5, 0x1757A8):
         edits[site] = """
     {

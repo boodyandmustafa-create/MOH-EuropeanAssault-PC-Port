@@ -45,8 +45,48 @@ static void test_contact(void)
     assert(!lan_contact(&history,&seen,&live,0,1310,&pitch,&yaw));
 }
 
+static void test_walking_reconciliation(void)
+{
+    /* 4 m/s walk. The authority is 2.2 m behind the sent pose and a
+     * further 1.8 m has been walked since that command. */
+    LanMotion m={.spawned=1,.moving=1};
+    float here[3]={2.2f,0,0},host[3]={0};
+    lan_record(&m,100,here);
+    here[0]=4;
+    int result=lan_live_pose(&m,here,host,550,100,1,0,1,1);
+    printf("Late walking reply: x=4 -> %.3f, teleport=%d\n",here[0],m.teleported);
+    fflush(stdout);
+    assert(result==1 && !m.teleported && here[0]==4);
+    for (unsigned t=566;t<2700;t+=16) {
+        float prev=here[0];
+        here[0]+=.064f;
+        lan_smooth(&m,here,t);
+        assert(here[0]>prev);
+        lan_record(&m,t,here);
+        host[0]=.004f*(t-100)-2.2f;
+        lan_live_pose(&m,here,host,t,t,1,0,1,1);
+        assert(!m.teleported);
+    }
+    assert(fabsf(here[0]-host[0])<.11f);
+    /* If the authority is blocked by a wall, the client must settle
+     * at the server position even when the player releases the stick. */
+    lan_moving(&m,0,2700);
+    host[0]=here[0]-3.5f;
+    for (unsigned t=2700;t<4500;t+=16) {
+        lan_smooth(&m,here,t);
+        lan_record(&m,t,here);
+        lan_live_pose(&m,here,host,t,t,1,0,1,1);
+        assert(!m.teleported);
+    }
+    assert(fabsf(here[0]-host[0])<.09f);
+    host[0]+=20;
+    lan_record(&m,4600,here);
+    assert(lan_live_pose(&m,here,host,4650,4600,1,0,1,1)==2);
+}
+
 int main(void)
 {
+    test_walking_reconciliation();
     test_contact();
     LanTrigger short_tap={0};
     short_tap.sight=(LanSight){.pitch=.1f,.yaw=.2f,.stamp=42,.view={.step=15,.live=3}};
