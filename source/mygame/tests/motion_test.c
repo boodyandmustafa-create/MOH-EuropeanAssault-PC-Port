@@ -1,4 +1,5 @@
 #include "lan_motion.h"
+#include "lan_visual.h"
 #include "lan_owner.h"
 #include "lan_impact.h"
 #include <assert.h>
@@ -213,8 +214,24 @@ static void test_look(void)
     printf("Remote turn variation %.4f -> %.4f\n",raw_change,shown_change);
 }
 
+static void test_visual(void)
+{
+    LanVisual v={0};
+    float dx,dy,turn;
+    assert(!lan_visual_step(&v,4,1,0,0,0,6.27f,&dx,&dy,&turn));
+    assert(lan_visual_step(&v,4,1,.016,.10f,.1f,.01f,&dx,&dy,&turn));
+    assert(turn<0 && turn>-.025f && hypotf(dx,dy)<=.08001f);
+    assert(lan_visual_step(&v,4,1,.032,.09f,.09f,2.f,&dx,&dy,&turn));
+    assert(v.x>.05f && v.x<.09f && fabsf(turn)<=.07f);
+    assert(!lan_visual_step(&v,4,2,.048,.1f,.1f,0,&dx,&dy,&turn));
+    assert(!lan_visual_step(&v,4,2,.064,4,.1f,0,&dx,&dy,&turn));
+    assert(!lan_visual_step(&v,4,2,.5,4,.1f,0,&dx,&dy,&turn));
+    assert(!lan_visual_step(&v,4,2,.52,NAN,0,0,&dx,&dy,&turn));
+}
+
 int main(void)
 {
+    test_visual();
     test_look();
     test_observer();
     LanOwner owner={0};

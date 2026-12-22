@@ -192,6 +192,8 @@ static int online, movies, shots;
 int netplay_active,netplay_view;
 uint32_t g_game_frames;
 """ + function(patches,"int game_fire_pending(") + r"""
+static int drawing;
+void game_remote_draw(int begin) { drawing=begin; }
 static int repeat(uint32_t esi) {
 loc_000A41ED: ;
     return 1;
@@ -263,6 +265,10 @@ loc_001B0C48: ;
 loc_001B1272: ;
 loc_001B0B00: ;
     assert(emitter_sp==esp);
+loc_00080C2B: ;
+    assert(drawing);
+loc_00080CD4: ;
+    assert(!drawing);
 loc_00183C90: ;
     assert(shots==1);
 loc_00136DA0: ;
@@ -302,6 +308,44 @@ loc_001757A8: ;
     subprocess.run(["gcc","-std=c11","-O2",src,"-o",exe],check=True)
     subprocess.run([exe],check=True)
     print("Online results and fallback listeners passed")
+    draw=patches[patches.index('#include "lan_visual.h"'):patches.index('/* The registration input')]
+    src.write_text("""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+static unsigned char mem[65536], saved[65536];
+#define MEM32(a) (*(uint32_t*)(mem+((a)&65535)))
+#define MEMF(a) (*(float*)(mem+((a)&65535)))
+static int netplay_active=1,netplay_view=2,netplay_seats=4;
+static unsigned tick;
+static unsigned patch_tick(int n) { return tick; }
+static unsigned game_online_actor(unsigned i) { return 0x80001000+i*0x3000; }
+static unsigned netplay_voice_life(unsigned i) { return 1; }
+""" + draw + """
+int main(void) {
+    for(unsigned i=0;i<4;i++) {
+        unsigned a=game_online_actor(i),b=a+0x1000,w=a+0x1800;
+        MEM32(a+0x54)=b; MEM32(b)=0x3157f0; MEMF(a+0x3b0)=100;
+        MEM32(b+0x1c)=w; MEM32(w+0x18)=b;
+        MEMF(b+0x30)=MEMF(b+0x6c)=MEMF(w+0x6c)=1;
+    }
+    game_remote_draw(1); game_remote_draw(0);
+    tick=16000;
+    for(unsigned i=0;i<4;i++) MEMF(game_online_actor(i)+0x1060)=.05f;
+    memcpy(saved,mem,sizeof mem);
+    game_remote_draw(1);
+    for(unsigned i=0;i<4;i++) {
+        unsigned a=game_online_actor(i);
+        assert((MEMF(a+0x1060)<.05f)==(i!=1));
+        assert((MEMF(a+0x1860)<0)==(i!=1));
+    }
+    game_remote_draw(0); game_remote_draw(0);
+    assert(!memcmp(saved,mem,sizeof mem));
+}
+""")
+    subprocess.run(["gcc","-std=c11","-O2","-I",Path(__file__).resolve().parents[1]/"src",src,"-o",exe],check=True)
+    subprocess.run([exe],check=True)
+    print("Remote body draw, local exclusion and exact restoration passed")
 
     manual = (Path(__file__).resolve().parents[1]/"src/recomp_manual.c").read_text(encoding="utf-8")
     src.write_text("""

@@ -394,6 +394,73 @@ static void online_step_position(uint32_t emitter,uint32_t actor)
     eax=save_a; ecx=save_c; edx=save_d;
 }
 
+extern unsigned netplay_voice_life(unsigned);
+#include "lan_visual.h"
+
+/* The USA split-screen renderer reads the avatar and attached mesh world
+ * matrices here. Restore them before leaving this viewport. Never move the
+ * controller, camera, projectile origin or the actor's simulation pose. */
+typedef struct { uint32_t node; float original[16]; } DrawNode;
+static DrawNode draw_nodes[4*6];
+static unsigned draw_count;
+
+static void shift_draw_node(uint32_t node,float x,float y,float dx,float dy,float angle)
+{
+    if (node<0x80000000u || node>=0x83ffff00u || (node&3) ||
+        draw_count>=sizeof draw_nodes/sizeof draw_nodes[0]) return;
+    for (unsigned i=0;i<draw_count;i++) if(draw_nodes[i].node==node) return;
+    float *m=(float*)&MEMF(node+0x30);
+    if (!(fabsf(m[12]-x)<3 && fabsf(m[13]-y)<3 && m[15]==1.f)) return;
+    DrawNode *d=&draw_nodes[draw_count++];
+    d->node=node;
+    memcpy(d->original,m,sizeof d->original);
+    float c=cosf(angle),sn=sinf(angle);
+    for (int k=0;k<16;k+=4) {
+        float a=m[k],b=m[k+1];
+        if (k==12) { a-=x; b-=y; }
+        m[k]=c*a-sn*b;
+        m[k+1]=sn*a+c*b;
+    }
+    m[12]+=x+dx;
+    m[13]+=y+dy;
+}
+
+void game_remote_draw(int begin)
+{
+    extern int netplay_view,netplay_seats;
+    static LanVisual history[4];
+    while (draw_count) {
+        DrawNode *d=&draw_nodes[--draw_count];
+        memcpy((void*)&MEM32(d->node+0x30),d->original,sizeof d->original);
+    }
+    if (!begin || !netplay_active || netplay_view<=0 || netplay_view>netplay_seats ||
+        netplay_seats>4) return;
+    double now=patch_tick(1000000)*.000001;
+    for (int i=0;i<netplay_seats;i++) {
+        if (i+1==netplay_view) { history[i].actor=0; continue; }
+        uint32_t actor=game_online_actor(i),life=netplay_voice_life(i);
+        if (!life || actor<0x80000000u || actor>=0x83ffe000u || !(MEMF(actor+0x3b0)>0)) {
+            history[i].actor=0;
+            continue;
+        }
+        uint32_t body=MEM32(actor+0x54);
+        if (body<0x80000000u || body>=0x83ffe000u || MEM32(body)!=0x3157f0) continue;
+        float x=MEMF(body+0x60),y=MEMF(body+0x64),dx,dy,angle;
+        float yaw=atan2f(MEMF(body+0x34),MEMF(body+0x30));
+        if (!lan_visual_step(&history[i],actor,life,now,x,y,yaw,&dx,&dy,&angle)) continue;
+        shift_draw_node(body,x,y,dx,dy,angle);
+        /* The world gun is attached to AvatarBody. The inventory item
+         * and its first-person mesh belong to a separate hierarchy. */
+        uint32_t attachment=MEM32(body+0x1c);
+        for (int j=0;j<5;j++) {
+            if (attachment<0x80000000u || attachment>=0x83ffff00u ||
+                (attachment&3) || MEM32(attachment+0x18)!=body) break;
+            shift_draw_node(attachment,x,y,dx,dy,angle);
+            attachment=MEM32(attachment+0x24);
+        }
+    }
+}
+
 /* The registration input at 3F32DC is scratch storage, reused for
  * successive shots. Track the mixer's actual pooled copies instead.
  * Both hooks run inside the guest mixer. Never dereference a saved
@@ -480,7 +547,6 @@ static void game_sync_remote_weapon(unsigned seat,uint32_t actor)
     }
 }
 
-extern unsigned netplay_voice_life(unsigned);
 void game_bind_gun_voice(uint32_t copy,uint32_t sp)
 {
     /* Every new registration invalidates the previous pool occupant,
