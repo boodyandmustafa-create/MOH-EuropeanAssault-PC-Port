@@ -377,6 +377,8 @@ static unsigned tick;
 static unsigned patch_tick(int n) { return tick; }
 static unsigned game_online_actor(unsigned i) { return 0x80001000+i*0x3000; }
 static unsigned netplay_voice_life(unsigned i) { return 1; }
+static int jumping;
+int netplay_jump_pressed(unsigned i) { return jumping; }
 float netplay_draw_height(unsigned i,unsigned life,float body) { return i==0 ? 0 : body; }
 """ + draw + """
 int main(void) {
@@ -422,6 +424,35 @@ int main(void) {
         MEMF(b+0x68)=i%2 ? .125f : -.125f;
         game_remote_draw(1);
         assert(fabsf(MEMF(b+0x68))<.00001f);
+        game_remote_draw(0);
+    }
+    /* Captured socket transition on takeoff. The gun drops 37 cm
+     * relative to the root while the remote feet are still rising. */
+    for (int host=0;host<2;host++) {
+        netplay_view=host ? 1 : 2;
+        unsigned a=game_online_actor(host ? 1 : 2),b=a+0x1000,w=a+0x1800;
+        MEM32(w)=0x323df8;
+        float last=0;
+        tick+=200000;
+        for (int frame=0;frame<14;frame++) {
+            tick+=frame%2 ? 9000 : 24000;
+            jumping=frame==8;
+            MEMF(b+0x68)=frame>10 ? (frame-10)*.06f : 0;
+            MEMF(w+0x68)=MEMF(b+0x68)+(frame<8 ? 1.18f : .81f);
+            memcpy(saved,mem,sizeof mem);
+            game_remote_draw(1);
+            float relative=MEMF(w+0x68)-MEMF(b+0x68);
+            if (frame) assert(fabsf(relative-last)<.10f);
+            last=relative;
+            game_remote_draw(0);
+            assert(!memcmp(saved,mem,sizeof mem));
+        }
+        /* A different gun cannot inherit the previous attachment offset. */
+        MEM32(b+0x1c)=w+0x100;
+        memcpy(mem+((w+0x100)&65535),mem+(w&65535),128);
+        tick+=16667;
+        game_remote_draw(1);
+        assert(fabsf(MEMF(w+0x168)-MEMF(b+0x68)-.81f)<.0001f);
         game_remote_draw(0);
     }
 }

@@ -168,6 +168,13 @@ int netplay_take_teleport(unsigned seat,volatile float *xyz)
     return 1;
 }
 
+/* Takeoff animation starts before a delayed feet sample begins rising. */
+int netplay_jump_pressed(unsigned seat)
+{
+    return flow.active && seat<PARTY_MAX && seat!=slot &&
+           pads[seat].Gamepad.bAnalogButtons[3]>30;
+}
+
 int netplay_aiming(unsigned seat)
 {
     return netplay_view && seat<netplay_seats && pads[seat].Gamepad.bAnalogButtons[6]>30;

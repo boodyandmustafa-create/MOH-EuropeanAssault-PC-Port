@@ -49,27 +49,61 @@ static int lan_visual_step(LanVisual *v,uint32_t actor,uint32_t life,double now,
 
 /* Vertical displacement is independent of the horizontal gait. Follow
  * jump arcs in render time without blending a warp. */
-typedef struct { uint32_t actor,life; double stamp; float z,v,raw; } LanHeight;
+typedef struct { uint32_t actor,life; double stamp; float z,v,raw,interval; } LanHeight;
 
 static float lan_height_step(LanHeight *s,uint32_t actor,uint32_t life,double now,float z)
 {
     float dt=(float)(now-s->stamp), error=s->z-z;
     if (!isfinite(z)) { s->actor=0; return 0; }
     if (s->actor!=actor || s->life!=life || dt<0 || dt>.15f || fabsf(s->raw-z)>1.35f) {
-        *s=(LanHeight){actor,life,now,z,z,z};
+        *s=(LanHeight){actor,life,now,z,z,z,0};
         return 0;
     }
-    /* Two low-pass stages with an exact elapsed-time update. A reversal
+    /* Two low-pass stages follow the jump arc. A reversal
      * near the apex must not reset the filter. Detect warps against the
      * previous measurement, independently of presentation delay. */
-    float rate=32.f, decay=expf(-rate*dt);
+    /* The CPU can submit adjacent frames very close together even
+     * when presentation is paced. Spread the time over nearby frames
+     * so a long/short pair does not turn into a vertical lurch. */
+    if (dt<=0) return error;
+    float interval=s->interval;
+    if (interval<=0 || dt>.05f) interval=dt;
+    else interval+=(dt-interval)*.25f;
+    float rate=29.f, decay=expf(-rate*interval);
+    dt=interval;
     float offset=(error+rate*dt*(s->v-z))*decay;
     float lead=z+(s->v-z)*decay;
     /* Bursts can carry most of a jump in one update. Limit lag only
      * beyond that range so a delayed rise cannot turn into a snap. */
     offset=fmaxf(-.70f,fminf(.70f,offset));
-    *s=(LanHeight){actor,life,now,z+offset,lead,z};
+    *s=(LanHeight){actor,life,now,z+offset,lead,z,interval};
     return offset;
+}
+
+/* The weapon socket can switch jump poses a frame before the root.
+ * Smooth its height relative to the body only during vertical travel.
+ * On level ground leave native recoil, aiming and reloads alone. */
+typedef struct {
+    LanHeight socket;
+    uint32_t owner;
+    double until;
+    float feet;
+} LanMount;
+
+static float lan_mount_step(LanMount *m,uint32_t actor,uint32_t life,uint32_t node,
+                            double now,float feet,float relative,int jump)
+{
+    LanHeight *s=&m->socket;
+    if (m->owner!=actor || s->actor!=node || s->life!=life ||
+        now<s->stamp || now-s->stamp>.15 || fabsf(feet-m->feet)>1.35f ||
+        !isfinite(feet) || !isfinite(relative)) {
+        *m=(LanMount){.owner=actor,.feet=feet};
+    } else if (jump || fabsf(feet-m->feet)>.009f) m->until=now+.14;
+    m->feet=feet;
+    if (now>=m->until) s->actor=0;
+    float offset=lan_height_step(s,node,life,now,relative);
+    float weight=fminf(1.f,fmaxf(0.f,(float)(m->until-now)*20.f));
+    return offset*weight;
 }
 
 /* USA 11EFAC has already moved the controller. Its horizontal displacement

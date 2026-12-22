@@ -446,6 +446,7 @@ void game_remote_draw(int begin)
     extern int netplay_view,netplay_seats;
     static LanVisual history[4];
     static LanHeight height[4];
+    static LanMount mounts[4][5];
     while (draw_count) {
         DrawNode *d=&draw_nodes[--draw_count];
         memcpy((void*)&MEM32(d->node+0x30),d->original,sizeof d->original);
@@ -464,9 +465,12 @@ void game_remote_draw(int begin)
         if (body<0x80000000u || body>=0x83ffe000u || MEM32(body)!=0x3157f0) continue;
         float x=MEMF(body+0x60),y=MEMF(body+0x64),dx,dy,angle;
         float yaw=atan2f(MEMF(body+0x34),MEMF(body+0x30));
+        extern int netplay_jump_pressed(unsigned);
         extern float netplay_draw_height(unsigned,unsigned,float);
         float raw_z=MEMF(body+0x68);
         float z=netplay_draw_height(i,life,raw_z);
+        if (height[i].actor!=actor || height[i].life!=life)
+            memset(mounts[i],0,sizeof mounts[i]);
         float dz=(z-raw_z)+lan_height_step(&height[i],actor,life,now,z);
         if (!lan_visual_step(&history[i],actor,life,now,x,y,yaw,&dx,&dy,&angle)) continue;
         shift_draw_node(body,x,y,dx,dy,dz,angle);
@@ -476,7 +480,13 @@ void game_remote_draw(int begin)
         for (int j=0;j<5;j++) {
             if (attachment<0x80000000u || attachment>=0x83ffff00u ||
                 (attachment&3) || MEM32(attachment+0x18)!=body) break;
-            shift_draw_node(attachment,x,y,dx,dy,dz,angle);
+            float socket_shift=0;
+            /* USA third-person gun mesh, excluding unrelated children. */
+            if (MEM32(attachment)==0x323df8)
+                socket_shift=lan_mount_step(&mounts[i][j],actor,life,attachment,now,
+                                            z,MEMF(attachment+0x68)-raw_z,
+                                            netplay_jump_pressed(i));
+            shift_draw_node(attachment,x,y,dx,dy,dz+socket_shift,angle);
             attachment=MEM32(attachment+0x24);
         }
     }

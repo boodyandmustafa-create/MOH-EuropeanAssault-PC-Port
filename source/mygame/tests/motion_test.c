@@ -272,6 +272,22 @@ static void test_visual(void)
         lan_height_step(&arc,2,2,i/60.,z);
         if(i) assert(arc.z>=last && arc.z-last<.2f);
     }
+    /* Steady ascent with alternating CPU submission intervals. */
+    LanHeight rising={0};
+    double submitted=0;
+    float prior=0;
+    for (int i=0;i<25;i++) {
+        submitted+=(i&1) ? .010 : .023333;
+        lan_height_step(&rising,7,1,submitted,.04f*i);
+        if (i>=12) assert(fabsf((rising.z-prior)-.04f)<.007f);
+        prior=rising.z;
+    }
+    LanMount gun={0};
+    assert(!lan_mount_step(&gun,7,1,11,0,0,1.f,0));
+    assert(!lan_mount_step(&gun,7,1,11,.016,0,.72f,0));
+    assert(lan_mount_step(&gun,7,1,11,.032,0,.44f,1)>.20f);
+    assert(!lan_mount_step(&gun,7,2,11,.048,0,1.f,1));
+    assert(!lan_mount_step(&gun,7,2,11,.064,3,.6f,0));
     LanStride stride={0};
     for (int i=0;i<90;i++) {
         float sx=(i&1) ? .12f : 0,sy=0;
