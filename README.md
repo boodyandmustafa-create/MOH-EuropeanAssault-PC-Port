@@ -30,6 +30,8 @@ Thank you also to everyone who opened an issue or sent a crash report.
 
 ### Play the campaign together, on one PC
 
+<p align="center"><img src="media/m094_coop.gif" width="85%" alt="Player 1 on top, player 2 below"><br><sub>Player 1 on top, player 2 below. <a href="media/m094_coop.mp4">full-quality video</a></sub></p>
+
 The original game has no campaign co-op. Now two players can play it in split screen.
 
 - Player 1 uses the keyboard and mouse on the top half, player 2 a gamepad on the bottom half.
@@ -72,6 +74,8 @@ F1 > Controls > **Co-op campaign**, then **Apply and restart**. Off by default.
 
 - **Weapon Lighting** is new, in all 11 campaign missions. Highlights from lamps, fires, gunshots and the sun move over the metal as you turn,
   and walls block them. Low, Normal and High use up to 3, 9 and 15 lights.
+
+<p align="center"><img src="media/m094_rain.gif" width="85%" alt="Raindrops on the screen and the weapon"><br><sub>Raindrops on the screen and the weapon. <a href="media/m094_rain.mp4">full-quality video</a></sub></p>
 
 - **Real raindrops** on the screen and the weapon: they bend the picture, slide, merge and leave trails.
 - **Weapon blood**, **Weapon dust** and **Weapon rain** are now three separate settings.
@@ -561,6 +565,8 @@ not published.
 
 ### العب الحملة مع صديقك على حاسوب واحد
 
+<p align="center"><img src="media/m094_coop.gif" width="85%" alt="اللاعب الأول في الأعلى والثاني في الأسفل"><br><sub>اللاعب الأول في الأعلى والثاني في الأسفل. <a href="media/m094_coop.mp4">الفيديو بجودة كاملة</a></sub></p>
+
 اللعبة الأصلية بلا حملة تعاونية. الآن يلعبها لاعبان بشاشة مقسومة.
 
 - اللاعب الأول بالكيبورد والماوس في النصف الأعلى، والثاني بيد التحكم في النصف الأسفل.
@@ -602,6 +608,8 @@ not published.
 
 - **Weapon Lighting** جديد في مهمات الحملة الـ11. لمعة المصابيح والنار والطلقات والشمس تتحرك على المعدن عندما تلتف، والجدران تحجبها. Low وNormal وHigh
   تستعمل حتى 3 و9 و15 ضوءاً.
+
+<p align="center"><img src="media/m094_rain.gif" width="85%" alt="قطرات المطر على الشاشة والسلاح"><br><sub>قطرات المطر على الشاشة والسلاح. <a href="media/m094_rain.mp4">الفيديو بجودة كاملة</a></sub></p>
 
 - **قطرات مطر حقيقية** على الشاشة والسلاح: تكسر الصورة وتنزلق وتندمج وتترك أثراً.
 - **Weapon blood** و**Weapon dust** و**Weapon rain** صارت ثلاثة إعدادات منفصلة.
