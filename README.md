@@ -1,18 +1,192 @@
 # Medal of Honor: European Assault — PC Port
 
-**Version 0.9.3-beta** · Windows 10/11 64-bit · unofficial fan project, made with [Claude Code](https://claude.com/claude-code)
+<a href="https://recomplauncher.com/game/moh-europeanassault-pc-port"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
+**Version 0.9.4-beta** · Windows 10/11 64-bit · unofficial fan project, made with [Claude Code](https://claude.com/claude-code)
 
 A native Windows port of *Medal of Honor: European Assault* (Xbox), made by **statically
 recompiling** the game's own program (`DEFAULT.XBE`) into a PC executable — this is not an emulator, the
 game's own code runs as native x86‑64.
 
 > Not affiliated with, endorsed by or sponsored by Electronic Arts. *Medal of Honor* and *European Assault*
-> are trademarks of Electronic Arts Inc. **No game data is included in this download — you need your own
-> copy of the game.**
+> are trademarks of Electronic Arts Inc. **The game itself is not included — you need your own copy.**
 
-**[⬇️ Download the latest release](../../releases/latest)** — see [Install](#install) below.
+**[⬇️ Download the latest release](../../releases/latest)** — see [Install](#install) below. · [العربية](#بالعربية)
 
-## What's new in 0.9.3-beta
+## What's new in 0.9.4-beta
+
+<!-- 0.9.4 en -->
+
+Special thanks to two friends of this project:
+
+- **jaygee241** found the bands round small bright objects and reported small objects and far scenery vanishing. Both are fixed.
+  Jaygee also suggested the better raindrops on the screen and the weapon, and inspired the new weapon reflections.
+- **skulletan** made the pictures and gave the ideas for the new mouse cursors and the Airborne hit marker, and gave the idea for the
+  ring stamina bar.
+
+Thank you also to everyone who opened an issue or sent a crash report.
+
+`F1` opens the settings in the game. Almost every setting below is in the launcher too.
+
+### Play the campaign together, on one PC
+
+The original game has no campaign co-op. Now two players can play it in split screen.
+
+- Player 1 uses the keyboard and mouse on the top half, player 2 a gamepad on the bottom half.
+- Each player has their own HUD, crosshair and field of view.
+- You see your teammate's full character, animations and weapon, with a name above the head (**Co-op names**).
+
+F1 > Controls > **Co-op campaign**, then **Apply and restart**. Off by default.
+
+### Much easier to install
+
+- **Setup** (recommended, about 125 MB): choose a folder and press *Install*. Run it on an older copy to update it: your settings, saves,
+  game files and own mods stay. It can also remove the port again.
+- **ZIP** (about 320 MB): unzip and play, as before. Setup is smaller because it keeps the sounds and the new tree pictures at high
+  quality instead of bit for bit. The ZIP has the originals.
+
+- **Install from ISO:** the launcher takes the game files straight from the disc image of your own copy. Press **INSTALL FROM ISO**, drop the
+  file on the window, or put it next to `Launcher.exe`. Full images and trimmed XISO images both work. It needs about 1.8 GB of free
+  space. The ISO is only read, and you can delete it afterwards. The game itself is not included.
+- Works with [RecompLauncher](https://recomplauncher.com/game/moh-europeanassault-pc-port). The game and the launcher have their own icons.
+
+### Smoother and more stable
+
+- **Fixed: black ground and very low frame rates after several missions in one session.** Memory of a finished mission is now given
+  back and used again. Seven missions in a row were tested with no growth and no drop.
+- Fixed: a crash in crowded missions with Keep corpses on.
+- The processor and the graphics card do much less work for the same picture, so busy scenes hold their frame rate better.
+- Faster loading. **Shader preload** (on by default) makes shaders ready while the logos play, so there is less stutter in new places.
+- Fixed: parts of the level popping in when you turn round quickly, and buildings, fences and poles flickering about 50 m away.
+- **Draw distance** now also reaches small things and far buildings: poles, wires, fences.
+
+### A new look
+
+<p align="center"><img src="media/m094_winter.gif" width="85%" alt="All strengths of Snowfall, changed live in the F1 menu"><br><sub>All strengths of Snowfall, changed live in the F1 menu. <a href="media/m094_winter.mp4">full-quality video</a></sub></p>
+
+- **Winter missions** (Russia and Battle of the Bulge): falling snow, wind, visible breath, and footprints pressed into the snow.
+  **Snowfall** has seven strengths, from flurries to whiteout, plus Dynamic.
+- **Trees:** many more of them in Russia, and new sharper tree pictures in Russia and the Ardennes.
+
+<p align="center"><img src="media/m094_weapon_light.gif" width="85%" alt="The highlights move as you turn"><br><sub>The highlights move as you turn. <a href="media/m094_weapon_light.mp4">full-quality video</a></sub></p>
+
+- **Weapon Lighting** is new, in all 11 campaign missions. Highlights from lamps, fires, gunshots and the sun move over the metal as you turn,
+  and walls block them. Low, Normal and High use up to 3, 9 and 15 lights.
+
+- **Real raindrops** on the screen and the weapon: they bend the picture, slide, merge and leave trails.
+- **Weapon blood**, **Weapon dust** and **Weapon rain** are now three separate settings.
+
+- **Sky** (off by default): drifting clouds, sun, moon and stars. **Sky planes:** fighters, formations and anti-aircraft fire above the battle.
+- **Ambient occlusion** (on), and **Contact shadows**, **Specular surfaces** and **Parallax** (off by default): softer corners, shadows
+  under objects, sunlight on surfaces and real depth in walls and ground.
+- **Lens flare**, **Starburst**, **Light dazzle** and **Lens dirt**, each from 0 to 200%. **Explosion light:** a blast lights up the world round it.
+
+- **Motion blur**, seven **Screen filters** (film grain, a 1940 newsreel and more), and Gamma / Contrast / Brightness / Saturation.
+
+<p align="center"><img src="media/m094_bloom_before.jpg" width="48%" alt="The bands round small bright objects: before (left), after (right)"> <img src="media/m094_bloom_after.jpg" width="48%" alt="The bands round small bright objects: before (left), after (right)"><br><sub>The bands round small bright objects: before (left), after (right)</sub></p>
+
+- Fixed: vertical bands round small bright objects in the dark. The game's own glow caused them, and it is now off.
+
+### New ways to fight
+
+<p align="center"><img src="media/m094_airstrike.gif" width="85%" alt="Air strike"><br><sub>Air strike. <a href="media/m094_airstrike.mp4">full-quality video</a></sub></p>
+
+- **Air strike:** aim at a place and press **V**. Holt takes out his radio and calls headquarters, and a plane bombs the mark. It can destroy
+  tanks. One call, ready again after a minute and a half.
+
+<p align="center"><img src="media/m094_killcam.gif" width="85%" alt="Kill camera"><br><sub>Kill camera. <a href="media/m094_killcam.mp4">full-quality video</a></sub></p>
+
+- **Kill camera:** the camera flies beside the enemy you hit, in slow motion. Off / Long shots / Every kill (default), and you choose how often.
+
+<p align="center"><img src="media/m094_deadeye.gif" width="85%" alt="Dead Eye"><br><sub>Dead Eye. <a href="media/m094_deadeye.mp4">full-quality video</a></sub></p>
+
+- **Dead Eye** (Gameplay > **Adrenaline mode**, off by default): time slows down, you mark your targets, then your soldier fires at each in turn.
+
+<p align="center"><img src="media/m094_thirdperson.gif" width="85%" alt="Third person"><br><sub>Third person. <a href="media/m094_thirdperson.mp4">full-quality video</a></sub></p>
+
+- **Third person** (off by default): a camera over the shoulder, with your soldier holding the weapon you carry. **F7** switches it.
+- **Player body** (off by default): look down and see your own chest and legs.
+- **Moving and aiming:** slide (crouch while sprinting), walk in the scope, reload while aiming, lean at corners by yourself (**Auto lean**) and rest
+  the gun on cover (**Weapon mounting**). Sprint while crouched or prone and the soldier stands up and runs.
+- **Snipers:** the scope sways with your breathing. Hold **Left Shift** (or press the right stick) to hold your breath.
+- **Heal animation:** a morphine syrette or a bandage, depending on your health.
+- **Fire mode** for automatic guns: Auto / Burst / Single, key **B**.
+<p align="center"><img src="media/m094_smoke.gif" width="85%" alt="Smoke grenade"><br><sub>Smoke grenade. <a href="media/m094_smoke.mp4">full-quality video</a></sub></p>
+
+- **Off by default, try them:** Smoke grenades, Armor, Manual reload, stronger Weapon recoil, Weight (what you carry slows you down), Friendly fire,
+  Health regen, and Combat messages (low ammo, hurt, and a slow-motion melee counter).
+
+### All weapons in every campaign mission
+
+With the Map editor you can place all 23 weapon and grenade pickups in any of the 11 campaign missions, with their animations and sounds.
+
+First prepare the missions in the launcher: **Advanced > All weapons in every mission**, all of them or one by one. They are made from your own game
+files in a few seconds, without internet, and take about 30 MB per mission. Your original files are not changed.
+
+> The Map editor is still **experimental** and off by default. The weapon preparation was made and tested with the USA version. A European
+> copy may have different mission files: the launcher then says so and changes nothing.
+
+### Blood and battlefield
+
+- **Blood style:** Game / 3D / Blood mist, with amount, size and pattern.
+- Blood runs down walls (**Blood flow**) and spreads under bodies (**Blood pools**). Stains are darker and more natural.
+- **Dismemberment** (off by default), with **Gibs** for close explosions.
+<details><summary>Show the video (gore)</summary>
+
+<p align="center"><img src="media/m094_dismember.gif" width="85%" alt="Dismemberment"><br><sub>Dismemberment. <a href="media/m094_dismember.mp4">full-quality video</a></sub></p>
+
+</details>
+
+- **Keep corpses** is fixed and no longer experimental: bodies stay when you walk away, up to **Unlimited**. Off by default.
+- Fixed: blood on walls and floors vanishing while the camera moves.
+
+### Sound
+
+- **HRTF** (off by default): with headphones you hear whether a sound is in front of you or behind you.
+- **Echo** follows the size of the room, and **Bullet whiz** lets you hear bullets that pass close to your head.
+- **Holt voice:** Holt shouts his orders to the squad.
+- Fixed: spoken lines that went missing during fights.
+
+### HUD, crosshair and controls
+
+- **Customize HUD:** move, resize, fade or hide each part of the HUD. With **Auto** the whole HUD shows itself only when you need it.
+- **Crosshair system:** Original, Game (other shapes) or Free (your own shape, size and colours; it follows the barrel).
+- New mouse cursors and hit markers, a ring stamina bar, squad marker shapes and colours, and a warning over enemy grenades.
+- The pickup prompt shows a picture of the exact weapon on the ground. **Pickup glow** replaces the floating icons.
+- A separate **FOV (ADS)** for aiming, and an **Aim assist** setting.
+
+### Menus and launcher
+
+- **Search** all settings in F1 and in the launcher (**Ctrl+F**), in English and Arabic.
+- 72 more settings and 4 more keys in the launcher, and sliders for settings with many values.
+- **Menu animations:** Original / Fast / Instant. **Pause when unfocused** stops the game while you are in another window.
+
+### Weapon balance
+
+- .45 Auto, Thompson, MP40, PPSh, StG and BAR shots lose damage with distance: full damage up to 20 m, down to half at 60 m and beyond.
+- Magazines match the real guns: Thompson 30, Lee-Enfield 10, shotgun 5, MG42 250. Mounted MG42 guns have a limited belt.
+- Medkits heal a random 20 to 50% of your health, and work at once if you pick one up while hurt.
+
+### For mod makers
+
+- Material maps for world surfaces: height, normal, roughness, metallic, emissive and gloss. See `mods\README_PBR.txt`.
+- Texture and sound dumps are sorted by level.
+- `mods\textures` is now empty and only for your own pictures. They win over the port's own files, which moved to `mods\recomp`.
+
+### Smaller fixes
+
+- The StG44 could play the firing animation without firing a bullet.
+- A weapon you picked up could stay drawn under you.
+- "Restart" in the settings closed the game for good when two copies were open.
+- Friendly soldiers removed by the mission no longer disappear in front of you.
+- **Corpse fix (60 Hz physics)** no longer makes tanks far too fast.
+
+<!-- /0.9.4 en -->
+
+## Older versions
+
+<details>
+<summary><b>What was new in 0.9.3-beta: map editor, blood stains, ultrawide, free camera</b></summary>
 
 The biggest release so far: a **map editor**, a new **weapon lighting** system, blood stains, an ultrawide view, a free
 camera, many gameplay options and tools to find crashes.
@@ -109,28 +283,10 @@ Ctrl slower). The world stands still by default, or keeps running if you choose.
 - **Fixed:** stutter on entering a level with very large texture packs; a crash when entering a new level; dead bodies flung in
   the air at high fps (optional **Corpse fix (60 Hz physics)**, off by default, it can freeze the game).
 
-### Help us find crashes
+</details>
 
-- If the game crashes, open a GitHub issue and attach `crash.txt`, `crash.dmp` and `play_log.txt` from the game folder. Say how
-  long you had been playing and whether you use overlays (RTSS, Discord, Steam, ReShade).
-- The launcher's **Report a problem** button now builds `MoH_report.zip` for you (logs, ini, system info; your Windows user name
-  is removed).
-- If parts of the ground turn pure black, press **F2** while it is black and attach `play_log.txt` and the screenshot.
-
-### Ideas for later versions (not promised)
-
-Things we want to try. None has a date and some may turn out impossible:
-
-- Weapons from other levels placed by the editor (the BAR of the first levels is the hardest case).
-- More editor objects (crates, barrels, vehicles, mounted guns), prop rotation, editing a zone after placing it.
-- Soldiers that really use the game's cover.
-- Higher-detail character models.
-- The editor in the launcher and in Arabic.
-
-Multiplayer reminder: local split-screen works. There is no online or LAN play, no bots and no campaign co-op: the original game
-has no network code.
-
-## What's new in 0.9.2-beta
+<details>
+<summary><b>What was new in 0.9.2-beta: Karabiner through the scope, automatic fire speed</b></summary>
 
 A small fix release for three things players reported:
 
@@ -144,7 +300,10 @@ A small fix release for three things players reported:
   automatic weapons, never the Karabiner or pistols. Known limit: the game fires its bullets in pairs, so the pace is
   per pair.
 
-## What's new in 0.9.1-beta
+</details>
+
+<details>
+<summary><b>What was new in 0.9.1-beta: faster, more options, AI tuning, open source</b></summary>
 
 ### Faster — measured, same PC, same settings
 
@@ -234,6 +393,21 @@ Gains depend on your PC; the busiest scenes gain the most. What changed inside:
 - The launcher shows version 0.9.2-beta and compares itself with the newest GitHub release.
 - The shipped `recomp_settings.ini` defaults: rain off, everything else as before.
 
+</details>
+
+## Ideas for later versions (not promised)
+
+None of these has a date, and some may turn out impossible:
+
+- More objects for the Map editor (crates, barrels, vehicles, mounted guns), turning them, and editing a zone after placing it.
+- The Map editor window in Arabic.
+- Soldiers that really use the game's cover.
+- Higher-detail character models.
+- Changing every setting while you play, without a restart.
+- Blood pools that run down over an edge.
+
+There is no online or LAN play and there are no bots: the original game has no network code.
+
 ## Features
 
 Read **[the full development story](PROJECT_STORY.md)** for how each of these was actually built — what
@@ -291,46 +465,57 @@ Every setting above, changeable without leaving the game.
 ## Please know (current limitations)
 
 - Both the **USA** and the **European** versions of the game work.
-- 60 to 165 fps now run well on the author's PC (RTX 4060); 240 fps and weaker PCs may still stutter in busy scenes. If
+- 60 to 165 fps run well on the author's PC (RTX 4060); 240 fps and weaker PCs may still stutter in busy scenes. If
   a mode stutters for you, pick a lower one and send `play_log.txt` (it holds frame-time lines).
 - Sound may **rarely** cut out in very long sessions; a guard restarts it automatically, but if it doesn't,
   please attach `play_log.txt` to an issue.
 - Weapon mods: only a weapon's magazine size is confirmed to work; damage, range and fire-rate keys are
   shipped but **experimental**. Enemy count (x2 to x5) is experimental and heavy: it can cost frames.
 - Sound replacement mods are shipped but **untested end‑to‑end**.
+- The **Map editor** is still experimental and off by default. The weapons of other missions were tested with the USA version only.
+- Two players can play the campaign together on one PC. There is no online or LAN play.
 - The Arabic translation is partial; some mission subtitles stay in English or can clip in narrow boxes.
 - Full list: [KNOWN_ISSUES.txt](KNOWN_ISSUES.txt).
 
 ## Install
 
-1. Download the zip from **[Releases](../../releases/latest)** and unzip it anywhere you can write to
-   (not `Program Files`).
-2. Put your own copy of the game's files into the **`game`** folder: `game\DEFAULT.XBE`, `game\DATA\...`
-   and `game\EAGLRM.O`. If you only have a disc image, unpack it with
-   [xdvdfs](https://github.com/antangelo/xdvdfs) or any Xbox ISO extractor.
-3. Run **`Launcher.exe`**. The *Play* tab shows green checks once everything is found. Pick your settings
-   and press **PLAY**.
-4. The very first start (and every new area) compiles shaders — short stutters are normal and go away.
+You need Windows 10 or 11 (64-bit), a graphics card with Direct3D 11, and your own copy of the Xbox game.
 
-You can also start `MOHEuropeanAssault.exe` directly; it reads the same settings the launcher writes.
+1. Get the port from **[Releases](../../releases/latest)**, in one of two ways:
+   - **Setup** (recommended, the smaller download): run it, choose a folder and press *Install*. Run it on an older copy to update it: your
+     settings, saves, game files and own mods stay.
+   - **ZIP:** unzip it anywhere you can write to (not `Program Files`).
+2. Run **`Launcher.exe`** and press **INSTALL FROM ISO**, then choose the disc image of your own copy. You can also drop it on the window.
+   It needs about 1.8 GB of free space, and you can delete the ISO afterwards.
+   Already unpacked? Copy the files into the **`game`** folder yourself: `game\DEFAULT.XBE`, `game\DATA\...` and `game\EAGLRM.O`.
+3. The *Play* tab shows green checks once everything is found. Pick your settings and press **PLAY**.
+4. The first start (and every new area) builds shaders. Short stutters are normal and go away.
+
+If Windows says that `vcruntime140.dll` is missing, install the
+[Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe). You can also start `MOHEuropeanAssault.exe` directly:
+it reads the same settings the launcher writes.
 
 ## Reporting a problem
 
-Please open an [issue](../../issues/new) (or use the launcher's **Report a problem** button, which opens
-this page and the game folder for you) and attach `play_log.txt` (and `play_log_prev.txt`). Say which
-Windows version and GPU you have. Windows SmartScreen or an antivirus may warn about the unsigned
-executables — that is expected for a small unsigned project, not a sign of a problem.
+Press **Report a problem** in the launcher: it makes `MoH_report.zip` with the logs, the settings and your system info (your Windows user
+name is removed). Then open an [issue](../../issues/new) and attach it. By hand: `play_log.txt` and `play_log_prev.txt`, and after a crash
+also `crash.txt` and `crash.dmp`.
+
+- Say how long you had been playing, and whether you use overlays (RTSS, Discord, Steam).
+- If parts of the ground turn pure black, press **F2** while it is black and attach the screenshot too.
+- Windows SmartScreen or an antivirus may warn about the files because they are not signed. The release page has their SHA-256.
 
 ## Credits
 
-- *Medal of Honor: European Assault* © Electronic Arts. No EA game assets, other than files you supply
-  yourself, are included in this repository or its release downloads.
+- *Medal of Honor: European Assault* © Electronic Arts. The game itself is not included. The cover picture, the launcher music (a menu
+  track of the game), the menu cursor, the fonts drawn from the game's own, and the weapon data for "all weapons" are or contain EA's
+  property (see [LICENSE.txt](LICENSE.txt)).
 - **[xboxrecomp](https://github.com/sp00nznet/xboxrecomp)** by sp00nz (MIT) — the static‑recompilation
   toolkit this whole project is built on.
 - **[xemu](https://github.com/xemu-project/xemu)** (LGPL‑2.1+; espes, Jannik Vogel, Matt Borgerson and
   contributors) — the original‑Xbox audio/graphics chip emulation this port's sound and video code is
   derived from. Source of the derived files: see [SOURCE.txt](SOURCE.txt).
-- **[xdvdfs](https://github.com/antangelo/xdvdfs)** by antangelo — unpacking the Xbox disc image.
+- **[xdvdfs](https://github.com/antangelo/xdvdfs)** by antangelo — a tool for unpacking Xbox disc images.
 - **[vgmstream](https://github.com/vgmstream/vgmstream)** — used as a development/verification tool only.
 - Written and debugged together with **[Claude Code](https://claude.com/claude-code)** (Anthropic), which
   wrote and reverse‑engineered most of this port's code interactively with the author.
@@ -349,18 +534,189 @@ not published.
 
 # ميدل أوف أونر: يوروبيان أسولت — نسخة الحاسوب
 
-**الإصدار 0.9.3-beta** · ويندوز 10/11 (64 بت) · مشروع معجبين غير رسمي، بمساعدة [Claude Code](https://claude.com/claude-code)
+**الإصدار 0.9.4-beta** · ويندوز 10/11 (64 بت) · مشروع معجبين غير رسمي، بمساعدة [Claude Code](https://claude.com/claude-code)
 
 نسخة أصلية لويندوز من لعبة *Medal of Honor: European Assault* (إكس بوكس)، صُنعت
 بإعادة ترجمة برنامج اللعبة نفسه (`DEFAULT.XBE`) إلى تنفيذي يعمل على الحاسوب مباشرة — **هذه ليست محاكياً**،
 كود اللعبة نفسه يعمل كـ x86-64 أصلي.
 
 > المشروع غير مرتبط بشركة Electronic Arts ولا برعايتها. *Medal of Honor* و *European Assault* علامتان
-> تجاريتان لشركة Electronic Arts. **لا تحتوي هذه الحزمة على أي ملفات من اللعبة — تحتاج نسختك الخاصة.**
+> تجاريتان لشركة Electronic Arts. **اللعبة نفسها غير مرفقة — تحتاج نسختك الخاصة.**
 
 **[⬇️ تحميل آخر إصدار](../../releases/latest)**
 
-## الجديد في 0.9.3-beta
+## الجديد في 0.9.4-beta
+
+<!-- 0.9.4 ar -->
+
+شكر خاص لصديقين لهذا المشروع:
+
+- **jaygee241**: اكتشف الخطوط حول الأشياء الصغيرة المضيئة، وأبلغ عن اختفاء الأشياء الصغيرة والمباني البعيدة، وأُصلحت المشكلتان. واقترح
+  أيضاً تحسين قطرات المطر على الشاشة والسلاح، ومنه جاءت فكرة انعكاسات السلاح الجديدة.
+- **skulletan**: قدّم صور وأفكار مؤشرات الماوس الجديدة وعلامة الإصابة Airborne، وفكرة شريط التحمّل الدائري.
+
+وشكراً لكل من فتح تذكرة أو أرسل تقرير كراش.
+
+زر `F1` يفتح الإعدادات داخل اللعبة. وأغلب الإعدادات التالية موجودة في اللانشر أيضاً.
+
+### العب الحملة مع صديقك على حاسوب واحد
+
+اللعبة الأصلية بلا حملة تعاونية. الآن يلعبها لاعبان بشاشة مقسومة.
+
+- اللاعب الأول بالكيبورد والماوس في النصف الأعلى، والثاني بيد التحكم في النصف الأسفل.
+- لكل لاعب واجهته ومصوّبه ومجال رؤيته.
+- ترى جسم زميلك الكامل وحركاته وسلاحه، واسمه فوق رأسه (**Co-op names**).
+
+من F1 > Controls > **Co-op campaign** ثم **Apply and restart**. مطفأة افتراضياً.
+
+### تثبيت أسهل بكثير
+
+- **Setup** (الأفضل، نحو 125 م.ب): اختر المجلد واضغط *تثبيت*. وإن شغّلته على نسخة قديمة يحدّثها، وتبقى إعداداتك وحفظك وملفات اللعبة وموداتك.
+  ويمكنه إزالة النسخة أيضاً.
+- **ZIP** (نحو 320 م.ب): فك الضغط والعب كالسابق. حجم Setup أصغر لأنه يحفظ الأصوات وصور الأشجار الجديدة بجودة عالية وليست مطابقة تماماً، أما الـ ZIP
+  ففيه الملفات الأصلية.
+
+- **التثبيت من ISO:** يأخذ اللانشر ملفات اللعبة مباشرة من صورة القرص الخاصة بنسختك. اضغط **تثبيت من ISO**، أو اسحب الملف إلى النافذة، أو ضعه بجانب
+  `Launcher.exe`. تعمل الصور الكاملة وصور XISO المختصرة. يلزم نحو 1.8 GB من المساحة الفارغة. الملف يُقرأ فقط، ويمكنك حذفه بعدها. اللعبة نفسها غير مرفقة.
+- يعمل مع [RecompLauncher](https://recomplauncher.com/game/moh-europeanassault-pc-port). وللعبة وللانشر أيقونة خاصة بكل منهما.
+
+### أسرع وأكثر ثباتاً
+
+- **إصلاح: الأرض السوداء والهبوط الحاد في الإطارات بعد عدة مهمات في جلسة واحدة.** ذاكرة المهمة المنتهية تُعاد الآن وتُستعمل من جديد. جُرّبت سبع مهمات
+  متتالية بلا زيادة في الذاكرة ولا هبوط.
+- إصلاح: كراش في المهمات المزدحمة مع تفعيل Keep corpses.
+- المعالج وكرت الشاشة يعملان أقل بكثير للصورة نفسها، فتثبت الإطارات أكثر في المشاهد الثقيلة.
+- تحميل أسرع. وخيار **Shader preload** (مفعّل افتراضياً) يجهّز الشيدرز أثناء الشعارات، فيقل التقطيع في الأماكن الجديدة.
+- إصلاح: ظهور أجزاء من المرحلة فجأة عند الالتفات السريع، وارتعاش المباني والأسوار والأعمدة على بعد نحو 50 متراً.
+- **Draw distance** يشمل الآن الأشياء الصغيرة والمباني البعيدة: الأعمدة والأسلاك والأسوار.
+
+### شكل جديد
+
+<p align="center"><img src="media/m094_winter.gif" width="85%" alt="كل درجات الثلج، تتغير مباشرة من قائمة F1"><br><sub>كل درجات الثلج، تتغير مباشرة من قائمة F1. <a href="media/m094_winter.mp4">الفيديو بجودة كاملة</a></sub></p>
+
+- **مهمات الشتاء** (روسيا ومعركة الثغرة): ثلج يتساقط ورياح وبخار أنفاس وآثار أقدام غائرة في الثلج. لخيار **Snowfall** سبع درجات من الخفيف إلى العاصفة
+  البيضاء، ودرجة متغيرة Dynamic.
+- **الأشجار:** عددها أكثر بكثير في روسيا، وصورها جديدة وأوضح في روسيا والأردين.
+
+<p align="center"><img src="media/m094_weapon_light.gif" width="85%" alt="اللمعة تتحرك عندما تلتف"><br><sub>اللمعة تتحرك عندما تلتف. <a href="media/m094_weapon_light.mp4">الفيديو بجودة كاملة</a></sub></p>
+
+- **Weapon Lighting** جديد في مهمات الحملة الـ11. لمعة المصابيح والنار والطلقات والشمس تتحرك على المعدن عندما تلتف، والجدران تحجبها. Low وNormal وHigh
+  تستعمل حتى 3 و9 و15 ضوءاً.
+
+- **قطرات مطر حقيقية** على الشاشة والسلاح: تكسر الصورة وتنزلق وتندمج وتترك أثراً.
+- **Weapon blood** و**Weapon dust** و**Weapon rain** صارت ثلاثة إعدادات منفصلة.
+
+- **Sky** (مطفأ افتراضياً): غيوم متحركة وشمس وقمر ونجوم. و**Sky planes**: مقاتلات وأسراب ونيران مضادة فوق المعركة.
+- **Ambient occlusion** (مفعّل)، و**Contact shadows** و**Specular surfaces** و**Parallax** (مطفأة افتراضياً): زوايا أنعم، وظلال تحت الأشياء، ولمعة الشمس على
+  الأسطح، وعمق حقيقي في الجدران والأرض.
+- **Lens flare** و**Starburst** و**Light dazzle** و**Lens dirt**، كل واحد من 0 إلى 200%. و**Explosion light**: الانفجار يضيء ما حوله.
+
+- **Motion blur**، وسبعة **فلاتر شاشة** (حبيبات فيلم، وشريط أخبار 1940، وغيرها)، وGamma وContrast وBrightness وSaturation.
+
+<p align="center"><img src="media/m094_bloom_before.jpg" width="48%" alt="الخطوط حول الأشياء الصغيرة المضيئة: قبل (يسار)، بعد (يمين)"> <img src="media/m094_bloom_after.jpg" width="48%" alt="الخطوط حول الأشياء الصغيرة المضيئة: قبل (يسار)، بعد (يمين)"><br><sub>الخطوط حول الأشياء الصغيرة المضيئة: قبل (يسار)، بعد (يمين)</sub></p>
+
+- إصلاح: خطوط عمودية حول الأشياء الصغيرة المضيئة في الظلام. كان سببها توهج اللعبة الأصلي، وهو الآن مطفأ.
+
+### طرق جديدة للقتال
+
+<p align="center"><img src="media/m094_airstrike.gif" width="85%" alt="الغارة الجوية"><br><sub>الغارة الجوية. <a href="media/m094_airstrike.mp4">الفيديو بجودة كاملة</a></sub></p>
+
+- **الغارة الجوية (Air strike):** صوّب على مكان واضغط **V**. يُخرج هولت جهاز اللاسلكي ويتصل بالقيادة، ثم تقصف طائرة المكان. يمكنها تدمير الدبابات. نداء واحد،
+  ويجهز من جديد بعد دقيقة ونصف.
+
+<p align="center"><img src="media/m094_killcam.gif" width="85%" alt="كاميرا القتل"><br><sub>كاميرا القتل. <a href="media/m094_killcam.mp4">الفيديو بجودة كاملة</a></sub></p>
+
+- **كاميرا القتل (Kill camera):** تطير الكاميرا بجانب العدو الذي أصبته بحركة بطيئة. Off / Long shots / Every kill (الافتراضي)، وتختار كم مرة تحدث.
+
+<p align="center"><img src="media/m094_deadeye.gif" width="85%" alt="Dead Eye"><br><sub>Dead Eye. <a href="media/m094_deadeye.mp4">الفيديو بجودة كاملة</a></sub></p>
+
+- **Dead Eye** (من Gameplay > **Adrenaline mode**، مطفأ افتراضياً): يبطؤ الوقت وتضع علامات على أهدافك، ثم يطلق جنديك عليها بالتتابع.
+
+<p align="center"><img src="media/m094_thirdperson.gif" width="85%" alt="المنظور الثالث"><br><sub>المنظور الثالث. <a href="media/m094_thirdperson.mp4">الفيديو بجودة كاملة</a></sub></p>
+
+- **المنظور الثالث (Third person)** (مطفأ افتراضياً): كاميرا من خلف الكتف، وجنديك يمسك السلاح الذي تحمله. زر **F7** يبدّله.
+- **جسم اللاعب (Player body)** (مطفأ افتراضياً): انظر إلى الأسفل لترى صدرك ورجليك.
+- **الحركة والتصويب:** انزلاق (انحنِ أثناء الركض)، والمشي داخل المنظار، وإعادة التعبئة أثناء التصويب، والميل التلقائي عند الزوايا (**Auto lean**)، وإسناد السلاح
+  على ساتر (**Weapon mounting**). اركض وأنت منحنٍ أو منبطح فيقف الجندي ويركض.
+- **القناصات:** المنظار يهتز مع التنفس. أمسك **Shift الأيسر** (أو اضغط العصا اليمنى) لحبس النفس.
+- **حركة العلاج (Heal animation):** حقنة مورفين أو ضماد حسب صحتك.
+- **نمط الإطلاق (Fire mode)** للأسلحة الرشاشة: Auto / Burst / Single، زر **B**.
+<p align="center"><img src="media/m094_smoke.gif" width="85%" alt="القنبلة الدخانية"><br><sub>القنبلة الدخانية. <a href="media/m094_smoke.mp4">الفيديو بجودة كاملة</a></sub></p>
+
+- **مطفأة افتراضياً، جرّبها:** القنابل الدخانية، والدرع، والتعبئة اليدوية، وارتداد أقوى، والوزن (ما تحمله يبطئك)، والنيران الصديقة، وتجدد الصحة، ورسائل القتال
+  (ذخيرة قليلة، وإصابة، وصد الهجوم القريب بحركة بطيئة).
+
+### كل الأسلحة في كل مهمات الحملة
+
+بمحرر الخرائط تقدر تضع كل الأسلحة والقنابل (23) في أي مهمة من مهمات الحملة الـ11، بحركاتها وأصواتها.
+
+جهّز المهمات أولاً من اللانشر: **متقدم > كل الأسلحة في كل المراحل**، كلها أو واحدة واحدة. تُصنع من ملفات نسختك في ثوانٍ وبلا إنترنت، وتأخذ نحو 30 م.ب
+لكل مهمة. ملفاتك الأصلية لا تتغير.
+
+> محرر الخرائط ما زال **تجريبياً** ومطفأ افتراضياً. تجهيز الأسلحة صُنع وجُرّب على النسخة الأمريكية. قد تختلف ملفات النسخة الأوروبية: عندها يخبرك اللانشر ولا
+> يغيّر شيئاً.
+
+### الدم وساحة المعركة
+
+- **Blood style:** Game / 3D / Blood mist، مع الكمية والحجم والشكل.
+- الدم يسيل على الجدران (**Blood flow**) ويتجمع تحت الجثث (**Blood pools**). والبقع أغمق وأقرب للواقع.
+- **Dismemberment** (مطفأ افتراضياً)، ومعه **Gibs** للانفجارات القريبة.
+<details><summary>عرض الفيديو (مشاهد دموية)</summary>
+
+<p align="center"><img src="media/m094_dismember.gif" width="85%" alt="تقطيع الأوصال (Dismemberment)"><br><sub>تقطيع الأوصال (Dismemberment). <a href="media/m094_dismember.mp4">الفيديو بجودة كاملة</a></sub></p>
+
+</details>
+
+- **Keep corpses** أُصلح ولم يعد تجريبياً: الجثث تبقى عندما تبتعد، حتى **Unlimited**. مطفأ افتراضياً.
+- إصلاح: اختفاء الدم من الجدران والأرض أثناء تحريك الكاميرا.
+
+### الصوت
+
+- **HRTF** (مطفأ افتراضياً): مع السماعات تميّز هل الصوت أمامك أم خلفك.
+- **Echo** يتبع حجم المكان، و**Bullet whiz** يسمعك الرصاص الذي يمر قرب رأسك.
+- **Holt voice:** هولت يصرخ بأوامره للفريق.
+- إصلاح: جمل كلام كانت تضيع أثناء القتال.
+
+### الواجهة والمصوّب والتحكم
+
+- **Customize HUD:** حرّك كل جزء من الواجهة أو كبّره أو خفّفه أو أخفه. ومع **Auto** تظهر الواجهة كلها عند الحاجة فقط.
+- **Crosshair system:** Original، أو Game (أشكال أخرى)، أو Free (شكلك وحجمك وألوانك، ويتبع فوهة السلاح).
+- مؤشرات ماوس وعلامات إصابة جديدة، وشريط تحمّل دائري، وأشكال وألوان لعلامة الفريق، وتحذير فوق قنابل الأعداء.
+- رسالة الالتقاط تعرض صورة السلاح الموجود على الأرض نفسه. و**Pickup glow** يستبدل الأيقونات الطائرة.
+- إعداد **FOV (ADS)** منفصل للتصويب، وإعداد **Aim assist**.
+
+### القوائم واللانشر
+
+- **بحث** في كل الإعدادات في F1 وفي اللانشر (**Ctrl+F**)، بالعربية والإنجليزية.
+- 72 إعداداً و4 أزرار إضافية في اللانشر، وأشرطة تحريك للإعدادات الكثيرة القيم.
+- **Menu animations:** Original / Fast / Instant. و**Pause when unfocused** يوقف اللعبة وأنت في نافذة أخرى.
+
+### توازن الأسلحة
+
+- طلقات ‎.45 Auto وThompson وMP40 وPPSh وStG وBAR يقل ضررها مع المسافة: كامل حتى 20 متراً، وينزل إلى النصف عند 60 متراً وما بعدها.
+- المخازن مثل الأسلحة الحقيقية: Thompson 30، وLee-Enfield 10، والشوزن 5، وMG42 250. ورشاشات MG42 المثبتة لها حزام محدود.
+- الحقيبة الطبية تعالج نسبة عشوائية من 20 إلى 50%، وتعمل فوراً إذا التقطتها وأنت مصاب.
+
+### لصانعي المودات
+
+- خرائط مواد لأسطح العالم: height وnormal وroughness وmetallic وemissive وgloss. انظر `mods\README_PBR.txt`.
+- الصور والأصوات المستخرجة مرتبة حسب المرحلة.
+- مجلد `mods\textures` فارغ الآن ومخصص لصورك أنت، وصورك تغلب ملفات المشروع التي انتقلت إلى `mods\recomp`.
+
+### إصلاحات أصغر
+
+- سلاح StG44 كان أحياناً يعرض حركة الإطلاق بلا رصاصة.
+- السلاح الذي التقطته كان قد يبقى مرسوماً تحتك.
+- «إعادة التشغيل» من الإعدادات كانت تغلق اللعبة ولا تفتحها عند وجود نسختين مفتوحتين.
+- الجنود الأصدقاء الذين تحذفهم المهمة لا يختفون أمامك.
+- **Corpse fix (60 Hz physics)** لم يعد يجعل الدبابات سريعة جداً.
+
+<!-- /0.9.4 ar -->
+
+## الإصدارات الأقدم
+
+<details>
+<summary><b>الجديد في 0.9.3-beta: محرر الخرائط وآثار الدم والشاشة العريضة والكاميرا الحرة</b></summary>
 
 أكبر إصدار حتى الآن: **محرر خرائط**، ونظام **إضاءة للسلاح**، وآثار دم، ودعم الشاشة العريضة جداً، وكاميرا حرة، وخيارات لعب كثيرة،
 وأدوات للعثور على أسباب الكراش.
@@ -452,27 +808,10 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
 - **إصلاحات:** تقطيع عند دخول مرحلة مع حزم خامات كبيرة جداً؛ كراش عند دخول مرحلة جديدة؛ طيران الجثث في الهواء عند الإطارات العالية
   (خيار **Corpse fix (60 Hz physics)**، مطفأ افتراضياً وقد يجمّد اللعبة).
 
-### ساعدنا في العثور على الكراشات
+</details>
 
-- إذا كرشت اللعبة، افتح issue في GitHub وأرفق `crash.txt` و`crash.dmp` و`play_log.txt` من مجلد اللعبة. اذكر كم لعبت من الوقت
-  وهل تستخدم برامج تراكب (RTSS، Discord، Steam، ReShade).
-- زر **Report a problem** في المشغّل صار يبني لك `MoH_report.zip` (اللوغات والإعدادات ومعلومات النظام، مع حذف اسم مستخدم ويندوز).
-- إذا صارت أجزاء من الأرض سوداء تماماً، اضغط **F2** وهي سوداء وأرفق `play_log.txt` ولقطة الشاشة.
-
-### أفكار لإصدارات قادمة (بلا وعود)
-
-أشياء نريد تجربتها. لا تاريخ لأي منها وبعضها قد يتبين أنه مستحيل:
-
-- أسلحة من مراحل أخرى يضعها المحرر (BAR في المراحل الأولى أصعب حالة).
-- كائنات أكثر في المحرر (صناديق، براميل، مركبات، رشاشات مثبتة)، تدوير الأغراض، تحرير المنطقة بعد وضعها.
-- جنود يستعملون الحماية (cover) الأصلية في اللعبة فعلاً.
-- موديلات شخصيات أعلى تفصيلاً.
-- المحرر في المشغّل وبالعربية.
-
-تذكير حول اللعب الجماعي: الشاشة المقسومة المحلية تعمل. لا لعب أونلاين ولا LAN ولا بوتات ولا تعاون في الحملة: اللعبة الأصلية
-بلا كود شبكة.
-
-## الجديد في 0.9.2-beta
+<details>
+<summary><b>الجديد في 0.9.2-beta: الكار بالمنظار وسرعة الرمي الآلي</b></summary>
 
 إصدار إصلاحات صغير لثلاث مشاكل أبلغ عنها اللاعبون:
 
@@ -485,7 +824,10 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
   إطاراً، وهو الافتراضي الجديد)، أو **Slow** أو **Slowest**. يؤثر على الأسلحة الآلية فقط، لا الكار ولا المسدسات. ملاحظة:
   اللعبة تطلق رصاصها مزدوجاً، فالسرعة تُحسب لكل زوج.
 
-## الجديد في 0.9.1-beta
+</details>
+
+<details>
+<summary><b>الجديد في 0.9.1-beta: أسرع، وخيارات أكثر، وضبط الذكاء الاصطناعي، ومفتوح المصدر</b></summary>
 
 ### أسرع — بالقياس، على الجهاز نفسه وبالإعدادات نفسها
 
@@ -571,6 +913,21 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
 - يعرض المشغّل الإصدار 0.9.2-beta ويقارن نفسه بأحدث إصدار على GitHub.
 - القيم الافتراضية في `recomp_settings.ini` المشحون: المطر مطفأ، والباقي كما كان.
 
+</details>
+
+## أفكار لإصدارات قادمة (بلا وعود)
+
+لا تاريخ لأي منها، وبعضها قد يتبين أنه مستحيل:
+
+- أشياء أكثر في محرر الخرائط (صناديق وبراميل ومركبات ورشاشات مثبتة)، وتدويرها، وتعديل المنطقة بعد وضعها.
+- نافذة محرر الخرائط بالعربية.
+- جنود يستعملون سواتر اللعبة فعلاً.
+- موديلات شخصيات أعلى تفصيلاً.
+- تغيير كل الإعدادات أثناء اللعب دون إعادة تشغيل.
+- برك دم تسيل عند حافة السطح.
+
+لا يوجد لعب أونلاين ولا LAN ولا بوتات: اللعبة الأصلية بلا كود شبكة.
+
 ## الميزات
 
 اقرأ **[قصة تطوير المشروع كاملة](PROJECT_STORY.md)** (بالإنجليزية حالياً) لمعرفة كيف بُنيت كل ميزة.
@@ -614,19 +971,36 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
 
 ## معلومات مهمة
 
-النسختان الأمريكية والأوروبية تعملان — 60 حتى 165 إطاراً تعمل جيداً على جهاز المطوّر (240 والأجهزة الأضعف قد تتقطع) — قد يختفي الصوت نادراً في
-جلسات طويلة (يُعاد تشغيله تلقائياً) — تعديلات الأسلحة والأصوات تجريبية جزئياً — الترجمة العربية جزئية. القائمة
-الكاملة: [KNOWN_ISSUES.txt](KNOWN_ISSUES.txt).
+- النسختان الأمريكية والأوروبية تعملان.
+- من 60 حتى 165 إطاراً تعمل جيداً على جهاز المطوّر (RTX 4060). قد تتقطع 240 إطاراً والأجهزة الأضعف في المشاهد المزدحمة.
+- قد يختفي الصوت نادراً في الجلسات الطويلة، ويعود تلقائياً في الغالب.
+- محرر الخرائط ما زال تجريبياً ومطفأ افتراضياً. وأسلحة المراحل الأخرى جُرّبت على النسخة الأمريكية فقط.
+- تعديلات الأسلحة والأصوات تجريبية جزئياً، والترجمة العربية جزئية.
+- القائمة الكاملة: [KNOWN_ISSUES.txt](KNOWN_ISSUES.txt).
 
 ## التثبيت
 
-1. نزّل الملف المضغوط من [الإصدارات](../../releases/latest) وفكّ ضغطه في مجلد تقدر الكتابة فيه.
-2. ضع ملفات لعبتك الخاصة في مجلد `game` (`DEFAULT.XBE` و`DATA` و`EAGLRM.O`).
-3. شغّل `Launcher.exe`، اضبط إعداداتك، واضغط **PLAY**.
+تحتاج ويندوز 10 أو 11 (64 بت)، وكرت شاشة يدعم Direct3D 11، ونسختك الخاصة من لعبة الإكس بوكس.
+
+1. نزّل النسخة من [الإصدارات](../../releases/latest) بإحدى طريقتين:
+   - **Setup** (الأفضل، والتحميل أصغر): شغّله واختر المجلد واضغط *تثبيت*. وإن شغّلته على نسخة قديمة يحدّثها، وتبقى إعداداتك وحفظك وملفات
+     اللعبة وموداتك.
+   - **ZIP:** فك الضغط في أي مجلد تقدر الكتابة فيه (ليس `Program Files`).
+2. شغّل **`Launcher.exe`** (زر العربية أسفل اليسار) واضغط **تثبيت من ISO** واختر صورة القرص من نسختك، أو اسحبها إلى النافذة. يلزم نحو 1.8 GB
+   من المساحة الفارغة، ويمكنك حذف الـ ISO بعدها.
+   ملفاتك مستخرجة مسبقاً؟ انسخها بنفسك إلى مجلد **`game`**: `game\DEFAULT.XBE` و`game\DATA` و`game\EAGLRM.O`.
+3. تظهر علامات خضراء في صفحة اللعب عندما تكتمل الملفات. اضبط إعداداتك واضغط **العب**.
+4. أول تشغيل، وكل مكان جديد، يبني الشيدرز. التقطيع القصير طبيعي ويزول.
+
+إن ظهرت رسالة نقص `vcruntime140.dll` ثبّت [Visual C++ Redistributable x64](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
 ## الإبلاغ عن مشكلة
 
-افتح [تذكرة جديدة](../../issues/new) أو استخدم زر **Report a problem** في اللانشر، وأرفق `play_log.txt`.
+اضغط **Report a problem** في اللانشر، فيصنع لك `MoH_report.zip` وفيه اللوغات والإعدادات ومعلومات النظام (مع حذف اسم مستخدم ويندوز). ثم افتح
+[تذكرة](../../issues/new) وأرفقه. واذكر كم لعبت من الوقت وهل تستعمل برامج تراكب (RTSS وDiscord وSteam).
+
+- إذا صارت أجزاء من الأرض سوداء تماماً، اضغط **F2** وهي سوداء وأرفق اللقطة أيضاً.
+- قد يعرض ويندوز تحذير SmartScreen لأن الملفات غير موقّعة، وهذا متوقع.
 
 ## الشكر والترخيص
 

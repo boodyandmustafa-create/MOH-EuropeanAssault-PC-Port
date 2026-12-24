@@ -1,6 +1,6 @@
 import struct, collections
 from walk import walk
-BASE = r"C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DATA"
+BASE = r"C:\moh-port\mygame\game\DATA"
 def load(level):
     grp = level.split("_")[0]
     return walk(BASE + "\%s\%s\level_a.str" % (grp, level))

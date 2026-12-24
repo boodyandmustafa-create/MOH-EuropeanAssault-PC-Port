@@ -78,7 +78,23 @@ int  xa2_sfx_breath_busy(void);
 int  xa2_sfx_breath_play(const int16_t *stereo48k, int frames, float vol);
 void xa2_sfx_breath_volume(float vol);
 void xa2_sfx_breath_stop(void);
+/* the sky planes' own voice bank (mono 32 kHz 16-bit clips that stay valid while they play): volume, pan and pitch can change while a voice plays.
+ * A handle is > 0; a handle whose voice was reused for another sound is ignored. */
+int  xa2_pl_play(const int16_t *mono32k, int frames, float vol, float pan, float pitch, int loop);
+void xa2_pl_set(int handle, float vol, float pan, float pitch);
+int  xa2_pl_busy(int handle);
+void xa2_pl_filter(int handle, float hz);
+void xa2_pl_stop(int handle);
+void xa2_pl_stop_all(void);
+void xa2_pl_mute(int on);
 #else
+static inline void xa2_pl_filter(int h, float hz) { (void)h; (void)hz; }
+static inline int  xa2_pl_play(const int16_t *s, int f, float v, float p, float pi, int l) { (void)s; (void)f; (void)v; (void)p; (void)pi; (void)l; return 0; }
+static inline void xa2_pl_set(int h, float v, float p, float pi) { (void)h; (void)v; (void)p; (void)pi; }
+static inline int  xa2_pl_busy(int h) { (void)h; return 0; }
+static inline void xa2_pl_stop(int h) { (void)h; }
+static inline void xa2_pl_stop_all(void) { }
+static inline void xa2_pl_mute(int on) { (void)on; }
 static inline int  xa2_sfx_breath_busy(void) { return 0; }
 static inline int  xa2_sfx_breath_play(const int16_t *s, int f, float v) { (void)s; (void)f; (void)v; return 0; }
 static inline void xa2_sfx_breath_volume(float v) { (void)v; }

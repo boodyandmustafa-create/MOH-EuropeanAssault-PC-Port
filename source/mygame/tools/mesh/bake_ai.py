@@ -7,7 +7,7 @@ import bpy
 from mathutils import Vector
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
-ROOT = r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame'
+ROOT = r'C:\moh-port\mygame'
 a = sys.argv[sys.argv.index('--') + 1:]
 TH, GLB = int(a[0], 16), a[1]
 OUT = a[2] if os.path.isabs(a[2]) else os.path.join(ROOT, a[2])

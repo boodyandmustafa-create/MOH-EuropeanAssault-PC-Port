@@ -1,5 +1,5 @@
 import sys, re
-sys.path.insert(0, r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\tools\vfx')
+sys.path.insert(0, r'C:\moh-port\mygame\tools\vfx')
 import xbestr as x
 seen = {}
 for m in re.finditer(rb'[A-Za-z0-9_\\]+\.cpp', x.xbe):

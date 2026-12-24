@@ -4,7 +4,7 @@ clip header table (words 0xC,0x10 and 8*N bytes from 0x18, N = dword at 0x14) ho
 re-based when clips move (see memory moh-level-str-format)."""
 import struct, bisect
 from walk import walk
-BASE = r"C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DATA"
+BASE = r"C:\moh-port\mygame\game\DATA"
 def lv(l):
     return walk(BASE + "\%s\%s\level_a.str" % (l.split("_")[0], l))
 def load_bank(d, rr, h):

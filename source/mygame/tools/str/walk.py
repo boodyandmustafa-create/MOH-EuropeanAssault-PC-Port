@@ -14,7 +14,7 @@ def walk(path, verbose=False):
         off += size
     return d, pairs, recs, off
 if __name__ == "__main__":
-    base = r"C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DATA"
+    base = r"C:\moh-port\mygame\game\DATA"
     for p in sorted(glob.glob(base + r"\*\*\level_a.str")):
         d, pairs, recs, end = walk(p)
         tot = sum(c for h, c in pairs)

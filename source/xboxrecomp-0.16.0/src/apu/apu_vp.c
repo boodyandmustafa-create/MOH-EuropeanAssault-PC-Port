@@ -1290,6 +1290,13 @@ static struct VpRing *s_ring[MCPX_HW_MAX_VOICES];
 static int s_ring_on = -1;
 static unsigned s_ring_logged;
 static unsigned s_ring_frames, s_ring_secs;
+static volatile LONG s_ring_blocks, s_ring_old;    /* the light watch's sums, for the [SOUND] line (apu_core.c) */
+
+unsigned vp_ring_stale_total(unsigned *blocks)
+{
+    *blocks = (unsigned)s_ring_blocks;
+    return (unsigned)s_ring_old;
+}
 
 static uint64_t ring_hash_block(MCPXAPUState *d, uint32_t ba, uint32_t off,
                                 uint32_t len)
@@ -1328,7 +1335,8 @@ static void ring_close_block(struct VpRing *r, uint32_t v, uint32_t frames_per_b
         } else if (r->dynamic && r->acc_sound) {
             r->stale++;
             r->stale_total++;
-            if (s_ring_logged < 200) {
+            InterlockedIncrement(&s_ring_old);
+            if (s_ring_logged < (s_ring_on == 1 ? 200u : 40u)) {
                 s_ring_logged++;
                 fprintf(stderr, "[APU-RING] stale v=%u blk=%u/%u lap=%u ms=%llu\n",
                         v, b, r->nblk, r->laps,
@@ -1338,6 +1346,8 @@ static void ring_close_block(struct VpRing *r, uint32_t v, uint32_t frames_per_b
     }
     r->played[b] = r->acc;
     r->seen[b] |= 1;
+    if (r->dynamic)
+        InterlockedIncrement(&s_ring_blocks);
 }
 
 /* The VP fetched n frames of a looping PCM buffer voice, the first at
@@ -1351,7 +1361,7 @@ static void vp_ring_check(MCPXAPUState *d, uint32_t v, uint32_t ba,
     uint32_t fpb;
 
     if (s_ring_on < 0)
-        s_ring_on = apu_env_on("RECOMP_APU_RING");
+        s_ring_on = apu_env_on("RECOMP_APU_RING") ? 1 : getenv("RECOMP_APU_RING") ? 0 : 2;    /* 2 = the light watch: what was played only, no look at the memory ahead */
     if (!s_ring_on || v >= MCPX_HW_MAX_VOICES || bytes < 2 * RING_BLK ||
         frame_bytes == 0 || RING_BLK % frame_bytes)
         return;
@@ -1384,7 +1394,7 @@ static void vp_ring_check(MCPXAPUState *d, uint32_t v, uint32_t ba,
             r->cur_frames = 0;
             r->acc = 0x9E3779B97F4A7C15ull;
             r->acc_sound = false;
-            if (b < r->nblk) {
+            if (b < r->nblk && s_ring_on == 1) {
                 /* Entering b: the writer's lead, then b's memory hash. */
                 uint64_t h = ring_hash_block(d, ba, b * RING_BLK, RING_BLK);
                 r->entries++;
@@ -1422,7 +1432,7 @@ static void vp_ring_check(MCPXAPUState *d, uint32_t v, uint32_t ba,
 
 static void vp_ring_report(unsigned secs)
 {
-    if (s_ring_on <= 0) return;
+    if (s_ring_on != 1) return;
     for (unsigned v = 0; v < MCPX_HW_MAX_VOICES; v++) {
         struct VpRing *r = s_ring[v];
         if (!r || !r->entries || !r->dynamic) {
@@ -1473,10 +1483,13 @@ struct SndJob {
     uint32_t hz;
     int adpcm, loop;
     uint64_t hash;
+    char level[32];                         /* level folder the sound was heard in (dump subfolder) */
 };
 
+extern char g_xbox_level_name[32];          /* kernel_file.c: folder of the last level_a.str opened */
+
 #define SND_Q        64
-#define SND_SEEN     65536                  /* distinct sounds per run (open addressing) */
+#define SND_SEEN     262144                 /* distinct sounds per run (open addressing) */
 #define SND_MAX_BYTES (16u << 20)
 
 static int s_snd_on = -1;
@@ -1616,6 +1629,12 @@ static void sndmod_scan_dir(const char *dir)
         char path[MAX_PATH + 16];
         ModSnd loaded;
 
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && n[0] != '.') {
+            char subd[MAX_PATH + 16];                /* per-level folders (mods\sounds\1_2\...) are scanned too */
+            snprintf(subd, sizeof subd, "%s\\%s", dir, n);
+            sndmod_scan_dir(subd);
+            continue;
+        }
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !dot || _stricmp(dot, ".wav"))
             continue;
         for (i = 0; i < 16 && ok; i++) {
@@ -1705,15 +1724,18 @@ static void snd_write_job(struct SndJob *j)
     int16_t *pcm;
     uint32_t i, ch = j->channels, total, nblocks;
     unsigned ms;
+    char sdir[300];
 
-    snprintf(pat, sizeof pat, "%s\\%016llX_*.wav", s_snd_dir, (unsigned long long)j->hash);
+    snprintf(sdir, sizeof sdir, "%s\\%s", s_snd_dir, j->level[0] ? j->level : "menu");
+    CreateDirectoryA(sdir, NULL);
+    snprintf(pat, sizeof pat, "%s\\%016llX_*.wav", sdir, (unsigned long long)j->hash);
     h = FindFirstFileA(pat, &fd);
     GetSystemTime(&st);
     SystemTimeToFileTime(&st, &ft);
     if (h != INVALID_HANDLE_VALUE) {          /* heard in an earlier run: only its time moves */
         HANDLE f;
         FindClose(h);
-        snprintf(name, sizeof name, "%s\\%s", s_snd_dir, fd.cFileName);
+        snprintf(name, sizeof name, "%s\\%s", sdir, fd.cFileName);
         f = CreateFileA(name, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (f != INVALID_HANDLE_VALUE) {
@@ -1766,7 +1788,7 @@ static void snd_write_job(struct SndJob *j)
     }
 
     ms = (unsigned)((uint64_t)j->frames * 1000u / (j->hz ? j->hz : 48000u));
-    snprintf(name, sizeof name, "%s\\%016llX_%ums_%uHz%s%s.wav", s_snd_dir,
+    snprintf(name, sizeof name, "%s\\%016llX_%ums_%uHz%s%s.wav", sdir,
              (unsigned long long)j->hash, ms, j->hz, ch == 2 ? "_stereo" : "", j->loop ? "_loop" : "");
     {
         FILE *fp = fopen(name, "wb");
@@ -1848,6 +1870,36 @@ static uint32_t snd_source_hz(void)
  * (RECOMP_SND_DUMP) and/or arms its mods\sounds replacement in
  * s_snd_active[v] for the rest of this sound (cleared the moment the voice
  * starts a different one, including an unmatched one). */
+static int s_snd_hlog;
+/* CORPSE PAIN (mygame ai_tuning.c g_corpse_hit_tick): the game plays its own pain voice, three layers started together (found with the sound log:
+ * a base clip of 18112 frames, one of three variants of 21824 / 25216 / 28992 frames, a short click of 1408 frames; each one a stereo pair), for every
+ * hit on a body that is already dead. Within 400 ms of such a hit these exact clips are replaced by silence. */
+extern volatile unsigned long g_corpse_hit_tick;
+static ModSnd s_snd_silent_pain = {0, NULL, 0, 1};
+/* The pain clips are not decided at their start: the game starts the base layer a few milliseconds BEFORE the hit is noted (the log showed the
+ * base pair of a third hit played in full, only the variant and the click were silenced). Such a voice is only "armed" here; every mixed block
+ * asks pain_gate(): silent for its first 48 ms (the hit note may still come), and for good if a hit on a dead body was noted from 450 ms
+ * before the voice began to 48 ms after. Otherwise (a live soldier's pain) it plays on from there. */
+static ModSnd s_snd_pain_armed = {0, NULL, 0, 1};
+static unsigned long s_pain_start[MCPX_HW_MAX_VOICES];
+static unsigned char s_pain_say[MCPX_HW_MAX_VOICES];
+static int pain_gate(uint32_t v)
+{
+    unsigned long now = (unsigned long)GetTickCount(), st = s_pain_start[v], ct = g_corpse_hit_tick;
+    long d = (long)(ct - st);
+    int sil = 0;
+    if ((long)(now - st) < 48L)
+        sil = 1;
+    else if (ct && d >= -450L && d <= 48L)
+        sil = 1;
+    if (sil != (s_pain_say[v] & 1) || !(s_pain_say[v] & 2)) {
+        static unsigned nsay;
+        s_pain_say[v] = (unsigned char)(2 | sil);
+        if (!sil && nsay++ < 60)
+            fprintf(stderr, "[PAINPLAY] t=%lu voice %u plays on: no hit on a dead body noted around its start (note %ld ms from the start)\n", now, v, ct ? d : 99999L);
+    }
+    return sil;
+}
 static void snd_dump_voice(MCPXAPUState *d, uint32_t v, uint32_t ba, uint32_t ebo,
                            bool adpcm, bool loop, unsigned channels,
                            unsigned sample_size, unsigned container_size, size_t block_size)
@@ -1856,17 +1908,41 @@ static void snd_dump_voice(MCPXAPUState *d, uint32_t v, uint32_t ba, uint32_t eb
     uint64_t h;
     uint8_t *raw;
     unsigned idx, tries;
-    int want_dump, want_mods;
+    uint64_t hk;
+    int want_dump, want_mods, want_pm = 0, want_win = 0;
 
     if (v >= MCPX_HW_MAX_VOICES)
         return;
+    if (s_snd_active[v] == &s_snd_silent_pain || s_snd_active[v] == &s_snd_pain_armed)
+        s_snd_active[v] = NULL;                  /* a new sound on this voice: the silence of the last one ends */
     if (s_snd_on < 0)
         s_snd_on = snd_init();
     if (!s_ms_init)
         sndmod_init();
     want_dump = s_snd_on;
     want_mods = s_ms_n > 0;
-    if (!want_dump && !want_mods)
+    {
+        static int keep = -1;
+        unsigned long ct = g_corpse_hit_tick;
+        if (keep < 0) {
+            const char *e = getenv("RECOMP_CORPSE_PAIN");
+            keep = e && e[0] == '1';
+        }
+        /* only the clips' own lengths are hashed outside the log mode (the 5 lengths of the pain layers): nothing else pays for this */
+        want_pm = !keep && (frames == 18112u || frames == 21824u || frames == 25216u || frames == 28992u || frames == 1408u);
+        want_win = ct && (unsigned long)GetTickCount() - ct <= 400ul;      /* log mode: every long voice that starts in the window is listed */
+    }
+    {   /* RECOMP_DECAP_LOG=1: every one-shot sound's hash is logged with the tick (to match sounds to the hits that made them) */
+        static int hl = -1;
+        if (hl < 0) {
+            const char *e = getenv("RECOMP_DECAP_LOG");
+            hl = e && e[0] == '1';
+        }
+        s_snd_hlog = hl;
+    }
+    if (!s_snd_hlog)
+        want_win = 0;
+    if (!want_dump && !want_mods && !s_snd_hlog && !want_pm)
         return;
     if (loop && !adpcm) {                        /* the software mix ring and the 32-sample FX loops */
         s_snd_active[v] = NULL;
@@ -1912,13 +1988,102 @@ static void snd_dump_voice(MCPXAPUState *d, uint32_t v, uint32_t ba, uint32_t eb
 
     s_snd_active[v] = want_mods ? sndmod_find(h) : NULL;
 
+    if (s_snd_hlog) {   /* log mode: a ring of the last long voices, dumped once per hit on a dead body for the 250 ms BEFORE it too (the base layer of the pain
+                         * can start before the hit is noted), and the whole window up to 450 ms after. Written on the first voice start after the window. */
+        static struct { unsigned long t; uint32_t v, frames; uint64_t h; unsigned ch; int ad; } ring[256];
+        static unsigned rn, dumps;
+        static unsigned long seen;
+        unsigned long now = (unsigned long)GetTickCount(), ct = g_corpse_hit_tick;
+        if (frames >= 8000u) {
+            ring[rn % 256u].t = now; ring[rn % 256u].v = v; ring[rn % 256u].frames = frames; ring[rn % 256u].h = h; ring[rn % 256u].ch = channels; ring[rn % 256u].ad = adpcm ? 1 : 0;
+            rn++;
+        }
+        if (ct && (long)(ct - seen) > 300L && now - ct > 450ul && dumps < 150u) {
+            unsigned i, first = rn > 256u ? rn - 256u : 0u, shown = 0;
+            seen = ct;
+            dumps++;
+            fprintf(stderr, "[HITWIN] #%u hit on a dead body at t=%lu: voices of 8000+ frames from 250 ms before to 450 ms after:\n", dumps, ct);
+            for (i = first; i < rn; i++) {
+                long dt = (long)(ring[i % 256u].t - ct);
+                if (dt >= -250L && dt <= 450L && shown++ < 40u)
+                    fprintf(stderr, "[HITWIN]   dt %+ld voice %u hash %016llX frames %u ch %u adpcm %d\n", dt, ring[i % 256u].v, (unsigned long long)ring[i % 256u].h,
+                            ring[i % 256u].frames, ring[i % 256u].ch, ring[i % 256u].ad);
+            }
+        }
+    }
+
+    if (want_pm || want_win) {      /* CORPSE PAIN: see s_snd_pain_armed */
+        static const uint64_t k_pain[] = {
+            0xB0B4101E9E71AE45ull, 0xBF5FE4961323602Full,       /* the base clip, 18112 frames */
+            0xE0EA9DCCD1F7830Cull, 0xC1FDA28C5B442BB3ull,       /* variants: 28992 */
+            0xE6221493497C5F72ull, 0xE18ECF66108BF930ull,       /* 25216 */
+            0x9E9AA34E83F84FE9ull, 0x000B9F1725C45AE2ull,       /* 21824 */
+            0x4CA7B50C8B12454Eull };                            /* the short one, 1408 */
+        static unsigned nmute, nseen;
+        size_t i;
+        int hit = 0;
+        for (i = 0; i < sizeof k_pain / sizeof k_pain[0]; i++)
+            if (h == k_pain[i])
+                hit = 1;
+        if (hit && want_pm) {
+            s_snd_active[v] = &s_snd_pain_armed;
+            s_pain_start[v] = (unsigned long)GetTickCount();
+            s_pain_say[v] = 0;
+            if (nmute++ < 120)
+                fprintf(stderr, "[PAINMUTE] t=%lu voice %u hash %016llX frames %u armed (last hit on a dead body %ld ms before, 99999 = none)\n", (unsigned long)GetTickCount(), v,
+                        (unsigned long long)h, frames, g_corpse_hit_tick ? (long)((unsigned long)GetTickCount() - g_corpse_hit_tick) : 99999L);
+        } else if (want_win && !hit && frames >= 8000u) {
+            /* log mode: the long voices that start within 400 ms of a hit on a dead body (the other enemies' pain clips are among them);
+             * at most 30 a hit so the first big fight cannot use the whole budget */
+            static unsigned long lasthit;
+            static unsigned perhit;
+            if (lasthit != g_corpse_hit_tick) { lasthit = g_corpse_hit_tick; perhit = 0; }
+            if (perhit++ < 30 && nseen++ < 900)
+                fprintf(stderr, "[CORPSEWIN] t=%lu voice %u hash %016llX frames %u adpcm %d ch %u (not muted, %lu ms after a hit on a dead body)\n", (unsigned long)GetTickCount(), v,
+                        (unsigned long long)h, frames, adpcm ? 1 : 0, channels, (unsigned long)GetTickCount() - g_corpse_hit_tick);
+        }
+    }
+
+    if (s_snd_hlog) {   /* HIT-SOUND HUNT: Numpad 1..7 mute one group of the sounds that follow a hit (Numpad 0 = all back); the game plays on */
+        static const uint64_t k_mg[7][2] = {
+            {0x01BEE44988FA8C13ull, 0x80AACC1BA5EF0E89ull}, {0x91474172A570C7CBull, 0x5F6401E7EBE54168ull}, {0xF29F9E94B1BF46BBull, 0},
+            {0xE26A5BCCD1C41B29ull, 0xA8D4207D9557F7BAull}, {0x79347B3A8AAA5DA8ull, 0x0FC732DD39466E0Bull}, {0xAE71B7E6A846C152ull, 0x9E759D7A25F2309Cull},
+            {0xFE94F53A0CD7151Aull, 0x00999BC201E3E6A5ull}};
+        static unsigned mask, prev;
+        static ModSnd silent = {0, NULL, 0, 1};
+        int g;
+        for (g = 0; g < 8; g++) {
+            int dn = (GetAsyncKeyState(0x60 + g) & 0x8000) != 0;
+            if (dn && !(prev >> g & 1)) {
+                if (g == 0) mask = 0; else mask ^= 1u << (g - 1);
+                fprintf(stderr, "[SNDMUTE] t=%lu key %d -> muted groups mask %02X\n", (unsigned long)GetTickCount(), g, mask);
+                MessageBeep(MB_ICONASTERISK);
+            }
+            prev = dn ? (prev | (1u << g)) : (prev & ~(1u << g));
+        }
+        for (g = 0; g < 7; g++)
+            if ((mask >> g & 1) && (h == k_mg[g][0] || (k_mg[g][1] && h == k_mg[g][1])))
+                s_snd_active[v] = &silent;
+    }
+    if (s_snd_hlog && frames >= 8000u) {   /* only the long voices (pain, speech, explosions): the cap now covers a whole session */
+        static unsigned nlog;
+        if (nlog++ < 30000)
+            fprintf(stderr, "[SNDH] t=%lu voice %u hash %016llX frames %u adpcm %d ch %u\n", (unsigned long)GetTickCount(), v, (unsigned long long)h, frames,
+                    adpcm ? 1 : 0, channels);
+    }
     if (!want_dump) {
         free(raw);
         return;
     }
-    idx = (unsigned)(h % SND_SEEN);
+    {   /* one copy per level: the dedupe key mixes the level folder name into the sound hash */
+        uint64_t lk = 1469598103934665603ull;
+        const char *lv = g_xbox_level_name;
+        while (*lv) lk = (lk ^ (uint8_t)*lv++) * 1099511628211ull;
+        hk = (h ^ (lk * 0x9E3779B97F4A7C15ull)) | 1ull;
+    }
+    idx = (unsigned)(hk % SND_SEEN);
     for (tries = 0; tries < SND_SEEN; tries++, idx = (idx + 1) % SND_SEEN) {
-        if (s_snd_seen[idx] == h) {              /* already handled in this run */
+        if (s_snd_seen[idx] == hk) {             /* already handled in this run */
             free(raw);
             return;
         }
@@ -1936,9 +2101,10 @@ static void snd_dump_voice(MCPXAPUState *d, uint32_t v, uint32_t ba, uint32_t eb
         j->raw = raw; j->nbytes = nbytes; j->frames = frames; j->block_size = (uint32_t)block_size;
         j->container_size = container_size; j->sample_size = sample_size; j->channels = channels;
         j->hz = snd_source_hz(); j->adpcm = adpcm; j->loop = loop; j->hash = h;
+        memcpy(j->level, g_xbox_level_name, sizeof j->level);
         s_sq_head++;
         raw = NULL;
-        s_snd_seen[idx] = h;
+        s_snd_seen[idx] = hk;
         s_snd_nseen++;
     }
     LeaveCriticalSection(&s_sq_cs);
@@ -2238,6 +2404,11 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
 
     int sample_count = 0;
     hwaddr stat_addr = 0;
+#ifdef _WIN32
+    const ModSnd *act_snd = (!stream && v < MCPX_HW_MAX_VOICES) ? s_snd_active[v] : NULL;
+    if (act_snd == &s_snd_pain_armed)           /* the game's pain clip: silent or not is decided now, per block (see pain_gate) */
+        act_snd = pain_gate(v) ? &s_snd_silent_pain : NULL;
+#endif
     for (; (sample_count < num_samples_requested) && (cbo <= ebo);
          sample_count++, cbo++) {
         if (sample_count == 0 && s_vstat_on != 0) {
@@ -2248,11 +2419,11 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                                               0xFFFFFFFF, ba + lin);
         }
 #ifdef _WIN32
-        if (!stream && s_snd_active[v]) {
+        if (act_snd) {
             /* mods\sounds replacement: the file's own samples, mapped from
              * this frame onto the voice's own length so pitch, loop point
              * and envelope stay exactly what the game set. */
-            const ModSnd *m = s_snd_active[v];
+            const ModSnd *m = act_snd;
             uint32_t total = ebo + 1;
             uint32_t midx = (total > 1 && m->frames > 1)
                 ? (uint32_t)(((uint64_t)cbo * (m->frames - 1)) / (total - 1))
@@ -2518,6 +2689,9 @@ done:
  * Voice processing (main per-voice function)
  * ============================================================ */
 
+extern float g_apu_echo_send[NUM_SAMPLES_PER_FRAME];   /* apu_dsp.c: echo send bus */
+extern int   apu_echo_get(void);
+extern float apu_echo_cls(int c);
 static void voice_process(MCPXAPUState *d,
                           float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
                           float sample_buf[NUM_SAMPLES_PER_FRAME][2],
@@ -2745,6 +2919,8 @@ static void voice_process(MCPXAPUState *d,
     }
 
     /* Mix into bins */
+    const int echo_send = apu_echo_get() > 0;
+    const float echo_cg[3] = { echo_send ? apu_echo_cls(0) : 0.0f, echo_send ? apu_echo_cls(1) : 0.0f, echo_send ? apu_echo_cls(2) : 0.0f };
     for (int b = 0; b < 8; b++) {
         float g = ea_value;
         float hr;
@@ -2776,8 +2952,23 @@ static void voice_process(MCPXAPUState *d,
         float g0 = f->gain_valid ? f->gain_prev[b] : g;
         float step = (g - g0) / NUM_SAMPLES_PER_FRAME;
         f->gain_prev[b] = g;
-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            mixbins[bin[b]][i] += (g0 + step * (i + 1)) * samples[i][b % channels];
+        /* While Echo is on, the ring's LFE channel is not a sound: it carries the echo send the game's software mixer writes for its
+         * one-channel sounds (mygame/src/echo.c), so it stays out of the speakers. */
+        const int ring_send = echo_send && v >= 224 && bin[b] == 3;
+        if (!ring_send) {
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+                mixbins[bin[b]][i] += (g0 + step * (i + 1)) * samples[i][b % channels];
+        }
+        if (echo_send && !multipass) {
+            /* ECHO send bus: this voice's share, times its class's level. Every direction counts the same (it used to favour the front).
+             * Ring voices (>= 224): the send channel is "dialogue" (all the game's own positioned sounds), the other five are "music". */
+            static const float k_w[6] = { 0.7071f, 0.7071f, 0.7071f, 0.0f, 0.7071f, 0.7071f };
+            int bb = bin[b];
+            float w = ring_send ? 1.0f : bb < 6 ? k_w[bb] : 0.5f, cg = v >= 224 ? (ring_send ? echo_cg[0] : echo_cg[1]) : echo_cg[2];
+            if (w * cg > 0.0f) {
+                for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+                    g_apu_echo_send[i] += w * cg * (g0 + step * (i + 1)) * samples[i][b % channels];
+            }
         }
         {
             static int rms_on = -1;
@@ -2850,6 +3041,74 @@ static void vp_trace_positions(MCPXAPUState *d)
     }
 }
 
+/* IDLE VOICES TAKE TURNS (2026-12-22). A buffer of several voices (the 6-channel music ring: 3) is taken off DirectSound's list only by the
+ * trap of its LAST voice (sub_002EEA7F compares the handle with it), and its voices sit next to each other in the list. Hardware stalls on a
+ * trap and goes on with the next voice; here the walk does not wait for the ISR, and always trapping the first idle voice meant the ring's
+ * first voice was reported for ever and its last one never: its stop never completed, every level change waited the full 2 s of
+ * game_patch_00196467, and the ring with its three voices was never released. Now an idle voice that was reported waits until every other
+ * idle one had its turn. RECOMP_APU_IDLE_TURNS=0 = the old order. */
+static uint8_t s_idle_told[MCPX_HW_MAX_VOICES];
+static int s_idle_first, s_idle_new;       /* this frame: the first idle voice of the walk, and whether one was reported (or could not be yet) */
+
+static int fe_is_trapped(MCPXAPUState *d)
+{
+    return (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) == NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+}
+
+static void idle_voice(MCPXAPUState *d, uint16_t v)
+{
+    static int turns = -1;
+    if (turns < 0) {
+        const char *e = getenv("RECOMP_APU_IDLE_TURNS");
+        turns = !(e && *e == '0');
+    }
+    if (s_idle_first < 0)
+        s_idle_first = v;
+    if (s_idle_told[v] && turns)
+        return;
+    s_idle_new = 1;
+    if (fe_is_trapped(d))
+        return;
+    s_idle_told[v] = 1;
+    fe_method(d, SE2FE_IDLE_VOICE, v);
+}
+
+/* after the walk: every idle voice had its turn, so a new round begins with the first of them */
+static void idle_voice_round(MCPXAPUState *d)
+{
+    if (s_idle_first < 0 || s_idle_new || fe_is_trapped(d))
+        return;
+    memset(s_idle_told, 0, sizeof s_idle_told);
+    s_idle_told[s_idle_first] = 1;
+    fe_method(d, SE2FE_IDLE_VOICE, (uint32_t)s_idle_first);
+}
+
+/* how many of these voices the APU still plays (an inactive one reads no memory and makes no sound) */
+int apu_voices_active(const uint16_t *v, int n)
+{
+    extern MCPXAPUState *g_state;
+    int i, k = 0;
+    for (i = 0; g_state && i < n; i++)
+        if (v[i] < MCPX_HW_MAX_VOICES
+            && voice_get_mask(g_state, v[i], NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE))
+            k++;
+    return k;
+}
+
+/* What the APU holds of a buffer's voices, for the log line of a stop that did not complete. */
+void apu_voice_state_text(const uint16_t *v, int n, char *out, size_t cap)
+{
+    extern MCPXAPUState *g_state;
+    size_t at = 0;
+    if (cap)
+        out[0] = 0;
+    for (int i = 0; g_state && i < n && at + 60 < cap; i++)
+        if (v[i] < MCPX_HW_MAX_VOICES)
+            at += (size_t)snprintf(out + at, cap - at, " voice %u: state %08X count %08X told %u;", v[i],
+                                   voice_get_mask(g_state, v[i], NV_PAVS_VOICE_PAR_STATE, 0xFFFFFFFF),
+                                   voice_get_mask(g_state, v[i], NV_PAVS_VOICE_CUR_ECNT, 0xFFFFFFFF), s_idle_told[v[i]]);
+}
+
 void mcpx_apu_vp_frame(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
@@ -2867,6 +3126,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
     }
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
 
+    s_idle_first = -1;
+    s_idle_new = 0;
     for (int list = 0; list < 3; list++) {
         hwaddr top, current, next;
         top = voice_list_regs[list].top;
@@ -2891,10 +3152,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
                  * idle voice in the same frame would overwrite FEDECPARAM
                  * before the ISR has read the first. The rest trap on later
                  * frames, after the ISR has resumed the front end. */
-                if ((d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
-                        != NV_PAPU_FECTL_FEMETHMODE_TRAPPED)
-                    fe_method(d, SE2FE_IDLE_VOICE, v);
+                idle_voice(d, v);
             } else {
+                s_idle_told[v] = 0;
                 /* Process voice directly (single-threaded) */
                 s_ring_visit[v] = s_lag_frame;
                 voice_spin_lock(d, v);
@@ -2904,6 +3164,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             d->regs[current] = d->regs[next];
         }
     }
+
+    idle_voice_round(d);
 
     /* Ring voices restarted by apu_ring_rearm: the title's DSound already took them out of its voice list, so play them
      * here (as 2D voices) until they stop; a voice the list reached this frame is not played twice. */

@@ -21,6 +21,9 @@ void war_cursor_render(uint32_t *argb, int n, int *hot_x, int *hot_y);
  * (RECOMP_CURSOR=default). RECOMP_CURSOR=<file.cur> or a menu_cursor.cur in
  * the working directory replaces the drawn one. */
 HCURSOR recomp_war_cursor(void);
+void recomp_war_cursor_choose(const char *path);   /* run time: a picture / .cur, NULL = the original; applies at once */
+void recomp_war_cursor_startup(void);
+
 #endif
 
 #ifdef __cplusplus

@@ -1,10 +1,11 @@
-﻿"""Builds the clean player package (what goes to the GitHub repo / release zip).
+"""Builds the clean player package (what goes to the GitHub repo / release zip).
 
-  python make_package.py [version]        -> ..\\release\\MOH-EuropeanAssault-PC-Port-<version>\\ + .zip + .sha256
+  python make_package.py [version]        -> ..\\release\\MOH-EuropeanAssault-PC-Port-<version>\\ + .zip + -Setup.exe, each with .sha256
 
 Nothing of the private working folder gets in: no game files, logs, pdb, backups, tex_dump, shader cache, saves,
 sources of the closed parts, dev .bat files.
 """
+import concurrent.futures
 import hashlib
 import os
 import shutil
@@ -46,6 +47,7 @@ def put_tree(src_dir, dst_rel, skip=()):
 def default_ini():
     """recomp_settings.ini with every option at its launcher default (options.txt)"""
     lines = []
+    lists = {}      # name:n = the n-th number of one comma line (rain_lens_p, squad_marker)
     fov = draw = None
     with open(os.path.join(HERE, "launcher", "options.txt"), encoding="utf-8") as f:
         for l in f:
@@ -60,52 +62,26 @@ def default_ini():
                 fov = dflt
             elif key == "@draw":
                 draw = dflt
-            elif typ in ("choice", "toggle", "lang") and not key.startswith("@") and key != "reshade":
-                lines.append("%s=%s" % (key, dflt))
+            elif typ in ("choice", "toggle", "lang") and not key.startswith("@"):
+                name, _, n = key.partition(":")
+                if not n:
+                    lines.append("%s=%s" % (key, dflt))
+                    continue
+                if name not in lists:
+                    lists[name] = {}
+                    lines.append(name)
+                lists[name][int(n)] = dflt
+    for i, l in enumerate(lines):
+        if l in lists:
+            v = lists[l]
+            assert sorted(v) == list(range(len(v))), l
+            lines[i] = l + "=" + ",".join(v[k] for k in range(len(v)))
+    names = [l.split("=")[0] for l in lines]
+    assert len(names) == len(set(names)), "a setting twice in options.txt"
+    assert "menu_lang" in names
     # first_run=1: the launcher picks the picture size from the monitor once, then removes the line
-    lines += ["menu_lang=english", "launcher_lang=en", "launcher_music=1", "first_run=1"]
+    lines += ["launcher_lang=en", "launcher_music=1", "first_run=1"]
     return "\r\n".join(lines) + "\r\n", fov, draw
-
-
-def make_reshade_addon():
-    """Optional add-on zip: ReShade (proxy dxgi.dll) + shaders + a light default preset. Unzipped next to
-    MOHEuropeanAssault.exe; the launcher then shows a ReShade switch. Nothing of the private folder's own settings goes in."""
-    rs_dir = os.path.join(HERE, "reshade-shaders")
-    dll = os.path.join(HERE, "dxgi.dll")
-    if not (os.path.isdir(rs_dir) and os.path.isfile(dll)):
-        print("reshade add-on skipped (dxgi.dll or reshade-shaders missing)")
-        return
-    zpath = os.path.join(ROOT, "release", "MOH-ReShade-Addon-" + VERSION + ".zip")
-    if os.path.exists(zpath):
-        os.remove(zpath)
-    # ReShade.ini without this machine's paths, window layout and tutorial state
-    drop = ("IntermediateCachePath=", "Docking=", "Window=", "ShowFPS=", "FPSPosition=")
-    ini = []
-    with open(os.path.join(HERE, "ReShade.ini"), encoding="utf-8", errors="replace") as f:
-        for l in f.read().splitlines():
-            if not l.startswith(drop):
-                ini.append(l)
-    ini_text = "\r\n".join(ini) + "\r\n"
-    # the default preset is the author's own tuned ReShadePreset.ini (AdaptiveSharpen, Colourfulness, MagicHDR, Unsharp)
-    with open(os.path.join(HERE, "ReShadePreset.ini"), encoding="utf-8", errors="replace") as f:
-        preset = "\r\n".join(f.read().splitlines()) + "\r\n"
-    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        z.write(dll, "dxgi.dll")
-        z.writestr("ReShade.ini", ini_text)
-        z.writestr("ReShadePreset.ini", preset)
-        z.write(os.path.join(DOCS, "README_RESHADE.txt"), "README_RESHADE.txt")
-        z.write(os.path.join(DOCS, "LICENSE_RESHADE.txt"), "LICENSES/ReShade-BSD-3-Clause.txt")
-        for dp, dn, fn in os.walk(rs_dir):
-            for f in sorted(fn):
-                full = os.path.join(dp, f)
-                z.write(full, os.path.join("reshade-shaders", os.path.relpath(full, rs_dir)))
-    h = hashlib.sha256()
-    with open(zpath, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    with open(zpath + ".sha256", "w") as f:
-        f.write("%s  %s\n" % (h.hexdigest(), os.path.basename(zpath)))
-    print("reshade:", zpath, "%.1f MB" % (os.path.getsize(zpath) / 1e6))
 
 
 def main():
@@ -120,9 +96,26 @@ def main():
     os.makedirs(OUT, exist_ok=True)
 
     put(os.path.join(HERE, "MOHEuropeanAssault.exe"), "MOHEuropeanAssault.exe")
+    # the linker writes the full path of the .pdb into the exe, with the Windows user name in it: ship only the file name
+    exe = os.path.join(OUT, "MOHEuropeanAssault.exe")
+    with open(exe, "rb") as f:
+        data = f.read()
+    end = data.find(b"your_game_recomp.pdb\0")
+    at = data.rfind(b"RSDS", 0, end) + 24
+    assert end > 0 and 0 < end - at < 260 and data[at + 1:at + 3] == b":\\", "pdb path not found in the exe"
+    end += len(b"your_game_recomp.pdb")
+    data = data[:at] + b"MOHEuropeanAssault.pdb".ljust(end - at, b"\0") + data[end:]
+    assert b"\\Users\\" not in data
+    with open(exe, "wb") as f:
+        f.write(data)
     put(os.path.join(HERE, "Launcher.exe"), "Launcher.exe")
     put(os.path.join(HERE, "menu_cursor.png"), "menu_cursor.png")
     put(os.path.join(HERE, "mkb.ini"), "mkb.ini")
+    # Ship only campaign lighting data, never the player's saved map edits.
+    for mission in (1, 2, 4, 5, 8, 9, 11, 15, 21, 22, 24):
+        for suffix in ("lights", "spot"):
+            rel = os.path.join("mods", "maps", f"1_{mission}.{suffix}")
+            put(os.path.join(HERE, rel), rel)
 
     # launcher data only (its source stays private)
     for f in ("options.txt",):
@@ -138,14 +131,75 @@ def main():
     put(os.path.join(HERE, "mods", "ai", "README.txt"), os.path.join("mods", "ai", "README.txt"))
     put(os.path.join(HERE, "mods", "ai", "tuning.txt"), os.path.join("mods", "ai", "tuning.txt"))
     # only the shipped set (README + the hi-res font atlases); the working folder also holds test replacements
-    for f in sorted(os.listdir(os.path.join(HERE, "mods", "textures"))):
-        if f == "README.txt" or f.endswith("_hd.png") or f == "4b5d093417bcbfdd_256x256_f0b.png":
-            put(os.path.join(HERE, "mods", "textures", f), os.path.join("mods", "textures", f))
-    put_tree(os.path.join(HERE, "mods", "screenfx"), os.path.join("mods", "screenfx"))
+    # our own pictures ship in mods\recomp\textures; mods\textures stays empty for the player
+    found = {}
+    for dp, dn, fn in os.walk(os.path.join(HERE, "mods", "recomp", "textures")):
+        for f in fn:
+            found[f] = os.path.join(dp, f)
+    put(os.path.join(HERE, "mods", "README_TEXTURES.txt"), os.path.join("mods", "README_TEXTURES.txt"))
+    os.makedirs(os.path.join(OUT, "mods", "textures"), exist_ok=True)   # empty: only for the player's own pictures
+    for f, src in sorted(found.items()):
+        if f.endswith("_hd.png") or f == "4b5d093417bcbfdd_256x256_f0b.png":
+            put(src, os.path.join("mods", "recomp", "textures", f))
+    RC = os.path.join("mods", "recomp")   # everything WE added lives in mods\recomp (one folder, so mods\ stays clean for the player)
+    put_tree(os.path.join(HERE, RC, "screenfx"), os.path.join(RC, "screenfx"))
+    for f in ("snow_trial_1.png", "snow_trial_2.png", "snow6_boot.png"):
+        put(os.path.join(HERE, RC, "sky", f), os.path.join(RC, "sky", f))
+    put_tree(os.path.join(HERE, RC, "sounds", "snow_trial"), os.path.join(RC, "sounds", "snow_trial"))
     put_tree(os.path.join(HERE, "mods", "HDFont"), os.path.join("mods", "HDFont"))
-    put_tree(os.path.join(HERE, "mods", "buttons"), os.path.join("mods", "buttons"))
-    put_tree(os.path.join(HERE, "mods", "blood"), os.path.join("mods", "blood"))   # blood stain atlas (blood_stain.c)
+    put_tree(os.path.join(HERE, RC, "buttons"), os.path.join(RC, "buttons"))
+    put_tree(os.path.join(HERE, RC, "filters"), os.path.join(RC, "filters"))   # screen filter preview picture (F1 live preview)
+    put_tree(os.path.join(HERE, RC, "blood"), os.path.join(RC, "blood"))   # blood stain atlas (blood_stain.c)
+    put_tree(os.path.join(HERE, RC, "bloodclips"), os.path.join(RC, "bloodclips"))   # blood flow: the baked reference clips (toolsloodclips.py)
+    for f in ("soldier.hib", "mpanim.bin", "holds.bin", "fingers.bin", "actions.bin", "hold_defaults.txt"):   # the own body: model, clips, weapon holds
+        put(os.path.join(HERE, RC, "fpbody", f), os.path.join(RC, "fpbody", f))
+    put_tree(os.path.join(HERE, RC, "smoke"), os.path.join(RC, "smoke"))   # smoke grenade model (smoke_model.h)
+    put_tree(os.path.join(HERE, RC, "crate"), os.path.join(RC, "crate"))
+    put_tree(os.path.join(HERE, RC, "trees"), os.path.join(RC, "trees"))   # our trees: the level folders (picture + maps + wind.png) and the baked densities
+    put_tree(os.path.join(HERE, RC, "holt_voice"), os.path.join(RC, "holt_voice"))   # Holt's squad orders (holt_voice.c)
+    put_tree(os.path.join(HERE, RC, "radio"), os.path.join(RC, "radio"))   # the SC-536 and the hand pose of the radio gesture (radio_call.c)
+    put_tree(os.path.join(HERE, RC, "planes"), os.path.join(RC, "planes"))   # sky planes: atlas.bin + fx.bin (planes.c)
+    put_tree(os.path.join(HERE, RC, "sounds", "planes"), os.path.join(RC, "sounds", "planes"))   # sky planes: own sound bank + catalog.txt
+    for f in ("hand_pose.txt", "morphine_hand.txt", "bandage_hand.txt", "morphine_pose.txt", "bandage_pose.txt", "syringe.png", "bandage.png"):   # heal animation: the hands + paths tuned with tools\heal\preview
+        put(os.path.join(HERE, RC, "heal", f), os.path.join(RC, "heal", f))
+    # sounds of pain / breath / hold breath / bullet whiz (game_sfx.c) and of the heal animation
+    for d in ("breath", "holdbreath", "pain", "whiz"):
+        put_tree(os.path.join(HERE, RC, "sounds", d), os.path.join(RC, "sounds", d))
+    put_tree(os.path.join(HERE, RC, "heal", "sounds"), os.path.join(RC, "heal", "sounds"))
+    put_tree(os.path.join(HERE, RC, "cursors"), os.path.join(RC, "cursors"))
+    for sub, f in (("coopbody", "body.bin"),   # without it there is no body at all (first/third person, co-op)
+                   ("sky", "clouds.png"), ("sky", "stars.png"), ("sky", "moon.png"),
+                   ("hud", "weapon_icons.png"), ("hud", "hud_sheet.png"), ("hud", "hud_rally.png"),
+                   ("decap", "flesh.png"), ("decap", "arm.png"), ("decap", "leg.png"),
+                   ("weaponmat", "thompson_pbr.png")):
+        put(os.path.join(HERE, RC, sub, f), os.path.join(RC, sub, f))
+    # weapons of all missions: only our recipes. The launcher makes the finished files from the player's own copy (weapons_build.h);
+    # the finished ones hold parts of the game and must never be shipped
+    for mission in (1, 2, 4, 5, 8, 9, 11, 15, 21, 22, 24):
+        rel = os.path.join(RC, "levelpatch", f"1_{mission}.lpd")
+        put(os.path.join(HERE, rel), rel)
+    put(os.path.join(HERE, RC, "levelpatch", "common.bin"), os.path.join(RC, "levelpatch", "common.bin"))
+    for f in ("m9_ground.bin", "weapon_ground.bin"):
+        put(os.path.join(HERE, RC, "levelpatch", f), os.path.join(RC, "levelpatch", f))
+    rel = os.path.join("mods", "maps", "props_allweapons.txt")
+    put(os.path.join(HERE, rel), rel)
+    tex = os.path.join("mods", "recomp", "textures")
+    put(os.path.join(HERE, "mods", "README_PBR.txt"), os.path.join("mods", "README_PBR.txt"))   # the material-map naming (<hash>_h/_n/_r/_e/_m.png)
+    for h in ("efac8568169dfff6", "86fcfe3909541bcb", "3c0f2af318ec8ed5", "24bcb3d00e11c12b", "331da2fd38bc1ed9"):   # the 5 shipped parallax height maps; the other maps in the working folder are his test pictures
+        src = found.get(h + "_h.png") or os.path.join(HERE, "package_docs", "heights", h + "_h.png")
+        put(src, os.path.join(tex, h + "_h.png"))
+    for f, dst in (("make_maps.py", "make_maps.py"), ("make_maps.bat", "make_maps.bat"), ("README_MAKE_MAPS.txt", "README.txt")):   # the map maker (needs Python + pillow + numpy on the player's side)
+        put(os.path.join(HERE, "tools", f), os.path.join("tools", "MapMaker", dst))
     put_tree(os.path.join(HERE, "languages"), "languages")
+    # Shader preload: the list of shader setups the author's game has met (no compiled code, no game data). The game copies it to
+    # shader_cache\\setups.bin when the player has none yet (nv2a_gpu.c psm_read)
+    with open(os.path.join(HERE, "shader_cache", "setups.bin"), "rb") as f:
+        data = f.read()
+    size = int.from_bytes(data[4:8], "little")
+    assert data[:4] == b"PSM1" and size > 1000 and (len(data) - 8) % size == 0 and len(data) > 8 + 40 * size, "setups.bin is not whole"
+    print("shader setups:", (len(data) - 8) // size)
+    with open(os.path.join(OUT, RC, "setups.bin"), "wb") as f:
+        f.write(data)
 
     # the version the launcher shows and compares with the newest GitHub release
     with open(os.path.join(OUT, "launcher", "version.txt"), "w", newline="") as f:
@@ -166,8 +220,9 @@ def main():
             f.write(draw + "\n")
 
     # documents
-    for d in ("README.md", "LICENSE.txt", "NOTICE.txt", "SOURCE.txt", "KNOWN_ISSUES.txt", "WHATS_NEW_" + VERSION + ".md"):
+    for d in ("README.md", "LICENSE.txt", "NOTICE.txt", "SOURCE.txt", "KNOWN_ISSUES.txt", "WHATS_NEW_" + VERSION + ".md", "WHATS_NEW_" + VERSION + ".ar.md"):
         put(os.path.join(DOCS, d), d)
+    put(os.path.join(HERE, "recomplauncher.json"), "recomplauncher.json")   # RecompLauncher manifest, top of the zip next to the exe
     put(os.path.join(TOOLKIT, "LICENSES", "LGPL-2.1.txt"), os.path.join("LICENSES", "LGPL-2.1.txt"))
     put(os.path.join(TOOLKIT, "LICENSE"), os.path.join("LICENSES", "xboxrecomp-MIT.txt"))
     for rel in XEMU_FILES:
@@ -177,6 +232,11 @@ def main():
     zpath = OUT + ".zip"
     if os.path.exists(zpath):
         os.remove(zpath)
+    sys.path.insert(0, os.path.join(HERE, "setup"))
+    import build_setup
+    spath = OUT + "-Setup.exe"
+    ex = concurrent.futures.ThreadPoolExecutor(1)       # the Setup is made while the zip is written
+    th = ex.submit(build_setup.build, OUT, VERSION, spath, KEEP_LOCAL)
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for dp, dn, fn in os.walk(OUT):
             for f in sorted(fn):
@@ -185,18 +245,20 @@ def main():
                 if rel != "game/README.txt" and rel.split("/")[0] in KEEP_LOCAL:
                     continue
                 z.write(full, os.path.join(NAME, os.path.relpath(full, OUT)))
+        z.writestr(zipfile.ZipInfo(NAME + "/mods/textures/"), "")
         z.writestr(zipfile.ZipInfo(NAME + "/game/"), "")      # the folder stays even when empty-looking
-    h = hashlib.sha256()
-    with open(zpath, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    with open(zpath + ".sha256", "w") as f:
-        f.write("%s  %s\n" % (h.hexdigest(), os.path.basename(zpath)))
+    th.result()
+    ex.shutdown()
+    for path in (zpath, spath):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        with open(path + ".sha256", "w") as f:
+            f.write("%s  %s\n" % (h.hexdigest(), os.path.basename(path)))
+        print("%-60s %.1f MB  %s" % (os.path.basename(path), os.path.getsize(path) / 1e6, h.hexdigest()))
     total = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fn in os.walk(OUT) for f in fn)
     print("package:", OUT, "%.1f MB" % (total / 1e6))
-    print("zip    :", zpath, "%.1f MB" % (os.path.getsize(zpath) / 1e6))
-    print("sha256 :", h.hexdigest())
-    make_reshade_addon()
 
 
 main()

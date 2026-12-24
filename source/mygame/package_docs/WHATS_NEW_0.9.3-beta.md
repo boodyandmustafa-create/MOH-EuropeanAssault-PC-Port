@@ -69,7 +69,6 @@ Ctrl slower). The world stands still by default, or keeps running if you choose.
 - **Pain sounds and breathing** with your own WAV files in `mods\sounds\`, no fps cost.
 - **HUD:** a vertical stamina bar, a fourth RUN icon, sharper stance icons, 5 gamepad icon styles (Xbox, Xbox 360, PS2/PS3,
   PS4, PS5), and 17+ HUD elements you can hide one by one.
-- **Stereo sound** (Audio): Original or Mono. *If a sound seems to fade or vanish when you turn to one side, switch it to Mono.*
 - **Heavy rifle aiming fix** (Gewehr, M1 Garand, scoped rifles and others) at high fps.
 - **Texture mods:** BC7, BC4 and BC5 DDS files now work.
 - **F1 menu** reorganised into categories, movable and resizable; the mouse wheel scrolls it.
@@ -80,7 +79,7 @@ Ctrl slower). The world stands still by default, or keeps running if you choose.
 ### Help us find crashes
 
 - If the game crashes, open a GitHub issue and attach `crash.txt`, `crash.dmp` and `play_log.txt` from the game folder. Say how
-  long you had been playing and whether you use overlays (RTSS, Discord, Steam, ReShade).
+  long you had been playing and whether you use overlays (RTSS, Discord, Steam).
 - The launcher's **Report a problem** button now builds `MoH_report.zip` for you (logs, ini, system info; your Windows user name
   is removed).
 - If parts of the ground turn pure black, press **F2** while it is black and attach `play_log.txt` and the screenshot.

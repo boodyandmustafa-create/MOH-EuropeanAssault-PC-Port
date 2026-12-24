@@ -62,6 +62,7 @@ static const char* get_xbox_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
  * Both backends set it on a failed open: the Win32 error, or on POSIX the
  * Win32 code its errno corresponds to (NtCreateFile only). */
 uint32_t g_xbox_last_file_error;
+char g_xbox_level_name[32] = "menu";   /* folder of the last opened level_a.str; the dumps sort by it */
 
 uint32_t xbox_LastFileError(void)
 {
@@ -252,6 +253,48 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     if (!translate_obj_path(ObjectAttributes, win_path, MAX_PATH)) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_FILE, "NtCreateFile: path translation failed");
         return STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+
+    /* The texture dump (icon_swap.c) learns the game's data folder here and starts a level's own texture extraction when its
+     * level_a.str opens. */
+    {
+        extern void icon_swap_dump_path(const WCHAR *path);
+        icon_swap_dump_path(win_path);
+    }
+
+    /* The level folder name (e.g. 1_2) of the last level_a.str the title opened: the sound dump
+     * files its output under it. Path looks like ...\DATA\1\1_2\level_a.str */
+    {
+        const WCHAR *ls = wcsstr(win_path, L"level_a.str");
+        if (ls && ls > win_path + 2 && (ls[-1] == L'\\' || ls[-1] == L'/')) {
+            const WCHAR *e = ls - 1, *b = e;
+            while (b > win_path && b[-1] != L'\\' && b[-1] != L'/')
+                b--;
+            if (e > b && e - b < 31) {
+                char nm[32];
+                int i;
+                for (i = 0; b + i < e; i++)
+                    nm[i] = (b[i] < 128 && b[i] > 32) ? (char)b[i] : '_';
+                nm[i] = 0;
+                memcpy(g_xbox_level_name, nm, sizeof nm);
+            }
+        } else if (ls && ls > win_path + 1 && ls[-1] == L'_') {
+            /* a patched level (mods\recomp\levelpatch\1_22_level_a.str.allweapons): the code is in front of the file's name */
+            const WCHAR *e = ls - 1, *b = e;
+            while (b > win_path && b[-1] != L'\\' && b[-1] != L'/')
+                b--;
+            if (e > b && e - b < 31) {
+                char nm[32] = { 0 };
+                int i;
+                for (i = 0; b + i < e; i++)
+                    nm[i] = (b[i] < 128 && b[i] > 32) ? (char)b[i] : '_';
+                memcpy(g_xbox_level_name, nm, sizeof nm);
+            }
+        }
+        if (ls) {
+            extern void tree_level_opened(void);            /* tree_tune.inl: this level's trees are built during the loading screen */
+            tree_level_opened();
+        }
     }
 
     /* A partition device opened as a directory.

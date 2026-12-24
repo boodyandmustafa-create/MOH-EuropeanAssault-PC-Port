@@ -1,5 +1,5 @@
 import sys, re, glob
-GEN = r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\src\recomp\gen'
+GEN = r'C:\moh-port\mygame\src\recomp\gen'
 
 
 def find(sub):

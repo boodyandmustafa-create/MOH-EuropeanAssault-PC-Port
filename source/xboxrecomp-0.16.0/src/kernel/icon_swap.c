@@ -474,7 +474,7 @@ static void art_key(const char *key)
     m_clear(); m_text(w, 64, 56, 66, 108); paint(0x1B1B1B, 1.0f);
 }
 
-/* ---- the button sheets: mods\buttons\<style>.png ---------------------------------------------------
+/* ---- the button sheets: mods\recomp\buttons\<style>.png ---------------------------------------------------
  * 2048 x 256 = 16 x 2 cells of 128 x 128 in the game's own controller_buttons layout (the game's 512 x 64 sheet at 4x):
  * row 0: Y X A B, two triggers, two bumpers, D-pad up left down right, L3 R3, stick pictures; row 1: Back Start, stick
  * pictures. Styles 0 Xbox, 1 Xbox 360, 2 PS2/PS3, 3 PS4, 4 PS5 (files xbox, xbox360, ps2, ps4, ps5). A missing file
@@ -501,7 +501,7 @@ static const uint32_t *sheet_get(int style)
     d = getenv("RECOMP_MODS_DIR");
     if (e && e[0] == '0')
         return NULL;
-    snprintf(path, sizeof path, "%s\\buttons\\%s.png", d && d[0] ? d : "mods", k_sheet_file[style]);
+    snprintf(path, sizeof path, "%s\\recomp\\buttons\\%s.png", d && d[0] ? d : "mods", k_sheet_file[style]);
     px = tm_load_picture(path, &w, &h);
     if (px && w == SH_W && h == SH_H) {
         s_sheet[style] = px;
@@ -614,6 +614,31 @@ static void master_for(int ic)
     }
 }
 
+/* The Action button's picture for the device the player is using now (keyboard key, Xbox or PlayStation button), 128 x 128 straight
+ * ARGB, for our own prompts (crate_prompt.inl). Returns the view's serial (it changes when the device or the binding does), 0 = none. */
+uint32_t icon_swap_action_icon(uint32_t *out)
+{
+    uint32_t ser;
+    if (!gdi_init())
+        return 0;
+    ic_lock();
+    ser = s_serial;
+    if (ser != s_cur_ser) {
+        s_cur = s_view;
+        s_cur_ser = ser;
+    }
+    if (s_master_ser[0] != ser) {
+        master_for(0);
+        s_master_ser[0] = ser;
+    }
+    if (s_master_keep[0] && !master_from_sheet(0, 0, 0))
+        ser = 0;                                     /* no sheet and the game's own art: nothing to copy */
+    else
+        memcpy(out, s_master[0], sizeof s_master[0]);
+    ic_unlock();
+    return ser;
+}
+
 static int fill_cell(int ic, uint32_t *dst, uint32_t stride, uint32_t w, uint32_t h)
 {
     uint32_t x, y;
@@ -706,7 +731,7 @@ int icon_swap_match_sheet(uint32_t w, uint32_t h, uint32_t fmt, uint64_t hash)
     return hash == 0xD5E66A646EF4891Bull || (w == 512 && h == 64 && fmt == 0x0B) ? 100 : 0;
 }
 
-/* The sharp path: with the Xbox sheet in mods\buttons the icons are made at 128 px per cell (the prompt sheet 2048 x 256,
+/* The sharp path: with the Xbox sheet in mods\recomp\buttons the icons are made at 128 px per cell (the prompt sheet 2048 x 256,
  * a glyph 128 x 128) instead of the game's 32 px, so the executor lays the texture out at that size (icon_swap_hires_size)
  * and fills level 0 from here. */
 int icon_swap_hires_ok(void)
@@ -926,58 +951,701 @@ static int dds_write(const char *path, const uint32_t *argb, uint32_t w, uint32_
     return 1;
 }
 
-/* The dump: every decoded texture the game draws (8..1024 px) is written once as <hash>_<W>x<H>_f<fmt>.png
- * (or .dds with RECOMP_TEX_DUMP_FMT=dds) into the dump folder (RECOMP_TEX_DUMP, Recomp Settings > Dump textures). */
+/* THE DUMP (rebuilt 2026-12-08). The old dump filed a texture under "the last level_a.str the game opened" the moment the
+ * game decoded it: loading screens, menus and HUD landed in whatever level was opened last, textures still cached from the
+ * previous level never reached the new level's folder, and the shared HUD/menu art was copied into every level.
+ * Now the files themselves decide. Each level's own files (level_a.str + loading.viv; textures are SHPX blobs inside) are read
+ * straight from disk when the level opens, and EVERY texture in them is written to "<code> - <real name>" (so a folder is
+ * exactly that level's textures: complete, nothing from another level). The art shared by all levels (front-end viv, loading
+ * screens) goes to one "_Shared" folder. What the game draws that no game file contains (made while playing) is the only thing
+ * the draw hook still writes, to "_Runtime". File names are unchanged (<hash>_<W>x<H>_f<fmt>.png: the DXT hash is the game's
+ * own hash of the raw bytes, a P8 name is the decoded-pixel hash), so mods\textures packs made from old dumps still match.
+ * Switched on by RECOMP_TEX_DUMP (Recomp Settings > Dump textures); RECOMP_TEX_DUMP_FMT=dds writes .dds. */
+volatile uint32_t g_movie_last_tick;                 /* set by the game's movie callbacks (mygame recomp_manual.c) */
+
+static int s_dump_state = -1;                        /* -1 not read, 0 off, 1 on */
+static int s_dump_dds;
+static char s_dump_dir[MAX_PATH];
+static HANDLE s_tad_ready;                           /* set when the index of the game files (below) is sorted and complete */
+
+static int dump_init(void)
+{
+    if (s_dump_state < 0) {
+        const char *e = getenv("RECOMP_TEX_DUMP");
+        const char *fm = getenv("RECOMP_TEX_DUMP_FMT");
+        s_dump_dds = fm && !_stricmp(fm, "dds");
+        if (e && *e && *e != '0') {
+            snprintf(s_dump_dir, sizeof s_dump_dir, "%s", strlen(e) > 1 ? e : "tex_dump");
+            CreateDirectoryA(s_dump_dir, NULL);
+            fprintf(stderr, "  [TEXMOD] dumping textures to %s (one folder per level, name = hash_WxH_fmt.png)\n", s_dump_dir);
+            fflush(stderr);
+            s_tad_ready = CreateEventA(NULL, TRUE, FALSE, NULL);   /* set by the index thread (icon_swap_dump_path) */
+            s_dump_state = 1;
+        } else
+            s_dump_state = 0;
+    }
+    return s_dump_state;
+}
+
+static int dump_out(const char *path, const uint32_t *argb, uint32_t w, uint32_t h)
+{
+    return s_dump_dds ? dds_write(path, argb, w, h) : png_write(path, argb, w, h);
+}
+
+/* game.xml's real mission names (the folder names are code + name; the codes stay first so the folders sort by mission). */
+typedef struct { const char *code, *name; } TadLevel;
+static const TadLevel s_tad_levels[] = {
+    { "1_1", "Operation Chariot" }, { "1_2", "Raid on St. Nazaire" }, { "1_4", "Lights Out in the Port City" },
+    { "1_5", "Escape at Dawn" }, { "1_8", "Operation Blindfold" }, { "1_9", "Operation V2 Silence" },
+    { "1_11", "Road to Stalingrad" }, { "1_15", "Climbing Mamayev Hill" }, { "1_21", "Mission to Rocherath" },
+    { "1_22", "Farmhouse Liberation" }, { "1_24", "Operation Virus House" }, { "1_99", "Shell (main menu)" },
+    { "2_51", "Up in Flame (MP)" }, { "2_52", "Close and Personal (MP)" }, { "2_53", "Meet me in Bastogne (MP)" },
+    { "2_54", "Crash Landing (MP)" }, { "2_55", "Crossing the Styx (MP)" }, { "2_56", "Epiphany (MP)" },
+    { "2_57", "Wind of Despair (MP)" }, { "2_58", "Outskirt Skirmish (MP)" }, { "2_59", "Volga Song (MP)" },
+    { "2_60", "Silent Prayer (MP)" }, { "2_61", "Winter's Harvest (MP)" }, { "2_62", "Sniper's Square (MP)" },
+    { "2_63", "The Under Dogs (MP)" }, { "2_64", "History Repeats (MP)" }, { "2_66", "Blind Date (MP)" },
+};
+
+static void tad_level_dir(const char *code, char *out, size_t n)
+{
+    size_t i;
+    for (i = 0; i < sizeof s_tad_levels / sizeof s_tad_levels[0]; i++)
+        if (!_stricmp(s_tad_levels[i].code, code)) {
+            snprintf(out, n, "%s\\%s - %s", s_dump_dir, s_tad_levels[i].code, s_tad_levels[i].name);
+            return;
+        }
+    snprintf(out, n, "%s\\%s", s_dump_dir, code);   /* a level this table does not know keeps its code */
+}
+
+/* the game's own hash of raw texture bytes (nv2a_pb_exec.c texdec_hash_bytes, kept identical: it names the files) */
+static uint64_t tad_hash_bytes(uint64_t h, const uint8_t *p, size_t n)
+{
+    uint64_t l0 = h, l1 = h ^ 0x9E3779B97F4A7C15ull, l2 = h ^ 0xC2B2AE3D27D4EB4Full, l3 = h ^ 0x165667B19E3779F9ull;
+    size_t i;
+    for (i = 0; i + 32 <= n; i += 32) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, p + i, 8);
+        memcpy(&w1, p + i + 8, 8);
+        memcpy(&w2, p + i + 16, 8);
+        memcpy(&w3, p + i + 24, 8);
+        l0 = (l0 ^ w0) * 0x100000001B3ull; l0 ^= l0 >> 29;
+        l1 = (l1 ^ w1) * 0x100000001B3ull; l1 ^= l1 >> 29;
+        l2 = (l2 ^ w2) * 0x100000001B3ull; l2 ^= l2 >> 29;
+        l3 = (l3 ^ w3) * 0x100000001B3ull; l3 ^= l3 >> 29;
+    }
+    h = ((l0 * 31 + l1) * 31 + l2) * 31 + l3;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0x100000001B3ull;
+        h ^= h >> 29;
+    }
+    for (; i < n; i++)
+        h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+
+/* one texture of an SHPX blob: image code 0x7b = P8 (Morton order, palette in a linked 0x2a chunk), 0x60 = DXT1, 0x61 = DXT3 */
+typedef struct { uint32_t code, w, h; const uint8_t *raw; const uint8_t *pal; uint32_t paln; } TadImg;
+typedef void (*TadSink)(void *ud, const TadImg *im);
+
+static void tad_scan_buf(const uint8_t *d, size_t len, TadSink sink, void *ud)
+{
+    size_t i = 0;
+    while (i + 16 <= len) {
+        const uint8_t *s = (const uint8_t *)memchr(d + i, 'S', len - 15 - i);
+        uint32_t size, count, k;
+        if (!s)
+            break;
+        i = (size_t)(s - d);
+        if (i + 16 > len)
+            break;
+        if (memcmp(s, "SHPX", 4)) {
+            i++;
+            continue;
+        }
+        memcpy(&size, s + 4, 4);
+        memcpy(&count, s + 8, 4);
+        if (count == 0 || count > 4096 || size < 16 + 8 * count || size > len - i) {
+            i += 4;
+            continue;
+        }
+        for (k = 0; k < count; k++) {
+            uint32_t off;
+            const uint8_t *o;
+            TadImg im;
+            uint32_t dist, nbytes;
+            memcpy(&off, s + 16 + 8 * k + 4, 4);
+            if (off < 16 + 8 * count || (size_t)off + 16 > size)
+                continue;
+            o = s + off;
+            im.code = o[0];
+            dist = (uint32_t)o[1] | ((uint32_t)o[2] << 8) | ((uint32_t)o[3] << 16);
+            im.w = (uint32_t)o[4] | ((uint32_t)o[5] << 8);
+            im.h = (uint32_t)o[6] | ((uint32_t)o[7] << 8);
+            im.pal = NULL;
+            im.paln = 0;
+            if (im.w == 0 || im.h == 0 || im.w > 4096 || im.h > 4096)
+                continue;
+            im.raw = o + 16;
+            if (im.code == 0x7b) {
+                const uint8_t *c;
+                int step;
+                if ((im.w & (im.w - 1)) || (im.h & (im.h - 1)))
+                    continue;
+                nbytes = im.w * im.h;
+                if ((size_t)(im.raw - d) + nbytes > len)
+                    continue;
+                c = o + dist;
+                for (step = 0; step < 64 && (size_t)(c - d) + 16 <= len; step++) {
+                    uint32_t nd = (uint32_t)c[1] | ((uint32_t)c[2] << 8) | ((uint32_t)c[3] << 16);
+                    if (c[0] == 0x2a) {
+                        uint32_t pc = (uint32_t)c[4] | ((uint32_t)c[5] << 8);
+                        if (pc && pc <= 256 && (size_t)(c - d) + 16 + (size_t)pc * 4 <= len) {
+                            im.pal = c + 16;
+                            im.paln = pc;
+                        }
+                        break;
+                    }
+                    if (!nd)
+                        break;
+                    c += nd;
+                }
+                if (!im.pal)
+                    continue;
+            } else if (im.code == 0x7d) {                /* A8R8G8B8, Morton order (the game's format 0x06) */
+                if ((im.w & (im.w - 1)) || (im.h & (im.h - 1)))
+                    continue;
+                nbytes = im.w * im.h * 4;
+                if ((size_t)(im.raw - d) + nbytes > len)
+                    continue;
+            } else if (im.code == 0x60 || im.code == 0x61) {
+                nbytes = ((im.w + 3) / 4) * ((im.h + 3) / 4) * (im.code == 0x60 ? 8u : 16u);
+                if ((size_t)(im.raw - d) + nbytes > len)
+                    continue;
+            } else
+                continue;
+            sink(ud, &im);
+        }
+        i += size;
+    }
+}
+
+/* the texture's decoded pixels (malloc; NULL = none) and its dump name: hash and the game's format code */
+static uint32_t *tad_decode(const TadImg *im, uint64_t *key, uint32_t *fmt, int want_pixels)
+{
+    uint32_t w = im->w, h = im->h, x, y;
+    uint32_t *px = NULL;
+
+    if (im->code == 0x7b || im->code == 0x7d) {      /* P8 (the name hash is the hash of the decoded pixels, texdec_pixel_hash) or A8R8G8B8 (raw hash) */
+        uint32_t *xs = (uint32_t *)malloc(sizeof(uint32_t) * (w + h));
+        uint32_t *ys = xs + w, dim[2], s, d, n = im->paln;
+        uint64_t hh;
+        px = (uint32_t *)malloc((size_t)w * h * 4);
+        if (!xs || !px) {
+            free(xs); free(px);
+            return NULL;
+        }
+        for (x = 0; x < w; x++) {                    /* Xbox swizzle: x and y bits interleaved, bits beyond a dimension left out */
+            uint32_t r = 0;
+            d = 1;
+            for (s = 1; s < (w > h ? w : h); s <<= 1) {
+                if (s < w) {
+                    if (x & s) r |= d;
+                    d <<= 1;
+                }
+                if (s < h)
+                    d <<= 1;
+            }
+            xs[x] = r;
+        }
+        for (y = 0; y < h; y++) {
+            uint32_t r = 0;
+            d = 1;
+            for (s = 1; s < (w > h ? w : h); s <<= 1) {
+                if (s < w)
+                    d <<= 1;
+                if (s < h) {
+                    if (y & s) r |= d;
+                    d <<= 1;
+                }
+            }
+            ys[y] = r;
+        }
+        if (im->code == 0x7d) {
+            for (y = 0; y < h; y++)
+                for (x = 0; x < w; x++)
+                    memcpy(&px[(size_t)y * w + x], im->raw + (size_t)(xs[x] | ys[y]) * 4, 4);
+            free(xs);
+            *key = tad_hash_bytes(0xCBF29CE484222325ull, im->raw, (size_t)w * h * 4);
+            *fmt = 0x06;
+            if (!want_pixels) {
+                free(px);
+                return NULL;
+            }
+            return px;
+        }
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                uint32_t idx = im->raw[xs[x] | ys[y]], c = 0;
+                if (idx < n)
+                    memcpy(&c, im->pal + (size_t)idx * 4, 4);
+                else
+                    memcpy(&c, im->pal, 4);
+                px[(size_t)y * w + x] = c;
+            }
+        free(xs);
+        hh = tad_hash_bytes(0x50384D4F44494E58ull, (const uint8_t *)px, (size_t)w * h * 4);
+        dim[0] = w;
+        dim[1] = h;
+        *key = tad_hash_bytes(hh, (const uint8_t *)dim, 8);
+        *fmt = 0x0B;
+        if (!want_pixels) {
+            free(px);
+            return NULL;
+        }
+        return px;
+    }
+    {                                                /* DXT1 / DXT3: the name hash is the raw bytes' hash, the texture has no mips here */
+        uint32_t bb = im->code == 0x60 ? 8u : 16u, bpr = (w + 3) / 4, bx, by, i, blk[16];
+        *fmt = im->code == 0x60 ? 0x0Cu : 0x0Eu;
+        *key = tad_hash_bytes(0xCBF29CE484222325ull, im->raw, (size_t)bpr * ((h + 3) / 4) * bb);
+        if (!want_pixels)
+            return NULL;
+        px = (uint32_t *)malloc((size_t)w * h * 4);
+        if (!px)
+            return NULL;
+        for (by = 0; by < h; by += 4)
+            for (bx = 0; bx < w; bx += 4) {
+                if (!d3d8_dxt_decode_block(im->raw + ((size_t)(by >> 2) * bpr + (bx >> 2)) * bb, *fmt, blk)) {
+                    free(px);
+                    return NULL;
+                }
+                for (i = 0; i < 16; i++) {
+                    uint32_t pxx = bx + (i & 3), pyy = by + (i >> 2);
+                    if (pxx < w && pyy < h)
+                        px[(size_t)pyy * w + pxx] = blk[i];
+                }
+            }
+        return px;
+    }
+}
+
+static uint8_t *tad_read_file(const char *path, size_t *n)
+{
+    FILE *f = fopen(path, "rb");
+    uint8_t *b = NULL;
+    long sz;
+    *n = 0;
+    if (!f)
+        return NULL;
+    if (fseek(f, 0, SEEK_END) == 0 && (sz = ftell(f)) > 16 && sz < 400L * 1024 * 1024 && fseek(f, 0, SEEK_SET) == 0) {
+        b = (uint8_t *)malloc((size_t)sz);
+        if (b && fread(b, 1, (size_t)sz, f) == (size_t)sz)
+            *n = (size_t)sz;
+        else {
+            free(b);
+            b = NULL;
+        }
+    }
+    fclose(f);
+    return b;
+}
+
+/* ---- the index of every texture in the game's files (the draw hook asks it: "is this one in a game file?") ---- */
+static char s_tad_root[MAX_PATH];                    /* ...\DATA */
+static volatile LONG s_tad_root_set, s_tad_root_busy, s_tad_idx_started;
+static uint64_t *s_tad_keys;
+static size_t s_tad_nkeys, s_tad_cap;
+
+static void tad_sink_index(void *ud, const TadImg *im)
+{
+    uint64_t key;
+    uint32_t fmt;
+    uint32_t *px = tad_decode(im, &key, &fmt, 0);
+    (void)ud;
+    free(px);
+    if (s_tad_nkeys == s_tad_cap) {
+        uint64_t *p = (uint64_t *)realloc(s_tad_keys, (s_tad_cap ? s_tad_cap * 2 : 4096) * sizeof *p);
+        if (!p)
+            return;
+        s_tad_keys = p;
+        s_tad_cap = s_tad_cap ? s_tad_cap * 2 : 4096;
+    }
+    s_tad_keys[s_tad_nkeys++] = key;
+}
+
+typedef struct { char dir[MAX_PATH]; int written, had; } TadOut;
+
+static void tad_sink_write(void *ud, const TadImg *im)
+{
+    TadOut *o = (TadOut *)ud;
+    uint64_t key;
+    uint32_t fmt, *px;
+    char path[MAX_PATH + 64];
+    if (im->code != 0x7b) {                          /* DXT: the name needs no decode, so a file already there costs nothing */
+        px = tad_decode(im, &key, &fmt, 0);
+        snprintf(path, sizeof path, "%s\\%016llx_%ux%u_f%02x.%s", o->dir, (unsigned long long)key, im->w, im->h, fmt,
+                 s_dump_dds ? "dds" : "png");
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+            o->had++;
+            return;
+        }
+        px = tad_decode(im, &key, &fmt, 1);
+    } else {
+        px = tad_decode(im, &key, &fmt, 1);
+        snprintf(path, sizeof path, "%s\\%016llx_%ux%u_f%02x.%s", o->dir, (unsigned long long)key, im->w, im->h, fmt,
+                 s_dump_dds ? "dds" : "png");
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+            free(px);
+            o->had++;
+            return;
+        }
+    }
+    if (px && dump_out(path, px, im->w, im->h))
+        o->written++;
+    free(px);
+}
+
+static void tad_scan_file(const char *path, TadSink sink, void *ud)
+{
+    size_t n;
+    uint8_t *b = tad_read_file(path, &n);
+    if (!b)
+        return;
+    tad_scan_buf(b, n, sink, ud);
+    free(b);
+}
+
+/* every file of a folder with one of two extensions (the shared art: *.xsh / *.viv) */
+static void tad_scan_folder(const char *dir, TadSink sink, void *ud)
+{
+    WIN32_FIND_DATAA fd;
+    char pat[MAX_PATH + 8], p[MAX_PATH + 64];
+    HANDLE h;
+    snprintf(pat, sizeof pat, "%s\\*", dir);
+    h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        const char *dot = strrchr(fd.cFileName, '.');
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !dot)
+            continue;
+        if (_stricmp(dot, ".xsh") && _stricmp(dot, ".viv"))
+            continue;
+        snprintf(p, sizeof p, "%s\\%s", dir, fd.cFileName);
+        tad_scan_file(p, sink, ud);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+/* a level folder's two texture files */
+static void tad_scan_level(const char *levdir, TadSink sink, void *ud)
+{
+    char p[MAX_PATH + 32];
+    snprintf(p, sizeof p, "%s\\level_a.str", levdir);
+    tad_scan_file(p, sink, ud);
+    snprintf(p, sizeof p, "%s\\loading.viv", levdir);
+    tad_scan_file(p, sink, ud);
+}
+
+static void tad_scan_shared(TadSink sink, void *ud)
+{
+    char p[MAX_PATH + 32];
+    snprintf(p, sizeof p, "%s\\SHARED\\UI\\FE", s_tad_root);
+    tad_scan_folder(p, sink, ud);
+    snprintf(p, sizeof p, "%s\\LOADING", s_tad_root);
+    tad_scan_folder(p, sink, ud);
+}
+
+/* calls cb(levdir, code) for every <DATA>\<episode>\<code>\level_a.str */
+static void tad_each_level(void (*cb)(const char *levdir, const char *code, void *ud), void *ud)
+{
+    WIN32_FIND_DATAA e1, e2;
+    char pat[MAX_PATH + 8], ep[MAX_PATH + 16], lv[MAX_PATH + 32], f[MAX_PATH + 48];
+    HANDLE h1, h2;
+    snprintf(pat, sizeof pat, "%s\\*", s_tad_root);
+    h1 = FindFirstFileA(pat, &e1);
+    if (h1 == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (!(e1.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || e1.cFileName[0] == '.')
+            continue;
+        snprintf(ep, sizeof ep, "%s\\%s", s_tad_root, e1.cFileName);
+        snprintf(pat, sizeof pat, "%s\\*", ep);
+        h2 = FindFirstFileA(pat, &e2);
+        if (h2 == INVALID_HANDLE_VALUE)
+            continue;
+        do {
+            if (!(e2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || e2.cFileName[0] == '.')
+                continue;
+            snprintf(lv, sizeof lv, "%s\\%s", ep, e2.cFileName);
+            snprintf(f, sizeof f, "%s\\level_a.str", lv);
+            if (GetFileAttributesA(f) != INVALID_FILE_ATTRIBUTES)
+                cb(lv, e2.cFileName, ud);
+        } while (FindNextFileA(h2, &e2));
+        FindClose(h2);
+    } while (FindNextFileA(h1, &e1));
+    FindClose(h1);
+}
+
+static int tad_cmp64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void tad_index_level(const char *levdir, const char *code, void *ud)
+{
+    (void)code;
+    tad_scan_level(levdir, tad_sink_index, ud);
+}
+
+static DWORD WINAPI tad_index_thread(LPVOID unused)
+{
+    size_t i, m = 0;
+    (void)unused;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    tad_each_level(tad_index_level, NULL);
+    tad_scan_shared(tad_sink_index, NULL);
+    if (s_tad_nkeys) {
+        qsort(s_tad_keys, s_tad_nkeys, sizeof *s_tad_keys, tad_cmp64);
+        for (i = 0; i < s_tad_nkeys; i++)
+            if (!m || s_tad_keys[m - 1] != s_tad_keys[i])
+                s_tad_keys[m++] = s_tad_keys[i];
+        s_tad_nkeys = m;
+    }
+    fprintf(stderr, "  [TEXMOD] dump index: %u distinct textures in the game files\n", (unsigned)s_tad_nkeys);
+    fflush(stderr);
+    SetEvent(s_tad_ready);
+    return 0;
+}
+
+static int tad_known(uint64_t key)
+{
+    size_t lo = 0, hi;
+    if (!s_tad_idx_started)
+        return 0;
+    WaitForSingleObject(s_tad_ready, 120000);
+    hi = s_tad_nkeys;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (s_tad_keys[mid] < key)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < s_tad_nkeys && s_tad_keys[lo] == key;
+}
+
+/* ---- the level / shared extraction (worker threads, once per level and once for the shared art per run) ---- */
+static volatile LONG s_tad_shared_done;
+static char s_tad_done[64][32];
+static volatile LONG s_tad_ndone;
+
+static DWORD WINAPI tad_level_thread(LPVOID arg)
+{
+    char *levdir = (char *)arg, code[32];
+    const char *b = strrchr(levdir, '\\');
+    TadOut o;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    snprintf(code, sizeof code, "%s", b ? b + 1 : levdir);
+    tad_level_dir(code, o.dir, sizeof o.dir);
+    CreateDirectoryA(o.dir, NULL);
+    o.written = o.had = 0;
+    tad_scan_level(levdir, tad_sink_write, &o);
+    fprintf(stderr, "  [TEXMOD] dump %s: %d new, %d already there\n", o.dir, o.written, o.had);
+    fflush(stderr);
+    if (!InterlockedCompareExchange(&s_tad_shared_done, 1, 0)) {
+        snprintf(o.dir, sizeof o.dir, "%s\\_Shared (HUD, menus, loading screens)", s_dump_dir);
+        CreateDirectoryA(o.dir, NULL);
+        o.written = o.had = 0;
+        tad_scan_shared(tad_sink_write, &o);
+        fprintf(stderr, "  [TEXMOD] dump %s: %d new, %d already there\n", o.dir, o.written, o.had);
+        fflush(stderr);
+    }
+    free(levdir);
+    return 0;
+}
+
+/* "Extract all textures" (Recomp Settings): every level and the shared art in one go, no need to play each mission. Same writer
+ * as the per-level extraction, so a level already written is only checked, not written again. */
+static volatile LONG s_all_state, s_all_done, s_all_total, s_all_written;   /* state: 0 idle, 1 running, 2 finished */
+
+static void tad_count_cb(const char *levdir, const char *code, void *ud)
+{
+    (void)levdir; (void)code; (void)ud;
+    s_all_total++;
+}
+
+static void tad_all_cb(const char *levdir, const char *code, void *ud)
+{
+    TadOut o;
+    (void)ud;
+    tad_level_dir(code, o.dir, sizeof o.dir);
+    CreateDirectoryA(o.dir, NULL);
+    o.written = o.had = 0;
+    tad_scan_level(levdir, tad_sink_write, &o);
+    fprintf(stderr, "  [TEXMOD] extract %s: %d new, %d already there\n", o.dir, o.written, o.had);
+    s_all_written += o.written;
+    s_all_done++;
+}
+
+static DWORD WINAPI tad_all_thread(LPVOID unused)
+{
+    TadOut o;
+    (void)unused;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    tad_each_level(tad_count_cb, NULL);
+    s_all_total++;                                   /* the shared art counts as one more step */
+    tad_each_level(tad_all_cb, NULL);
+    snprintf(o.dir, sizeof o.dir, "%s\\_Shared (HUD, menus, loading screens)", s_dump_dir);
+    CreateDirectoryA(o.dir, NULL);
+    o.written = o.had = 0;
+    tad_scan_shared(tad_sink_write, &o);
+    fprintf(stderr, "  [TEXMOD] extract %s: %d new, %d already there\n", o.dir, o.written, o.had);
+    s_all_written += o.written;
+    s_all_done++;
+    fprintf(stderr, "  [TEXMOD] extract all: %ld steps, %ld new files\n", (long)s_all_done, (long)s_all_written);
+    fflush(stderr);
+    s_all_state = 2;
+    return 0;
+}
+
+/* 0 = could not start (the data folder is not known yet, or it is already running), 1 = started */
+int icon_swap_dump_all(int as_dds)
+{
+    HANDLE t;
+    if (!s_tad_root_set || InterlockedCompareExchange(&s_all_state, 1, 0) == 1)
+        return 0;
+    if (!s_dump_dir[0]) {
+        snprintf(s_dump_dir, sizeof s_dump_dir, "tex_dump");
+        CreateDirectoryA(s_dump_dir, NULL);
+    }
+    s_dump_dds = as_dds;
+    s_all_done = s_all_total = s_all_written = 0;
+    s_all_state = 1;
+    t = CreateThread(NULL, 0, tad_all_thread, NULL, 0, NULL);
+    if (!t) {
+        s_all_state = 0;
+        return 0;
+    }
+    CloseHandle(t);
+    return 1;
+}
+
+/* 0 idle, 1 running, 2 finished; steps done / total (levels + the shared art), new files written */
+int icon_swap_dump_all_status(int *done, int *total, int *written)
+{
+    if (done) *done = (int)s_all_done;
+    if (total) *total = (int)s_all_total;
+    if (written) *written = (int)s_all_written;
+    return (int)s_all_state;
+}
+
+/* kernel_file.c: every file the game opens. The first path under ...\DATA\ names the game's data folder (always noted: the
+ * "Extract all textures" row needs it); with the dump on, the index of what the game files hold is built from it and a
+ * level_a.str starts that level's extraction. */
+void icon_swap_dump_path(const wchar_t *p)
+{
+    const wchar_t *d, *ls;
+    int on;
+    if (!p)
+        return;
+    on = dump_init();
+    if (s_tad_root_set && !on)
+        return;
+    for (d = p; *d; d++)
+        if ((d[0] == L'\\' || d[0] == L'/') && !_wcsnicmp(d + 1, L"DATA", 4) && (d[5] == L'\\' || d[5] == L'/'))
+            break;
+    if (!*d)
+        return;
+    if (!s_tad_root_set && !InterlockedCompareExchange(&s_tad_root_busy, 1, 0)) {
+        int rn = WideCharToMultiByte(CP_ACP, 0, p, (int)(d + 5 - p), s_tad_root, MAX_PATH - 1, NULL, NULL);
+        if (rn <= 0) {
+            s_tad_root_busy = 0;
+            return;
+        }
+        s_tad_root[rn] = 0;
+        InterlockedExchange(&s_tad_root_set, 1);
+    }
+    if (!on || !s_tad_root_set)
+        return;
+    if (!InterlockedCompareExchange(&s_tad_idx_started, 1, 0)) {
+        HANDLE t = CreateThread(NULL, 0, tad_index_thread, NULL, 0, NULL);
+        if (t)
+            CloseHandle(t);
+        else
+            SetEvent(s_tad_ready);
+    }
+    ls = wcsstr(d, L"level_a.str");
+    if (ls && ls > d + 6 && (ls[-1] == L'\\' || ls[-1] == L'/')) {
+        char lev[MAX_PATH], code[32];
+        int n = WideCharToMultiByte(CP_ACP, 0, p, (int)(ls - 1 - p), lev, MAX_PATH - 1, NULL, NULL), i;
+        const char *b;
+        LONG slot;
+        if (n <= 0)
+            return;
+        lev[n] = 0;
+        b = strrchr(lev, '\\');
+        snprintf(code, sizeof code, "%s", b ? b + 1 : lev);
+        for (i = 0; i < (int)s_tad_ndone; i++)
+            if (!_stricmp(s_tad_done[i], code))
+                return;                              /* this level is already written (or being written) this run */
+        slot = InterlockedIncrement(&s_tad_ndone) - 1;
+        if (slot >= 64)
+            return;
+        snprintf(s_tad_done[slot], sizeof s_tad_done[slot], "%s", code);
+        {
+            char *arg = _strdup(lev);
+            HANDLE t = arg ? CreateThread(NULL, 0, tad_level_thread, arg, 0, NULL) : NULL;
+            if (t)
+                CloseHandle(t);
+            else
+                free(arg);
+        }
+    }
+}
+
+/* the air strike capture tool (nv2a_pb_exec.c texcap): one picture to one path, whatever its size */
+int icon_swap_save_png(const char *path, const uint32_t *argb, uint32_t w, uint32_t h)
+{
+    return argb && w && h && png_write(path, argb, w, h);
+}
+
+/* Draw hook (executor thread): a texture the game uploads that NO game file contains (made while playing, e.g. generated
+ * pictures) goes to "_Runtime". Everything that is in a game file is written by the extraction above, in its own level folder. */
 void icon_swap_dump(const uint32_t *argb, uint32_t w, uint32_t h, uint32_t fmt, uint64_t hash)
 {
-    static int state = -1;                           /* -1 not read, 0 off, 1 on */
-    static int as_dds;
-    static char dir[MAX_PATH];
-    static uint64_t seen[16384];
-    static int count;
+    static uint64_t seen[4096];
+    static int count, made_dir;
     uint32_t k;
     char path[MAX_PATH + 64];
 
-    if (state < 0) {
-        const char *e = getenv("RECOMP_TEX_DUMP");
-        const char *fm = getenv("RECOMP_TEX_DUMP_FMT");
-        state = e && *e && *e != '0';
-        as_dds = fm && !_stricmp(fm, "dds");
-        if (state) {
-            snprintf(dir, sizeof dir, "%s", strlen(e) > 1 ? e : "tex_dump");
-            CreateDirectoryA(dir, NULL);
-            fprintf(stderr, "  [TEXMOD] dumping decoded textures to %s (name = hash_WxH_fmt.png)\n", dir);
-            fflush(stderr);
-        }
-    }
-    if (state != 1 || !argb || w < 8 || h < 8 || w > 1024 || h > 1024 || count >= 8000)
+    if (!dump_init() || !argb || w < 8 || h < 8 || w > 1024 || h > 1024 || count >= 2000)
         return;
-    k = (uint32_t)(hash ^ (hash >> 32) ^ (w * 31u + h)) & 16383u;
-    while (seen[k]) {
+    if (g_movie_last_tick && GetTickCount() - g_movie_last_tick < 1500u)
+        return;                                      /* a movie is playing: its frames are not textures */
+    if (tad_known(hash))
+        return;                                      /* in a game file: its level's extraction has it */
+    k = (uint32_t)(hash ^ (hash >> 32) ^ (w * 31u + h)) & 4095u;
+    while (seen[k]) {                                /* only unknown hashes get here; count < 2000 keeps the table under half full */
         if (seen[k] == (hash | 1ull))
             return;
-        k = (k + 1) & 16383u;
+        k = (k + 1) & 4095u;
     }
     seen[k] = hash | 1ull;
     count++;
-    snprintf(path, sizeof path, "%s\\%016llx_%ux%u_f%02x.%s", dir, (unsigned long long)hash, w, h, fmt,
-             as_dds ? "dds" : "png");
-    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
-        /* Dumped by an earlier run: same hash = same pixels, so only touch its time (Explorer can sort by date, newest
-         * first); writing ~230 KB per texture again would stall the executor thread. */
-        HANDLE fh = CreateFileA(path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (fh != INVALID_HANDLE_VALUE) {
-            FILETIME now;
-            GetSystemTimeAsFileTime(&now);
-            SetFileTime(fh, NULL, NULL, &now);
-            CloseHandle(fh);
-        }
-        return;
+    snprintf(path, sizeof path, "%s\\_Runtime (not in any game file)", s_dump_dir);
+    if (!made_dir) {
+        CreateDirectoryA(path, NULL);
+        made_dir = 1;
     }
-    if (as_dds)
-        dds_write(path, argb, w, h);
-    else
-        png_write(path, argb, w, h);
+    snprintf(path, sizeof path, "%s\\_Runtime (not in any game file)\\%016llx_%ux%u_f%02x.%s", s_dump_dir,
+             (unsigned long long)hash, w, h, fmt, s_dump_dds ? "dds" : "png");
+    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
+        return;
+    dump_out(path, argb, w, h);
 }
 
 /* ---- texture mods: mods\textures\<hash16>*.png replaces the texture with that hash --------------- */
@@ -986,7 +1654,37 @@ typedef struct { uint64_t hash; char path[MAX_PATH]; } ModTex;
 static ModTex *s_mt;
 static int s_mt_n, s_mt_cap, s_mt_init;
 
-static void texmod_scan_dir(const char *dir)
+/* MATERIAL MAPS live next to the replacement pictures, told apart by a suffix on the name: <hash16>[_anything]_<h|n|r|e|m>.<ext>
+ * (h height, n normal, r rough, e emissive, m metallic; the whole word, _normal, _rough ..., works too). The same walk reads both:
+ * texmod_scan_dir(dir, 0) takes the plain pictures and skips the maps, texmod_scan_dir(dir, 1) takes only the maps. */
+typedef struct { uint64_t hash; int kind; char path[MAX_PATH]; } PbrFile;
+static PbrFile *s_pf;
+static int s_pf_n, s_pf_cap, s_pf_init;
+static const char *const k_pbr_kind[5] = { "height", "normal", "rough", "emissive", "metallic" };
+
+/* the kind (0..4) a file name asks for with its last "_token", or -1 for a plain picture; the name starts with 16 hex digits */
+static int pbr_suffix_kind(const char *n, const char *dot)
+{
+    const char *us = NULL, *p;
+    size_t len;
+    int k;
+    for (p = n + 16; p < dot; p++)
+        if (*p == '_')
+            us = p;
+    if (!us)
+        return -1;
+    len = (size_t)(dot - us - 1);
+    if (len == 1) {
+        char c = us[1] | 0x20;                       /* lower case */
+        return c == 'h' ? 0 : c == 'n' ? 1 : c == 'r' ? 2 : c == 'e' ? 3 : c == 'm' ? 4 : -1;
+    }
+    for (k = 0; k < 5; k++)
+        if (len == strlen(k_pbr_kind[k]) && !_strnicmp(us + 1, k_pbr_kind[k], len))
+            return k;
+    return -1;
+}
+
+static void texmod_scan_dir(const char *dir, int maps)
 {
     WIN32_FIND_DATAA fd;
     char pat[MAX_PATH + 8];
@@ -998,7 +1696,13 @@ static void texmod_scan_dir(const char *dir)
     do {
         const char *n = fd.cFileName, *dot = strrchr(n, '.');
         uint64_t hv = 0;
-        int i, ok = 1, found = -1;
+        int i, ok = 1, found = -1, mk;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && n[0] != '.') {
+            char subd[MAX_PATH + 16];                /* per-level folders (mods\textures\1_2\...) are scanned too */
+            snprintf(subd, sizeof subd, "%s\\%s", dir, n);
+            texmod_scan_dir(subd, maps);
+            continue;
+        }
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !dot)
             continue;
         if (_stricmp(dot, ".png") && _stricmp(dot, ".tga") && _stricmp(dot, ".bmp") && _stricmp(dot, ".jpg")
@@ -1013,6 +1717,28 @@ static void texmod_scan_dir(const char *dir)
         }
         if (!ok)
             continue;
+        mk = pbr_suffix_kind(n, dot);
+        if (maps != (mk >= 0))
+            continue;                                /* the plain walk never takes a map as a picture, the map walk takes nothing else */
+        if (maps) {
+            for (i = 0; i < s_pf_n; i++)
+                if (s_pf[i].hash == hv && s_pf[i].kind == mk)
+                    found = i;
+            if (found < 0) {
+                if (s_pf_n == s_pf_cap) {
+                    PbrFile *p = (PbrFile *)realloc(s_pf, (size_t)(s_pf_cap ? s_pf_cap * 2 : 64) * sizeof *p);
+                    if (!p)
+                        break;
+                    s_pf = p;
+                    s_pf_cap = s_pf_cap ? s_pf_cap * 2 : 64;
+                }
+                found = s_pf_n++;
+            }
+            s_pf[found].hash = hv;                   /* the same rule as the pictures: a later folder replaces an earlier one */
+            s_pf[found].kind = mk;
+            snprintf(s_pf[found].path, MAX_PATH, "%s\\%s", dir, n);
+            continue;
+        }
         for (i = 0; i < s_mt_n; i++)
             if (s_mt[i].hash == hv)
                 found = i;
@@ -1032,32 +1758,44 @@ static void texmod_scan_dir(const char *dir)
     FindClose(h);
 }
 
+/* mods\textures, then every pack mods\<pack>\textures by name; maps = 0 reads the pictures, 1 the material maps */
+static void mods_scan_all(const char *root, int maps)
+{
+    char sub[MAX_PATH + 16], pat[MAX_PATH + 8];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    snprintf(sub, sizeof sub, "%s\\recomp\\trees", root);
+    texmod_scan_dir(sub, maps);                      /* our trees (mods\recomp\trees\<level folder>); first, so a player's own pictures win */
+    snprintf(sub, sizeof sub, "%s\\recomp\\textures", root);
+    texmod_scan_dir(sub, maps);                      /* the port's own pictures and height maps; mods\textures is left to the player, whose files win */
+    snprintf(sub, sizeof sub, "%s\\textures", root);
+    texmod_scan_dir(sub, maps);                      /* mods\textures */
+    snprintf(pat, sizeof pat, "%s\\*", root);
+    h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.' &&
+                _stricmp(fd.cFileName, "recomp")) {  /* recomp was read above; as a pack it would beat the player's pictures */
+                snprintf(sub, sizeof sub, "%s\\%s\\textures", root, fd.cFileName);
+                texmod_scan_dir(sub, maps);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+}
+
 static void tma_preload_from_file(const char *root);   /* below: the async picture loader */
 
 static void texmod_init(void)
 {
     const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
-    char root[MAX_PATH], sub[MAX_PATH + 16], pat[MAX_PATH + 8];
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
+    char root[MAX_PATH];
 
     s_mt_init = 1;
     if (e && e[0] == '0')
         return;
     snprintf(root, sizeof root, "%s", d && d[0] ? d : "mods");
-    snprintf(sub, sizeof sub, "%s\\textures", root);
-    texmod_scan_dir(sub);                            /* mods\textures */
-    snprintf(pat, sizeof pat, "%s\\*", root);        /* then every pack: mods\<pack>\textures, by name */
-    h = FindFirstFileA(pat, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.') {
-                snprintf(sub, sizeof sub, "%s\\%s\\textures", root, fd.cFileName);
-                texmod_scan_dir(sub);
-            }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
+    mods_scan_all(root, 0);
     if (s_mt_n) {
         fprintf(stderr, "  [TEXMOD] %d replacement texture(s) found under %s\n", s_mt_n, root);
         fflush(stderr);
@@ -1333,9 +2071,17 @@ static uint32_t *tm_load_dds(const char *path, uint32_t *out_w, uint32_t *out_h)
     return px;
 }
 
+/* DAMAGE DIRECTION style: the HUD sheet (hash eb0d3f9abd2b0110) with the damage-direction cell redrawn from the picture the player chose
+ * (mods\recomp\screenfx\hit\*.png, game_hitstyle_path). tm_load_picture answers the pseudo path "@hudhit" with that composed sheet. */
+#define HUDHIT_HASH 0xEB0D3F9ABD2B0110ULL
+extern int game_hitstyle_opacity_get(void);
+extern const char *game_hitstyle_path(void);                      /* mygame hit_style.c: NULL = the game's own arcs */
+static uint32_t *hudhit_compose(uint32_t *ow, uint32_t *oh);
 /* straight-alpha 0xAARRGGBB, malloc'ed, or NULL; any format GDI+ reads, DDS through WIC */
 static uint32_t *tm_load_picture(const char *path, uint32_t *out_w, uint32_t *out_h)
 {
+    if (path && !strcmp(path, "@hudhit"))
+        return hudhit_compose(out_w, out_h);
     typedef int (WINAPI *startup_fn)(ULONG_PTR *, const tm_startup *, void *);
     typedef int (WINAPI *fromfile_fn)(const WCHAR *, void **);
     typedef int (WINAPI *dim_fn)(void *, UINT *);
@@ -1412,6 +2158,95 @@ static uint32_t *tm_load_picture(const char *path, uint32_t *out_w, uint32_t *ou
     return px;
 }
 
+static uint32_t *hudhit_compose(uint32_t *ow, uint32_t *oh)
+{
+    const char *base = NULL, *sty = game_hitstyle_path();
+    uint32_t bw = 0, bh = 0, sw = 0, sh = 0, *bp, *sp;
+    int i, x, y, cx0, cy0, cx1, cy1, cw, ch, dx0, dy0, dw, dh, opa;
+    float k;
+    if (!sty)
+        return NULL;
+    for (i = s_mt_n - 1; i >= 0; i--)
+        if (s_mt[i].hash == HUDHIT_HASH) {
+            base = s_mt[i].path;
+            break;
+        }
+    if (!base)
+        return NULL;
+    bp = tm_load_picture(base, &bw, &bh);
+    if (!bp || !bw || !bh) {
+        free(bp);
+        return NULL;
+    }
+    *ow = bw;
+    *oh = bh;
+    k = (float)bw / 256.0f;                                      /* the HUD sheet is 256 px in the game's data, hudart2.xml: hit_indicator 173,76 - 256,133 */
+    cx0 = (int)(173.0f * k); cy0 = (int)(76.0f * k); cx1 = (int)(256.0f * k); cy1 = (int)(133.0f * k);
+    if (cx1 > (int)bw) cx1 = (int)bw;
+    if (cy1 > (int)bh) cy1 = (int)bh;
+    cw = cx1 - cx0;
+    ch = cy1 - cy0;
+    opa = game_hitstyle_opacity_get();
+    sp = sty[0] ? tm_load_picture(sty, &sw, &sh) : NULL;
+    if (!sty[0] || !sp || !sw || !sh) {                          /* Original (or unreadable): the game's own arcs. hud2.xml now draws them opaque, so their own 50 % is baked in */
+        free(sp);
+        if (sty[0])
+            fprintf(stderr, "[HITSTYLE] %s could not be read: the game's own arcs stay\n", sty);
+        for (y = cy0; y < cy1; y++)
+            for (x = cx0; x < cx1; x++) {
+                uint32_t c = bp[(size_t)y * bw + x];
+                uint32_t a = (uint32_t)((float)(c >> 24) * 0.5f * (float)opa / 100.0f + 0.5f);
+                bp[(size_t)y * bw + x] = (a << 24) | (c & 0x00FFFFFFu);
+            }
+        return bp;
+    }
+    for (y = cy0; y < cy1; y++)
+        for (x = cx0; x < cx1; x++)
+            bp[(size_t)y * bw + x] = 0;
+    dw = (int)((float)cw * 0.96f);
+    dh = (int)((float)dw * (float)sh / (float)sw);
+    if (dh > (int)((float)ch * 0.96f)) {
+        dh = (int)((float)ch * 0.96f);
+        dw = (int)((float)dh * (float)sw / (float)sh);
+    }
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    dx0 = cx0 + (cw - dw) / 2;
+    dy0 = cy0 + (ch - dh) / 2;
+    for (y = 0; y < dh; y++) {
+        int sy0 = (int)((float)y * (float)sh / (float)dh), sy1 = (int)((float)(y + 1) * (float)sh / (float)dh);
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > (int)sh) sy1 = (int)sh;
+        for (x = 0; x < dw; x++) {
+            int sx0 = (int)((float)x * (float)sw / (float)dw), sx1 = (int)((float)(x + 1) * (float)sw / (float)dw), xx, yy;
+            float a = 0.0f, r = 0.0f, g = 0.0f, b = 0.0f, n;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > (int)sw) sx1 = (int)sw;
+            for (yy = sy0; yy < sy1; yy++)
+                for (xx = sx0; xx < sx1; xx++) {
+                    uint32_t c = sp[(size_t)yy * sw + xx];
+                    float ca = (float)(c >> 24);
+                    a += ca;
+                    r += (float)((c >> 16) & 255u) * ca;
+                    g += (float)((c >> 8) & 255u) * ca;
+                    b += (float)(c & 255u) * ca;
+                }
+            n = (float)((sy1 - sy0) * (sx1 - sx0));
+            if (a > 0.5f) {
+                uint32_t pa = (uint32_t)(a / n * (float)opa / 100.0f + 0.5f);
+                bp[(size_t)(dy0 + y) * bw + (size_t)(dx0 + x)] = (pa << 24) | ((uint32_t)(r / a + 0.5f) << 16) | ((uint32_t)(g / a + 0.5f) << 8) | (uint32_t)(b / a + 0.5f);
+            }
+        }
+    }
+    free(sp);
+    {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "[HITSTYLE] damage direction picture %s put into the HUD sheet (%ux%u, cell %dx%d)\n", sty, bw, bh, cw, ch);
+    }
+    return bp;
+}
+
 uint32_t *texmod_load(uint64_t hash, uint32_t *w, uint32_t *h)
 {
     int i;
@@ -1421,7 +2256,7 @@ uint32_t *texmod_load(uint64_t hash, uint32_t *w, uint32_t *h)
     for (i = s_mt_n - 1; i >= 0; i--)
         if (s_mt[i].hash == hash) {
             static int logged;
-            px = tm_load_picture(s_mt[i].path, w, h);
+            px = tm_load_picture(hash == HUDHIT_HASH && game_hitstyle_path() ? "@hudhit" : s_mt[i].path, w, h);
             if (logged < 80) {
                 logged++;
                 fprintf(stderr, "  [TEXMOD] %016llx <- %s (%s)\n", (unsigned long long)hash, s_mt[i].path,
@@ -1433,6 +2268,179 @@ uint32_t *texmod_load(uint64_t hash, uint32_t *w, uint32_t *h)
     return NULL;
 }
 
+/* The first-person weapon's packed material map. It is deliberately not in the hash-scanned folder: a file named
+ * <hash>_pbr.png there would be picked up as an albedo replacement. RECOMP_WPN_MAT names the file (default below). */
+uint32_t *weaponmat_load(const char *file, uint32_t *w, uint32_t *h)
+{
+    const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
+    char path[MAX_PATH];
+    uint32_t *px;
+    if (e && e[0] == '0')
+        return NULL;
+    if (!file || !*file)
+        file = "thompson_pbr.png";
+    if (strchr(file, '\\') || strchr(file, '/') || strstr(file, ".."))
+        return NULL;                                    /* one file name inside the pack, no paths */
+    snprintf(path, sizeof path, "%s\\recomp\\weaponmat\\%s", d && d[0] ? d : "mods", file);
+    px = tm_load_picture(path, w, h);
+    fprintf(stderr, "[WPNMAT] %s: %s\n", path, px ? "loaded" : "not found (neutral material used)");
+    fflush(stderr);
+    return px;
+}
+
+/* MATERIAL MAPS (PBR): <hash16>_h / _n / _r / _e / _m .png (height, normal, rough, emissive, metallic) anywhere under mods\textures (any
+ * subfolder, e.g. one per level) or a pack's textures folder, named like the texture they belong to (the hash of the game's texture or of
+ * its decoded pixels). texmod_scan_dir tells them from replacement pictures by that suffix (see pbr_suffix_kind). pbrmap_scan lists the
+ * hashes of one kind, pbrmap_load reads one (straight 0xAARRGGBB, malloc'ed, or NULL; the callers pick the channels they need). */
+/* One walk of mods\textures (and the packs) at the first call builds the whole index, so loading a map afterwards is a table lookup. */
+static void pbrmap_index(void)
+{
+    const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
+    char root[MAX_PATH];
+    if (s_pf_init)
+        return;
+    s_pf_init = 1;
+    if (e && e[0] == '0')
+        return;
+    snprintf(root, sizeof root, "%s", d && d[0] ? d : "mods");
+    mods_scan_all(root, 1);
+}
+
+int pbrmap_scan(int kind, uint64_t *hashes, int max)
+{
+    int n = 0, i;
+    if (kind < 0 || kind > 4)
+        return 0;
+    pbrmap_index();
+    for (i = 0; i < s_pf_n && n < max; i++)
+        if (s_pf[i].kind == kind)
+            hashes[n++] = s_pf[i].hash;              /* the index holds one entry per (hash, kind) */
+    return n;
+}
+
+#include "stalingrad_tree.h"
+uint32_t *pbrmap_load(int kind, uint64_t hash, uint32_t *w, uint32_t *h)
+{
+    uint32_t *px = NULL;
+    const char *path = "(no file)";
+    int i;
+    if (kind < 0 || kind > 4)
+        return NULL;
+    pbrmap_index();
+    for (i = 0; i < s_pf_n; i++)
+        if (s_pf[i].hash == hash && s_pf[i].kind == kind) {
+            path = s_pf[i].path;
+            px = tm_load_picture(path, w, h);
+            /* Pack the tree's bend weights into unused normal alpha before mip generation. */
+            if (px && kind == 1 && stalingrad_tree_has_wind(hash)) {
+                char file[MAX_PATH];
+                uint32_t mw = 0, mh = 0, *mask = NULL;
+                const char *sep = strrchr(path, '\\');
+                if (!sep) sep = strrchr(path, '/');
+                if (sep && sep - path + 12 < MAX_PATH) {
+                    snprintf(file, sizeof file, "%.*swind.png", (int)(sep-path+1), path);
+                    mask = tm_load_picture(file, &mw, &mh);
+                }
+                int ok = mask && mw == *w && mh == *h;
+                for (size_t j = 0; j < (size_t)*w * *h; ++j)
+                    px[j] = (px[j] & 0xffffffu) | (ok ? mask[j] << 24 : 0u);
+                fprintf(stderr, "[Tree] wind mask %s\n", ok ? "loaded" : "missing");
+                free(mask);
+            }
+            break;
+        }
+    fprintf(stderr, "[PBR] %s map %s: %s\n", k_pbr_kind[kind], path, px ? "loaded" : "could not be read");
+    fflush(stderr);
+    return px;
+}
+
+uint32_t *tree_png_load(const char *path, uint32_t *w, uint32_t *h) { return tm_load_picture(path, w, h); }   /* tree_tune.inl */
+
+/* tree_tune.inl: one tree's replacement picture and its normal map (alpha = wind bend), found next to each other */
+int tree_pictures(uint64_t hash, uint32_t **px, uint32_t *w, uint32_t *h, uint32_t **nx, uint32_t *nw, uint32_t *nh)
+{
+    char path[MAX_PATH], pat[MAX_PATH], name[20];
+    WIN32_FIND_DATAA fd;
+    HANDLE f;
+    int i, dir = 0;
+    *px = *nx = NULL;
+    pbrmap_index();
+    for (i = 0; i < s_pf_n; i++)
+        if (s_pf[i].hash == hash && s_pf[i].kind == 1) {
+            const char *a = strrchr(s_pf[i].path, '\\'), *b = strrchr(s_pf[i].path, '/');
+            const char *sep = a > b ? a : b;
+            if (sep)
+                dir = (int)(sep - s_pf[i].path) + 1;
+            break;
+        }
+    if (!dir)
+        return 0;
+    snprintf(name, sizeof name, "%016llx", (unsigned long long)hash);
+    snprintf(pat, sizeof pat, "%.*s%s*.png", dir, s_pf[i].path, name);
+    f = FindFirstFileA(pat, &fd);
+    if (f == INVALID_HANDLE_VALUE)
+        return 0;
+    do {
+        if (strstr(fd.cFileName, "_n.") || strstr(fd.cFileName, "_h."))
+            continue;
+        snprintf(path, sizeof path, "%.*s%s", dir, s_pf[i].path, fd.cFileName);
+        *px = tm_load_picture(path, w, h);
+    } while (!*px && FindNextFileA(f, &fd));
+    FindClose(f);
+    if (*px)
+        *nx = pbrmap_load(1, hash, nw, nh);
+    if (!*px || !*nx) {
+        free(*px);
+        free(*nx);
+        *px = *nx = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+/* SKY PICTURES: <mods>\sky\<name>.png (moon, clouds, stars). Straight 0xAARRGGBB, malloc'ed, or NULL. */
+uint32_t *sky_load(const char *name, uint32_t *w, uint32_t *h)
+{
+    const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
+    char path[MAX_PATH];
+    uint32_t *px;
+    if (e && e[0] == '0')
+        return NULL;
+    snprintf(path, sizeof path, "%s\\recomp\\sky\\%s", d && d[0] ? d : "mods", name);
+    px = tm_load_picture(path, w, h);
+    fprintf(stderr, "[SKY] picture %s: %s\n", path, px ? "loaded" : "not found (that layer is not drawn)");
+    fflush(stderr);
+    return px;
+}
+
+/* SKY PLANES (mygame planes.c, nv2a_gpu.c planes_init): <mods>\recomp\planes\<name> (atlas.bin: plane pictures, fx.bin: explosion flip-books), raw
+ * premultiplied RGBA8 with exactly `bytes` bytes, malloc'ed, or NULL. */
+unsigned char *planes_bin_load(const char *name, size_t bytes)
+{
+    const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
+    char path[MAX_PATH];
+    unsigned char *b;
+    FILE *f;
+    if (e && e[0] == '0')
+        return NULL;
+    snprintf(path, sizeof path, "%s\\recomp\\planes\\%s", d && d[0] ? d : "mods", name);
+    f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "[PLANES] %s: not found (no sky planes)\n", path);
+        return NULL;
+    }
+    b = (unsigned char *)malloc(bytes);
+    if (b && fread(b, 1, bytes, f) != bytes) {
+        fprintf(stderr, "[PLANES] %s: the file is shorter than %u bytes\n", path, (unsigned)bytes);
+        free(b);
+        b = NULL;
+    }
+    fclose(f);
+    if (b)
+        fprintf(stderr, "[PLANES] %s: loaded\n", path);
+    return b;
+}
+
 /* The blood stain atlas (blood_stain.c): <mods>\blood\atlas.png, straight alpha 0xAARRGGBB, malloc'ed, or NULL. */
 uint32_t *stain_atlas_load(uint32_t *w, uint32_t *h)
 {
@@ -1441,10 +2449,112 @@ uint32_t *stain_atlas_load(uint32_t *w, uint32_t *h)
     uint32_t *px;
     if (e && e[0] == '0')
         return NULL;
-    snprintf(path, sizeof path, "%s\\blood\\atlas.png", d && d[0] ? d : "mods");
+    snprintf(path, sizeof path, "%s\\recomp\\blood\\atlas3.png", d && d[0] ? d : "mods");   /* 2048x3072: atlas2 + the 12 impacts (tools\\make_blood_atlas3.py) */   /* 2048x2048 (2026-12-17: + chunk stains + new wall pictures); atlas.png is the old 2048x1024 */
     px = tm_load_picture(path, w, h);
+    if (!px) {
+        snprintf(path, sizeof path, "%s\\recomp\\blood\\atlas.png", d && d[0] ? d : "mods");
+        px = tm_load_picture(path, w, h);
+    }
     fprintf(stderr, "[STAIN] atlas %s: %s\n", path, px ? "loaded" : "not found (the small drawn splat is used)");
     return px;
+}
+
+/* HEAL ANIMATION (mygame heal_anim.c): the sprite sheet of the morphine / bandage animation, mods\recomp\heal\heal_atlas.png (tools\heal\make_heal.py). */
+uint32_t *heal_atlas_load(uint32_t *w, uint32_t *h)
+{
+    const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
+    char path[MAX_PATH];
+    uint32_t *px;
+    if (e && e[0] == '0')
+        return NULL;
+    snprintf(path, sizeof path, "%s\\recomp\\heal\\heal_atlas.png", d && d[0] ? d : "mods");
+    px = tm_load_picture(path, w, h);
+    fprintf(stderr, "[HEAL] atlas %s: %s\n", path, px ? "loaded" : "NOT FOUND (the heal animation is off)");
+    return px;
+}
+
+/* WEAPON ICON (mygame weapon_icon.c): the grid of gun pictures, mods\recomp\hud\weapon_icons.png (tools\hud\make_weapon_icons.py). Straight ARGB, malloc'ed, or NULL. */
+uint32_t *wpn_atlas_load(uint32_t *w, uint32_t *h)
+{
+    const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
+    char path[MAX_PATH];
+    uint32_t *px;
+    if (e && e[0] == '0')
+        return NULL;
+    snprintf(path, sizeof path, "%s\\recomp\\hud\\weapon_icons.png", d && d[0] ? d : "mods");
+    px = tm_load_picture(path, w, h);
+    fprintf(stderr, "[WPNICON] atlas %s: %s\n", path, px ? "loaded" : "NOT FOUND (the game's own icon stays)");
+    return px;
+}
+
+/* HEAL ANIMATION: the syringe's picture (a dirty side view), mods\recomp\heal\syringe.png (nv2a_pb_exec.c, hh_syr_tex_get; tools\heal\make_syringe.py). */
+uint32_t *heal_syringe_load(uint32_t *w, uint32_t *h)
+{
+    const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
+    char path[MAX_PATH];
+    if (e && e[0] == '0')
+        return NULL;
+    snprintf(path, sizeof path, "%s\\recomp\\heal\\syringe.png", d && d[0] ? d : "mods");
+    return tm_load_picture(path, w, h);
+}
+
+/* HEAL ANIMATION: the bandage's gauze picture, mods\recomp\heal\bandage.png (nv2a_pb_exec.c, hh_bnd_tex_get; tools\heal\make_bandage.py). */
+uint32_t *heal_bandage_load(uint32_t *w, uint32_t *h)
+{
+    const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
+    char path[MAX_PATH];
+    if (e && e[0] == '0')
+        return NULL;
+    snprintf(path, sizeof path, "%s\\recomp\\heal\\bandage.png", d && d[0] ? d : "mods");
+    return tm_load_picture(path, w, h);
+}
+
+/* RADIO PROP: the handie-talkie's picture, mods\recomp\radio\sc536.png (nv2a_radio.inc; tools\radio\make_radio.py, the player may repaint it). */
+uint32_t *radio_tex_load(uint32_t *w, uint32_t *h)
+{
+    const char *d = getenv("RECOMP_MODS_DIR");
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s\\recomp\\radio\\sc536.png", d && d[0] ? d : "mods");
+    return tm_load_picture(path, w, h);
+}
+
+/* DISMEMBERMENT: the neck stump's picture, mods\recomp\decap\flesh.png (nv2a_pb_exec.c, dc_flesh_get). */
+uint32_t *decap_flesh_load(uint32_t *w, uint32_t *h)
+{
+    const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
+    char path[MAX_PATH];
+    if (e && e[0] == '0')
+        return NULL;
+    snprintf(path, sizeof path, "%s\\recomp\\decap\\flesh.png", d && d[0] ? d : "mods");
+    return tm_load_picture(path, w, h);
+}
+
+/* DISMEMBERMENT: the limb stumps' pictures, mods\\recomp\\decap\\arm.png (which 1) and leg.png (which 2) (nv2a_pb_exec.c, dc_tex_limb). */
+uint32_t *decap_flesh_load_n(int which, uint32_t *w, uint32_t *h)
+{
+    const char *e = getenv("RECOMP_MODS"), *d = getenv("RECOMP_MODS_DIR");
+    char path[MAX_PATH];
+    if (e && e[0] == '0')
+        return NULL;
+    snprintf(path, sizeof path, "%s\\recomp\\decap\\%s", d && d[0] ? d : "mods", which == 1 ? "arm.png" : "leg.png");
+    return tm_load_picture(path, w, h);
+}
+
+/* Blood style "Cloud": the blood spray sprite (hash 4b5d093417bcbfdd) comes from <mods>\blood\cloud.png while the style is on.
+ * Both lookups below (texmod_has for the executor's check, texmod_path for the async loader) answer for it. */
+static const char *cloud_override(uint64_t hash)
+{
+    static char path[MAX_PATH];
+    extern int game_blood_style_get(void);
+    const char *e, *d;
+    if (hash != 0x4b5d093417bcbfddULL || game_blood_style_get() != 1)
+        return NULL;
+    e = getenv("RECOMP_MODS");
+    d = getenv("RECOMP_MODS_DIR");
+    if (e && e[0] == '0')
+        return NULL;
+    snprintf(path, sizeof path, "%s\\recomp\\blood\\cloud.png", d && d[0] ? d : "mods");
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES ? path : NULL;
 }
 
 /* 1 when a picture for this hash was found by the scan (the file is not opened). */
@@ -1453,6 +2563,8 @@ int texmod_has(uint64_t hash)
     int i;
     if (!s_mt_init)
         texmod_init();
+    if (cloud_override(hash))
+        return 1;
     for (i = s_mt_n - 1; i >= 0; i--)
         if (s_mt[i].hash == hash)
             return 1;
@@ -1483,9 +2595,12 @@ static int s_used_n, s_used_cap;
 static const char *texmod_path(uint64_t hash)
 {
     int i;
+    const char *cp = cloud_override(hash);
+    if (cp)
+        return cp;
     for (i = s_mt_n - 1; i >= 0; i--)
         if (s_mt[i].hash == hash)
-            return s_mt[i].path;
+            return (hash == HUDHIT_HASH && game_hitstyle_path()) ? "@hudhit" : s_mt[i].path;
     return NULL;
 }
 
@@ -1775,10 +2890,24 @@ int icon_swap_fill(int ic, uint32_t *d, uint32_t w, uint32_t h)
 { (void)ic; (void)d; (void)w; (void)h; return 0; }
 void icon_swap_dump(const uint32_t *a, uint32_t w, uint32_t h, uint32_t f, uint64_t x)
 { (void)a; (void)w; (void)h; (void)f; (void)x; }
+int icon_swap_save_png(const char *p, const uint32_t *a, uint32_t w, uint32_t h) { (void)p; (void)a; (void)w; (void)h; return 0; }
+void icon_swap_dump_path(const wchar_t *p) { (void)p; }
+int icon_swap_dump_all(int as_dds) { (void)as_dds; return 0; }
+int icon_swap_dump_all_status(int *d, int *t, int *w) { (void)d; (void)t; (void)w; return 0; }
 int icon_swap_fill_sheet(uint32_t *d, uint32_t w, uint32_t h) { (void)d; (void)w; (void)h; return 0; }
 int icon_swap_match_sheet(uint32_t w, uint32_t h, uint32_t f, uint64_t x) { (void)w; (void)h; (void)f; (void)x; return 0; }
 uint32_t *texmod_load(uint64_t hash, uint32_t *w, uint32_t *h) { (void)hash; (void)w; (void)h; return 0; }
 uint32_t *stain_atlas_load(uint32_t *w, uint32_t *h) { (void)w; (void)h; return 0; }
+uint32_t *heal_atlas_load(uint32_t *w, uint32_t *h) { (void)w; (void)h; return 0; }
+uint32_t *wpn_atlas_load(uint32_t *w, uint32_t *h) { (void)w; (void)h; return 0; }
+uint32_t *decap_flesh_load(uint32_t *w, uint32_t *h) { (void)w; (void)h; return 0; }
+uint32_t *decap_flesh_load_n(int which, uint32_t *w, uint32_t *h) { (void)which; (void)w; (void)h; return 0; }
+uint32_t *heal_syringe_load(uint32_t *w, uint32_t *h) { (void)w; (void)h; return 0; }
+uint32_t *heal_bandage_load(uint32_t *w, uint32_t *h) { (void)w; (void)h; return 0; }
+uint32_t *radio_tex_load(uint32_t *w, uint32_t *h) { (void)w; (void)h; return 0; }
+uint32_t *weaponmat_load(const char *file, uint32_t *w, uint32_t *h) { (void)file; (void)w; (void)h; return 0; }
+int pbrmap_scan(int kind, uint64_t *hashes, int max) { (void)kind; (void)hashes; (void)max; return 0; }
+uint32_t *pbrmap_load(int kind, uint64_t hash, uint32_t *w, uint32_t *h) { (void)kind; (void)hash; (void)w; (void)h; return 0; }
 int icon_swap_hires_ok(void) { return 0; }
 int icon_swap_hires_size(int c, uint32_t *w, uint32_t *h) { (void)c; (void)w; (void)h; return 0; }
 int icon_swap_fill_hires(int c, uint32_t *d, uint32_t w, uint32_t h) { (void)c; (void)d; (void)w; (void)h; return 0; }

@@ -122,6 +122,46 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
     return ok;
 }
 
+/* DIRECT ACCESS. The recompiled DirectSound knows at build time which of its loads and stores name an APU register, and calls these instead of
+ * touching the trapped page: the same apu_mmio_rd / apu_mmio_wr on the same offset, value and size, in the same thread and order, without the
+ * page fault, the exception dispatch and the instruction decoding (hundreds of faults a frame in a fight). Whenever the fault path would have done
+ * something else (trap not armed, APU not up yet, register trace on, RECOMP_APU_DIRECT=0) the plain access is made and takes its old way. */
+extern int g_apu_mmio_trapped;          /* xbox_memory_layout.c */
+extern ptrdiff_t xbox_GetMemoryOffset(void);
+#define APU_TRAP_END 0xFE830000u        /* APU_TRAP_BYTES past the base: above it the page is plain memory */
+
+static int apu_direct(uint32_t va)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_DIRECT");
+        on = !(e && e[0] == '0') && !apu_env_on("RECOMP_APU_TRACE");
+    }
+    return on && g_apu_mmio_trapped && g_apu_state && va >= APU_MMIO_BASE && va < APU_TRAP_END;
+}
+
+uint32_t xbox_ApuRead32(uint32_t va)
+{
+    if (apu_direct(va))
+        return (uint32_t)apu_mmio_rd(g_apu_state, va - APU_MMIO_BASE, 4);
+    return *(volatile uint32_t *)((uintptr_t)va + xbox_GetMemoryOffset());
+}
+
+uint8_t xbox_ApuRead8(uint32_t va)
+{
+    if (apu_direct(va))
+        return (uint8_t)apu_mmio_rd(g_apu_state, va - APU_MMIO_BASE, 1);
+    return *(volatile uint8_t *)((uintptr_t)va + xbox_GetMemoryOffset());
+}
+
+void xbox_ApuWrite32(uint32_t va, uint32_t v)
+{
+    if (apu_direct(va))
+        apu_mmio_wr(g_apu_state, va - APU_MMIO_BASE, v, 4);
+    else
+        *(volatile uint32_t *)((uintptr_t)va + xbox_GetMemoryOffset()) = v;
+}
+
 #endif /* _WIN32 */
 
 #if !defined(_WIN32) && defined(__aarch64__)

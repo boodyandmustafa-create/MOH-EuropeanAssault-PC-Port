@@ -9,7 +9,7 @@
 import os, re, struct, sys
 import numpy as np
 
-ROOT = r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame'
+ROOT = r'C:\moh-port\mygame'
 DUMP = os.path.join(ROOT, 'mesh_dump')
 MAGIC = 0x314C444D
 BONE = 4            # attribute number holding the (palette offset) bone value

@@ -24,6 +24,7 @@
  * has not given us any vertices". RECOMP_FB_DUMP=<prefix> writes the surface to
  * <prefix>NNN.bmp, so the result can be looked at without a display.
  */
+#include <xmmintrin.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -400,6 +401,8 @@ void nv2a_pb_set_swmethod_handler(void (*fn)(uint32_t param)) { s_swm_handler = 
 
 /* WEAPON LIGHTING: set while the walk is between the weapon pass's begin / end markers (see nv2a_gpu.h). Cleared every flip. */
 volatile int g_nv_wpn_pass;
+volatile int g_pickup_glint = 1;
+volatile int g_nv_coop_hud;                /* CO-OP split HUD: 1 = player 1's HUD (top half), 2 = player 2's (bottom), 0 = off (markers from mygame coop.c) */
 static uint32_t g_wpn_marks;                /* begin markers reached (for the [WPN] log) */
 
 /* Unhandled methods, ranked. The interesting output is not that something was
@@ -458,15 +461,6 @@ typedef struct {
 static PbTexUse s_tex_use[PB_EXEC_MAX_TEXTURES];
 static int s_tex_use_count;
 
-/* Defined below, next to the sampler it goes through. */
-static void dump_texture_bmp(uint32_t seq);
-
-/* Repeat dumps are numbered from well past the first-use sequence, so a
- * listing sorts them after the textures they came from and no first-use file
- * is ever overwritten by one. */
-#define TEX_DUMP_SEQ_BASE 1000u
-#define TEX_DUMP_SEQ_MAX  40u
-
 static void note_texture_use(void)
 {
     int i;
@@ -477,33 +471,6 @@ static void note_texture_use(void)
         if (s_tex_use[i].offset == s_gpu.texs[0].offset
          && s_tex_use[i].color  == s_gpu.texs[0].color) {
             s_tex_use[i].batches++;
-            /* Dump a surface that is redrawn, every Nth time it is bound.
-             *
-             * First use alone cannot tell a decode error that is wrong in
-             * every frame from one that accumulates across them. A block
-             * transform that is wrong is wrong on its own, in the keyframe
-             * as much as anywhere; motion compensation that is wrong starts
-             * from a clean keyframe and smears further with each predicted
-             * frame after it. In a single frame the two look identical, and
-             * in a sequence they look nothing alike -- so the sequence is
-             * what has to be captured.
-             *
-             * It belongs on this side of the return: a video surface keeps
-             * one address for the whole film, so after the first frame it is
-             * only ever found here, and the first-use dump below never fires
-             * for it again. RECOMP_TEX_DUMP_EVERY=<n> sets the interval, and
-             * RECOMP_TEX_DUMP still names the files. */
-            {
-                static int every = -1;
-                static unsigned binds, seq;
-                if (every < 0) {
-                    const char *e = getenv("RECOMP_TEX_DUMP_EVERY");
-                    every = e ? atoi(e) : 0;
-                }
-                if (every > 0 && ++binds % (unsigned)every == 0
-                    && seq < TEX_DUMP_SEQ_MAX)
-                    dump_texture_bmp(TEX_DUMP_SEQ_BASE + seq++);
-            }
             return;
         }
     }
@@ -514,7 +481,6 @@ static void note_texture_use(void)
         s_tex_use[s_tex_use_count].height  = s_gpu.texs[0].height;
         s_tex_use[s_tex_use_count].batches = 1;
         s_tex_use_count++;
-        dump_texture_bmp((uint32_t)s_tex_use_count - 1);
     }
 }
 
@@ -1393,72 +1359,6 @@ static int texel_convert(const Texture *t, uint32_t fmt, const uint8_t *p,
 static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb)
 {
     return sample_tex(&s_gpu.texs[0], 0, u, v, argb);
-}
-
-/* Write a bound texture out as a BMP, through the sampler rather than around it.
- *
- * "Which texture is this" is not answerable from an address and a format, and
- * it is the question behind most of the ones that matter -- is that a font
- * page or an icon atlas, did the swizzle decode, is the alpha inverted. Going
- * through sample_texture means the file shows exactly what the rasteriser
- * sees, so a decode bug appears here rather than only as a wrong-looking
- * triangle.
- *
- * ponytail: RGB only, alpha dropped. A glyph page is alpha and would come out
- * black, so alpha is composited onto mid-grey to stay legible; that is a
- * viewing choice, not a decode. One file per distinct texture, first use only.
- */
-static void dump_texture_bmp(uint32_t seq)
-{
-    const char *prefix = getenv("RECOMP_TEX_DUMP");
-    uint32_t w = s_gpu.texs[0].width, h = s_gpu.texs[0].height, x, y;
-    uint32_t row_bytes, pad, filesz;
-    uint8_t hdr[54];
-    char path[512];
-    FILE *f;
-
-    if (!prefix || !w || !h || w > 4096 || h > 4096)
-        return;
-    row_bytes = w * 3;
-    pad = (4 - (row_bytes & 3)) & 3;
-    filesz = 54 + (row_bytes + pad) * h;
-
-    snprintf(path, sizeof path, "%s%02u_%08X_fmt%02X.bmp",
-             prefix, seq, s_gpu.texs[0].offset, s_gpu.texs[0].color);
-    f = fopen(path, "wb");
-    if (!f)
-        return;
-    memset(hdr, 0, sizeof hdr);
-    hdr[0] = 'B'; hdr[1] = 'M';
-    memcpy(hdr + 2, &filesz, 4);
-    hdr[10] = 54; hdr[14] = 40;
-    memcpy(hdr + 18, &w, 4);
-    memcpy(hdr + 22, &h, 4);
-    hdr[26] = 1; hdr[28] = 24;
-    fwrite(hdr, 1, sizeof hdr, f);
-
-    for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
-            uint32_t argb = 0, a;
-            uint8_t px[3];
-            if (!sample_texture(x, h - 1 - y, &argb))
-                argb = 0;
-            a = (argb >> 24) & 0xFFu;
-            /* over mid-grey, so an alpha-only page is visible either way */
-            px[0] = (uint8_t)(((argb & 0xFFu) * a + 128u * (255u - a)) / 255u);
-            px[1] = (uint8_t)((((argb >> 8) & 0xFFu) * a + 128u * (255u - a)) / 255u);
-            px[2] = (uint8_t)((((argb >> 16) & 0xFFu) * a + 128u * (255u - a)) / 255u);
-            fwrite(px, 1, 3, f);
-        }
-        if (pad) {
-            static const uint8_t zero[3] = {0, 0, 0};
-            fwrite(zero, 1, pad, f);
-        }
-    }
-    fclose(f);
-    fprintf(stderr, "  [TEXDUMP] %s (%ux%u fmt 0x%02X)\n",
-            path, w, h, s_gpu.texs[0].color);
-    fflush(stderr);
 }
 
 /* The surface, resolved once per batch.
@@ -2391,6 +2291,11 @@ int texdec_texmod_get(void)
     return (int)s_texmod_on;
 }
 
+void texdec_texmod_refresh(void)
+{
+    s_texmod_ep++;
+}
+
 void texdec_texmod_set(int on)
 {
     s_texmod_on = on ? 1u : 0u;
@@ -2743,6 +2648,18 @@ void texdec_hudcells_set(int mask)
     }
 }
 
+/* The game's red "do not shoot" sign over a friendly soldier (hud2.xml sprite dont_shoot = hud_dont_shoot, cell 191,224 - 223,256
+ * of the same sheet). Hidden while Friendly fire is on (friendly_fire.c). */
+static volatile int s_xh_dontshoot;
+void texdec_dontshoot_hide_set(int on)
+{
+    on = on ? 1 : 0;
+    if (on != s_xh_dontshoot) {
+        s_xh_dontshoot = on;
+        s_texmod_ep++;
+    }
+}
+
 static void texdec_clear_rect(TexDec *e, uint32_t rx0, uint32_t ry0, uint32_t rx1, uint32_t ry1)   /* sheet pixels, x1 / y1 exclusive */
 {
     uint32_t lv;
@@ -2760,12 +2677,112 @@ static void texdec_clear_rect(TexDec *e, uint32_t rx0, uint32_t ry0, uint32_t rx
     }
 }
 
+/* CROSSHAIR "Game style" (mygame xh_style.c): the game's own arm piece (one 6 x 16 cell, drawn four times round the centre, its concave side to the
+ * left = the centre) and its centre dot (9 x 9) are painted over with a shape of ours, in white (the game tints it red over an enemy and spreads the
+ * pieces with movement as before). mode 2 (the free overlay) hides the game's own crosshair like the "Game crosshair" row does. */
+static volatile int s_xh_mode, s_xh_shape, s_xh_gdot = 1, s_xh_gop = 100;
+
+void texdec_crosshair_style_set(int mode, int shape, int dot, int opacity)
+{
+    if (mode != s_xh_mode || shape != s_xh_shape || dot != s_xh_gdot || opacity != s_xh_gop) {
+        s_xh_mode = mode;
+        s_xh_shape = shape;
+        s_xh_gdot = dot;
+        s_xh_gop = opacity;
+        s_texmod_ep++;
+    }
+}
+
+static float xh_shape_cov(int shape, float x, float y)    /* coverage 0..1 at (x, y) in the 6 x 16 cell, sheet pixels of the 256 sheet */
+{
+    float d, t, ay;
+    switch (shape) {
+    case 1: case 2: {                                     /* arc: a ring of radius 12 centred 9 px left of the cell */
+        float dx = x + 9.0f, dy = y - 8.0f;
+        t = shape == 2 ? 1.1f : 0.75f;                    /* half thickness */
+        d = sqrtf(dx * dx + dy * dy) - 12.0f;
+        d = fabsf(d) - t;
+        if (y < 0.4f || y > 15.6f)
+            return 0.0f;
+        return d <= -0.5f ? 1.0f : d >= 0.5f ? 0.0f : 0.5f - d;
+    }
+    case 3: case 4: {                                     /* a short tick along the arm (4: with a serif across its outer end) */
+        float a = (x >= 0.4f && x <= 5.6f && fabsf(y - 8.0f) <= 0.85f) ? 1.0f : 0.0f;
+        if (shape == 4 && x >= 4.5f && x <= 5.6f && fabsf(y - 8.0f) <= 3.2f)
+            a = 1.0f;
+        return a;
+    }
+    case 5:                                               /* a triangle, tip to the centre */
+        ay = fabsf(y - 8.0f);
+        return (x >= 0.4f && x <= 5.6f && ay <= 3.6f * (x - 0.4f) / 5.2f) ? 1.0f : 0.0f;
+    }
+    return 0.0f;
+}
+
+static void texdec_crosshair_paint(TexDec *e)
+{
+    uint32_t lv;
+    for (lv = 0; lv < e->nlv; lv++) {
+        uint32_t w = e->lv_w[lv], h = e->lv_h[lv], x, y;
+        float k = (float)w / 256.0f, kh = (float)h / 256.0f;
+        uint32_t *px = e->argb + e->lv_off[lv];
+        uint32_t ax0 = (uint32_t)(134.0f * k), ax1 = (uint32_t)(140.0f * k + 0.99f), ay0 = (uint32_t)(108.0f * kh), ay1 = (uint32_t)(124.0f * kh + 0.99f);
+        uint32_t dx0 = (uint32_t)(132.0f * k), dx1 = (uint32_t)(141.0f * k + 0.99f), dy0 = (uint32_t)(95.0f * kh), dy1 = (uint32_t)(104.0f * kh + 0.99f);
+        if (ax1 > w) ax1 = w;
+        if (ay1 > h) ay1 = h;
+        if (dx1 > w) dx1 = w;
+        if (dy1 > h) dy1 = h;
+        for (y = ay0; y < ay1; y++)
+            for (x = ax0; x < ax1; x++) {
+                float c = 0.0f;
+                int sx, sy;
+                for (sy = 0; sy < 3; sy++)
+                    for (sx = 0; sx < 3; sx++)
+                        c += xh_shape_cov(s_xh_shape, ((float)(x - ax0) + (sx + 0.5f) / 3.0f) * 6.0f / (float)(ax1 - ax0),
+                                          ((float)(y - ay0) + (sy + 0.5f) / 3.0f) * 16.0f / (float)(ay1 - ay0));
+                c = c / 9.0f * (float)s_xh_gop / 100.0f;
+                px[(size_t)y * w + x] = ((uint32_t)(c * 255.0f + 0.5f) << 24) | 0x00FFFFFFu;
+            }
+        for (y = dy0; y < dy1; y++)
+            for (x = dx0; x < dx1; x++) {
+                float fx = ((float)(x - dx0) + 0.5f) * 9.0f / (float)(dx1 - dx0) - 4.5f, fy = ((float)(y - dy0) + 0.5f) * 9.0f / (float)(dy1 - dy0) - 4.5f;
+                float d = sqrtf(fx * fx + fy * fy) - 1.5f, c = s_xh_gdot ? (d <= -0.4f ? 1.0f : d >= 0.4f ? 0.0f : 0.5f - d / 0.8f) : 0.0f;
+                c *= (float)s_xh_gop / 100.0f;
+                px[(size_t)y * w + x] = ((uint32_t)(c * 255.0f + 0.5f) << 24) | 0x00FFFFFFu;
+            }
+    }
+}
+
+/* SQUAD MARKER (mygame squad_marker.c): the circled star over squad mates, known by the hash of its palettised pixels. */
+#define SQM_PHASH 0x236f9ebe49b33109ULL
+extern volatile int g_sqm_on, g_sqm_shape, g_sqm_size, g_sqm_op, g_sqm_col;
+extern int  sqm_cov(int shape, int px, int py, int side);
+extern void sqm_rgb(float out[3]);
+void texdec_sqm_changed(void) { s_texmod_ep++; }
+static void sqm_edit_verts(Nv2aGpuState *st);
+
+static void texdec_sqm_paint(TexDec *e)                  /* a chosen shape replaces the star's picture, at 128 for sharp edges */
+{
+    uint32_t lv, x, y;
+    if (e->phash != SQM_PHASH || g_sqm_shape <= 0 || !texdec_relayout(e, 128, 128))
+        return;
+    for (y = 0; y < 128; y++)
+        for (x = 0; x < 128; x++)
+            e->argb[y * 128 + x] = ((uint32_t)sqm_cov(g_sqm_shape, x, y, 128) << 24) | 0x00FFFFFFu;
+    for (lv = 1; lv < e->nlv; lv++)
+        texmod_downsample(e->argb + e->lv_off[lv - 1], e->lv_w[lv - 1], e->lv_h[lv - 1], e->argb + e->lv_off[lv]);
+}
+
 static void texdec_crosshair_clear(TexDec *e)
 {
     if (e->hash != XH_SHEET_HASH || e->width != 256 || e->height != 256)
         return;
-    if (texdec_crosshair_hide_get())
+    if (texdec_crosshair_hide_get() || s_xh_mode == 2)
         texdec_clear_rect(e, 131u, 94u, 143u, 126u);
+    else if (s_xh_mode == 1 && s_xh_shape > 0)
+        texdec_crosshair_paint(e);
+    if (s_xh_dontshoot)
+        texdec_clear_rect(e, 191u, 224u, 224u, 256u);
     if (s_xh_cells & 1)
         texdec_clear_rect(e, 173u, 76u, 256u, 133u);
     if (s_xh_cells & 2) {
@@ -2813,7 +2830,7 @@ static const TexDec *texdec_lookup_raw(const Texture *t)
             s_texdec_rechecks++;
             if (h == c->hash && c->texmod == s_texmod_ep) {
                 if (c->tm_pending && texdec_texmod_poll(c))      /* its picture came in: swap it in */
-                    texdec_crosshair_clear(c);
+                    texdec_crosshair_clear(c), texdec_sqm_paint(c);
                 c->gen = s_texdec_gen;
                 c->used = s_texdec_tick;
                 return c;
@@ -2979,6 +2996,7 @@ static const TexDec *texdec_lookup_raw(const Texture *t)
         if (!e->icon && tex_size_from_format(t->color) && !t->cube && !texdec_stain_hires(e, t))
             texdec_texmod_install(e);
         texdec_crosshair_clear(e);
+        texdec_sqm_paint(e);
         if (e->icon && texdec_texmod_get()) {              /* the user's button sheets: made sharp, not at 32 px */
             uint32_t hw = 0, hh = 0;
             if (icon_swap_hires_size(e->icon, &hw, &hh) && texdec_relayout(e, hw, hh)) {
@@ -3258,19 +3276,77 @@ void nv2a_fog_mult_set(float v)
 static void fog_note(void)
 {
     static int on = -1, n;
-    static uint32_t le = ~0u, lm = ~0u;
-    static float l0 = 1e30f, l1 = 1e30f;
+    static uint32_t le = ~0u, lm = ~0u, lc = ~0u;
+    static float l0 = 1e30f;
     if (on < 0) {
         const char *e = getenv("RECOMP_FOG_LOG");
         on = e && *e == '1';
     }
-    if (!on || n >= 200)
+    if (!on || n >= 5000)
         return;
-    if (le == s_gpu.fog_enable && lm == s_gpu.fog_mode && l0 == s_gpu.fog_param[0] && l1 == s_gpu.fog_param[1])
+    /* the game sets 3 fog states per frame (scene, sky/other passes with colour 0, different slope); only the
+     * scene's own base param[0] and non-zero colour mark a real area change, so the slope is ignored here */
+    if (s_gpu.fog_color == 0)
         return;
-    le = s_gpu.fog_enable; lm = s_gpu.fog_mode; l0 = s_gpu.fog_param[0]; l1 = s_gpu.fog_param[1];
+    if (le == s_gpu.fog_enable && lm == s_gpu.fog_mode && l0 == s_gpu.fog_param[0] && lc == s_gpu.fog_color)
+        return;
+    le = s_gpu.fog_enable; lm = s_gpu.fog_mode; l0 = s_gpu.fog_param[0]; lc = s_gpu.fog_color;
     n++;
-    fprintf(stderr, "[FOG] enable %u mode 0x%X param %.6f %.6f color %08X\n", le, lm, l0, l1, s_gpu.fog_color);
+    fprintf(stderr, "[FOG] t=%lu enable %u mode 0x%X param %.6f %.6f color %08X\n", (unsigned long)GetTickCount(),
+            le, lm, l0, s_gpu.fog_param[1], lc);
+}
+
+/* Inside some rooms (the hangar of the airfield level) the game sets a linear fog whose range is under a unit
+ * (slope -8192 and beyond, start = end): taken as written, every vertex comes out fully fogged and the whole room is a flat
+ * gray (scene diagnostic 2026-12-10); outdoors the slope is about -0.009. Such a range is treated as fog off. */
+static int fog_degenerate(void)
+{
+    float p = s_gpu.fog_param[1];
+    int deg = (s_gpu.fog_mode == 0x2601 || s_gpu.fog_mode == 0x804) && (p < -100.0f || p > 100.0f);
+    static int last = -1;
+    if (deg != last) {
+        last = deg;
+        fprintf(stderr, "[FOG] degenerate range %s (slope %.1f, mode 0x%X)\n", deg ? "ignored: fog off" : "gone: fog back", (double)p, s_gpu.fog_mode);
+    }
+    return deg;
+}
+
+/* AMBIENT PROBE of the models (soldiers, weapon, hands, props): vertex constants c172..c181 hold the 10 vec3 of the ambient light
+ * (c172 = the flat term, the rest the directional terms) the game reads at the player's position. Inside the airfield hangar it is
+ * flat and weak (c172 about 0.43, c175 about 0.03) and the weapon, the ally and the bodies come out gray and dark, outdoors it is
+ * about 1.24 with a strong c175 (0.32): scene diagnostic 2026-12-10. The last outdoor probe is kept (flat term >= 0.9 and a
+ * directional term present) and a weak one is blended toward it, so a room is lit like the yard outside (full under 0.50,
+ * the game's own value from 0.80). */
+static void sh_room_fix(void)
+{
+    static float out[10][3];
+    static int have;
+    int i;
+    const float *c = nv2a_vsh_constant(172), *d = nv2a_vsh_constant(175);
+    float dc = c[0], w;
+
+    if (dc >= 0.9f && d[0] > 0.05f) {
+        for (i = 0; i < 10; i++) {
+            const float *s = nv2a_vsh_constant(172 + i);
+            out[i][0] = s[0]; out[i][1] = s[1]; out[i][2] = s[2];
+        }
+        have = 1;
+        return;
+    }
+    if (!have || dc <= 0.1f || dc >= 0.8f)
+        return;
+    w = (dc - 0.50f) / 0.30f;
+    w = w < 0.0f ? 0.0f : w;
+    w = w * w * (3.0f - 2.0f * w);
+    for (i = 0; i < 10; i++) {
+        float v[4];
+        const float *s = nv2a_vsh_constant(172 + i);
+        v[0] = out[i][0] + (s[0] - out[i][0]) * w;
+        v[1] = out[i][1] + (s[1] - out[i][1]) * w;
+        v[2] = out[i][2] + (s[2] - out[i][2]) * w;
+        v[3] = s[3];
+        nv2a_vsh_set_constant(172 + i, v);
+    }
 }
 
 /* The fixed-function fog unit, per vertex, from the program's oFog.x
@@ -3278,7 +3354,7 @@ static void fog_note(void)
 static float fog_factor(float d)
 {
     float f, px = s_gpu.fog_param[0], py = s_gpu.fog_param[1] / fog_mult();
-    if (!s_gpu.fog_enable)
+    if (!s_gpu.fog_enable || fog_degenerate())
         return 1.0f;
     switch (s_gpu.fog_mode) {
     case 0x800: case 0x802:                       /* EXP, EXP_ABS */
@@ -3610,13 +3686,14 @@ static uint32_t s_gv_n, s_gv_cap;
 /* When nonzero, s_gv is drawn through these indices (fast_assemble: every
  * distinct vertex sent once, three indices a triangle) rather than in
  * order. */
-static uint32_t *s_gi;
+static uint32_t *s_gi, *s_gi_own;  /* s_gi: the batch's list, its own buffer or one kept by the geometry memory (nv2a_geo.inc) */
 static uint32_t s_gi_n, s_gi_cap;
+static Nv2aGpuGeo *s_geo_card;     /* this batch comes from the geometry memory: its entry, for the card's copy (NULL = it does not) */
 /* The GPU runs this batch's vertex program (nv2a_gpu_draw_program): its
  * distinct vertices' inputs are in s_vin, nused float4s each, and s_gi
  * holds the triangles as indices into them. */
 static int s_gvs, s_gvs_check;
-static float (*s_vin)[4];
+static float (*s_vin)[4], (*s_vin_own)[4];   /* as s_gi: never written through when it is not s_vin_own */
 static uint32_t s_vin_cap, s_vin_nused, s_vin_n;
 static uint32_t s_vin_slot[16];
 static float s_xf_o[3];             /* (defined with the viewport, below) */
@@ -3869,6 +3946,93 @@ static void vsh_probe(void)
         fprintf(stderr, "[VSHPROBE] c[%u] %g %g %g %g\n", r, (double)cst[r][0], (double)cst[r][1], (double)cst[r][2], (double)cst[r][3]);
 }
 
+/* AIR STRIKE CAPTURE (2026-12-17, his tool): while an air strike is on (airstrike.c keeps g_texcap_until ahead of the clock) every texture any draw
+ * binds is counted, split into before / after the first bomb burst (g_texcap_blast_ms). A picture first seen AFTER the burst is saved as a PNG into
+ * explosion_capture\<n>\after_blast\ under its real mod name (the name to put in mods\textures), and when the window closes explosion_capture\<n>\report.txt
+ * lists every texture with its draw counts before / after. Executor thread only; costs nothing while no strike is running. */
+volatile unsigned g_texcap_until, g_texcap_blast_ms;
+extern int icon_swap_save_png(const char *path, const uint32_t *argb, uint32_t w, uint32_t h);
+#define TC_MAX 1024
+typedef struct { uint64_t name; uint32_t w, h, fmt, before, after, first_after_ms; int saved; } TcRow;
+static TcRow s_tc[TC_MAX];
+static int s_tc_n, s_tc_on, s_tc_run;
+static unsigned s_tc_t0;
+static void texcap_finish(void)
+{
+    char p[MAX_PATH];
+    FILE *f;
+    int i;
+    s_tc_on = 0;
+    snprintf(p, sizeof p, "explosion_capture\\%d\\report.txt", s_tc_run);
+    f = fopen(p, "w");
+    if (!f)
+        return;
+    fprintf(f, "AIR STRIKE TEXTURE CAPTURE %d\r\nname (for mods\\textures) | size | format | draws before the first burst | draws after it | saved as PNG in after_blast\\\r\n", s_tc_run);
+    fprintf(f, "Textures whose 'after' count is high and 'before' is 0 are the blast's own. 'before' > 0 means something else uses it too (the plane, the radio, the sky).\r\n\r\n");
+    for (i = 0; i < s_tc_n; i++) {
+        const TcRow *r = &s_tc[i];
+        if (!r->after)
+            continue;
+        fprintf(f, "%016llx_%ux%u_f%02x  before %u  after %u  first %u ms after the burst%s\r\n", (unsigned long long)r->name, r->w, r->h, r->fmt,
+                r->before, r->after, r->first_after_ms, r->saved ? "  [PNG]" : "");
+    }
+    fprintf(f, "\r\n-- seen only before the burst (not the blast) --\r\n");
+    for (i = 0; i < s_tc_n; i++)
+        if (!s_tc[i].after)
+            fprintf(f, "%016llx_%ux%u_f%02x  before %u\r\n", (unsigned long long)s_tc[i].name, s_tc[i].w, s_tc[i].h, s_tc[i].fmt, s_tc[i].before);
+    fclose(f);
+    fprintf(stderr, "[TEXCAP] capture %d written: %d textures\n", s_tc_run, s_tc_n);
+}
+static void texcap_hook(const Nv2aGpuState *st)
+{
+    unsigned now = GetTickCount(), until = g_texcap_until, blast = g_texcap_blast_ms;
+    int k, i;
+    if (!until || (int)(until - now) <= 0) {
+        if (s_tc_on)
+            texcap_finish();
+        return;
+    }
+    if (!s_tc_on) {                                    /* a strike began: a fresh capture */
+        s_tc_on = 1; s_tc_n = 0; s_tc_run++; s_tc_t0 = now;
+        memset(s_tc, 0, sizeof s_tc);
+        CreateDirectoryA("explosion_capture", NULL);
+        { char p[MAX_PATH]; snprintf(p, sizeof p, "explosion_capture\\%d", s_tc_run); CreateDirectoryA(p, NULL);
+          snprintf(p, sizeof p, "explosion_capture\\%d\\after_blast", s_tc_run); CreateDirectoryA(p, NULL); }
+    }
+    for (k = 0; k < 4; k++) {
+        const TexDec *e;
+        uint64_t name;
+        TcRow *r = NULL;
+        if (!st->tex[k].valid || st->tex[k].slot >= TEXDEC_SLOTS)
+            continue;
+        e = &s_texdec_tab[st->tex[k].slot];
+        name = e->phash ? e->phash : e->hash;
+        if (!name)
+            continue;
+        for (i = 0; i < s_tc_n; i++)
+            if (s_tc[i].name == name && s_tc[i].w == e->width && s_tc[i].h == e->height) { r = &s_tc[i]; break; }
+        if (!r) {
+            if (s_tc_n >= TC_MAX)
+                continue;
+            r = &s_tc[s_tc_n++];
+            r->name = name; r->w = e->width; r->h = e->height; r->fmt = e->color;
+        }
+        if (!blast) {
+            r->before++;
+            continue;
+        }
+        if (!r->after++)
+            r->first_after_ms = now - blast;
+        if (!r->saved && !r->before && e->argb) {         /* new since the burst: keep its picture */
+            char p[MAX_PATH];
+            snprintf(p, sizeof p, "explosion_capture\\%d\\after_blast\\%016llx_%ux%u_f%02x.png", s_tc_run, (unsigned long long)name, e->width, e->height, e->color);
+            r->saved = icon_swap_save_png(p, e->argb, e->width, e->height) ? 1 : 0;
+            if (!r->saved)
+                r->saved = -1;
+        }
+    }
+}
+
 /* RECOMP_HUDPROBE=1 (ultrawide research): one [HUDPROBE] line per distinct (vertex program, texture, depth / blend state, attribute 0
  * shape) of the GPU-vertex-program batches while a wide gameplay picture is on: which programs draw the HUD, and what screen
  * range their input positions span (screen pixels 0..640 x 0..480 for a pre-transformed HUD vertex). Capped at 600 lines. */
@@ -3933,17 +4097,24 @@ static void hud_probe(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
  * In a wide gameplay picture their x is pulled toward the centre by (16:9) / aspect, so the HUD keeps the 16:9 shape (and the game's own
  * anamorphic look) instead of stretching across the whole width. The shader leaves vertices on the picture's edges, so full-screen
  * quads (fades, tints) still cover everything. 0 = not a HUD batch / no wide picture. */
-static float hud_batch_k(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, float *shift)
+/* CO-OP split HUD (g_nv_coop_hud from the stream markers): the same batches are also squeezed to half size, x around the centre with
+ * the edge anchoring below and y into the player's half (*ys, *yo for the shader's hud.y / hud.z), so each player's HUD sits in his
+ * own half with the game's proportions. */
+static float hud_batch_k(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, float *shift, float *ys, float *yo)
 {
     uint64_t h = 0xCBF29CE484222325ull;
     uint32_t j, ph;
     float k;
+    int coop = g_nv_coop_hud;
     *shift = 0.0f;
+    *ys = *yo = 0.0f;
     if ((pg->nins != 9 && pg->nins != 3) || !pg->prog || !s_vin_n)
         return 0.0f;
     k = recomp_wide_hud_k();
-    if (k <= 0.0f)
+    if (k <= 0.0f && !coop)
         return 0.0f;
+    if (k <= 0.0f)
+        k = 1.0f;
     if (s_gpu.clip_w / (s_gpu.aa_sx > 1.0f ? s_gpu.aa_sx : 1.0f) != 640.0f
         || s_gpu.clip_h / (s_gpu.aa_sy > 1.0f ? s_gpu.aa_sy : 1.0f) != 480.0f)
         return 0.0f;
@@ -3960,6 +4131,22 @@ static float hud_batch_k(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, float
         }
     } else if (ph != 0xb4ff95b4u) {
         return 0.0f;
+    }
+    if (coop) {
+        k *= 0.5f;
+        *ys = 0.5f;
+        *yo = coop == 2 ? 0.5f : 0.0f;
+        /* P2's native reticle already includes the lower viewport origin.
+         * Remove its 120 logical pixels before the second half-height transform.
+         * Work per vertex because the sheet also carries unrelated HUD icons. */
+        if (coop == 2 && st->tex[0].valid && st->tex[0].slot < TEXDEC_SLOTS &&
+            s_texdec_tab[st->tex[0].slot].hash == XH_SHEET_HASH) {
+            for (j = 0; j < s_vin_n; ++j) {
+                float *xy = s_vin[(size_t)j * s_vin_nused + s_vin_slot[0]];
+                if (fabsf(xy[0]-320.f) < 80.f && fabsf(xy[1]-360.f) < 80.f)
+                    xy[1] -= 120.f;
+            }
+        }
     }
     {   /* the whole batch moves as one piece (text and icons keep their own proportions): to the left edge, the right edge, or stays
          * in the middle, by where the batch's centre is */
@@ -3996,7 +4183,7 @@ void nv2a_gpu_weapon_frame_end(void)
     uint32_t begun = g_wpn_marks - prev_marks;
     int blink;
     prev_marks = g_wpn_marks;
-    if (nv2a_gpu_weapon_level() <= 0) {
+    if (!nv2a_gpu_weapon_active()) {
         wf_in = wf_cand = wf_el = wf_bad = wf_calls = wf_out_cand = 0;
         prev_el = prev_cand = 0;
         return;
@@ -4029,7 +4216,45 @@ void nv2a_gpu_weapon_frame_end(void)
     (void)tot_blinks;
 }
 
-static int wpn_batch(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
+/* The bracket holds the gun AND the player's arms, drawn by the same skinned program: the only per-draw label is the stage-0 texture
+ * hash (a4b8... hands, 6b01... arm / sleeve). They switch OFF the weapon light and reflection; blood, dust and rain stay on both.
+ * RECOMP_WPN_HAND_HASHES=hex,hex adds more without a rebuild. */
+static int wpn_is_hand(uint64_t th)
+{
+    static uint64_t extra[8];
+    static int n = -1;
+    int i;
+    if (th == 0xa4b822166fde094fULL || th == 0x6b010f1728d99aa8ULL)
+        return 1;
+    if (n < 0) {
+        const char *e = getenv("RECOMP_WPN_HAND_HASHES");
+        char buf[256], *p, *end;
+        size_t k = 0;
+        n = 0;
+        if (e) {
+            while (*e && k < sizeof(buf) - 1) {
+                buf[k++] = (*e == ',' || *e == ' ' || *e == '\t') ? ' ' : *e;
+                e++;
+            }
+            buf[k] = 0;
+            p = buf;
+            while (*p && n < 8) {
+                while (*p == ' ') p++;
+                if (!*p) break;
+                extra[n] = strtoull(p, &end, 16);
+                if (end == p) break;
+                n++;
+                p = end;
+            }
+        }
+    }
+    for (i = 0; i < n; i++)
+        if (extra[i] == th)
+            return 1;
+    return 0;
+}
+
+static int wpn_batch(const Nv2aGpuState *st, Nv2aGpuProgram *pg)
 {
     static int log_on = -1;
     static uint32_t n_in, n_el, n_out, n_marks_seen, lines;
@@ -4043,14 +4268,19 @@ static int wpn_batch(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
     /* The bracket holds more than the gun (the first log showed HUD sprites, billboards and a full-screen render-target copy inside
      * it, the weapon's own draws are blended with the blend on): so the weapon is the skinned mesh program (34 instructions,
      * attributes 0x1F, the same one soldiers use) that writes depth. */
-    el = g_nv_wpn_pass && nv2a_gpu_weapon_level() > 0 && pg->nins == 34 && s_u_used == 0x1Fu && st->rs.depth_test_enable
+    el = g_nv_wpn_pass && nv2a_gpu_weapon_active() && pg->nins == 34 && s_u_used == 0x1Fu && st->rs.depth_test_enable
          && st->rs.depth_write && st->tex[0].valid && !st->tex[0].from_surface && pg->hud_k <= 0.0f;
-    if (nv2a_gpu_weapon_level() > 0) {
+    pg->hand = el && st->tex[0].slot < TEXDEC_SLOTS && wpn_is_hand(s_texdec_tab[st->tex[0].slot].hash);
+    /* The same skinned program outside the weapon pass is the soldiers (and the dead, the first-person body): wet ones get the lean rain variant.
+     * Only while it is wet and the setting is on (nv2a_gpu_chrain_on), so a dry level never touches these draws. */
+    pg->chrain = nv2a_gpu_chrain_on() && !g_nv_wpn_pass && pg->nins == 34 && s_u_used == 0x1Fu && st->rs.depth_test_enable
+                 && st->rs.depth_write && st->tex[0].valid && !st->tex[0].from_surface && pg->hud_k <= 0.0f;
+    if (nv2a_gpu_weapon_active()) {
         wf_calls++;
         if (!g_nv_wpn_pass && pg->nins == 34 && s_u_used == 0x1Fu && st->rs.depth_write)
             wf_out_cand++;
     }
-    if (g_nv_wpn_pass && nv2a_gpu_weapon_level() > 0) {         /* per-frame counts for the blink detector (nv2a_gpu_weapon_frame_end) */
+    if (g_nv_wpn_pass && nv2a_gpu_weapon_active()) {         /* per-frame counts for the blink detector (nv2a_gpu_weapon_frame_end) */
         wf_in++;
         if (pg->nins == 34 && s_u_used == 0x1Fu) {
             wf_cand++;
@@ -4102,6 +4332,1581 @@ static int wpn_batch(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
     return el;
 }
 
+/* HEAL HAND (2026-12-02, heal_anim.c): while a heal plays, the player's LEFT arm is moved by rewriting its bone matrices.
+ * The first-person arms are the game's own skinned meshes (34-op program, attributes 0x1F): the bone matrix of bone i is the three constant rows
+ * i*4 .. i*4+2 (bind pose -> object), c[164..167] is K = object -> clip. A bone matrix M becomes X * M, X a rigid motion of the object space built
+ * from a camera frame that K itself gives (rows 0, 1, 3 = right, up, forward), so nothing is guessed about the arms' own axes.
+ * In camera metres (x right, y up, z forward): c0 = A^T c (A = g_heal_erel, undoes the gun-lowering rotation the weapon pass added),
+ * c' = R (c0 - p) + p + d, p = the left hand's centre when the heal started, R / d from the choreography (mods\recomp\heal\morphine_hand.txt).
+ * Nothing at all happens while no heal plays. Log lines [HEALHAND]. */
+volatile float g_heal_erel[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+volatile float g_wpn_E[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };   /* recomp_manual gun_sway_view: the weapon pass's extra camera turn (E) this frame */
+volatile float g_tp_view[4][17];        /* recomp_manual third_view: the third-person camera matrix it wrote (16) + the game's FOV (deg), a ring of 4 */
+volatile long g_tp_seq;                 /* ... the newest slot is g_tp_view[g_tp_seq & 3] */
+static struct {
+    volatile int active;
+    float d[3], align, tgt[3], roll;                    /* the choreography now: offset of the hand (m), how far the syringe is turned to tgt (0..1), tgt = wanted syringe direction (camera axes), roll = the palm turned to the right (degrees, at full align) */
+    float pn0[3];                                       /* the palm's normal (the side the fingers curl to) in the camera at the start */
+    float f0[3], ftgt[3];                               /* the forearm's direction (hand -> elbow = bind +x) in the camera at the start, and where it should point at full align (0 = not used) */
+    int have_f0, pn_logged;
+    int syr_on, syr_drawn, syr_why;
+    float roll_sign;
+    float syr[4];                                      /* the syringe: offset from the palm in the hand's bind pose (m) x3, size factor */
+    float n0[3];                                        /* the syringe's axis (bind +z) in the camera at the start, the lowering undone */
+    int have_n0, palm_row;
+    float palm_bind[3];
+    Nv2aGpuTexture donor;                               /* the sleeve's texture: the syringe is painted with two plain texels of it */
+    int have_donor, uvs_ok;
+    float uv_a[2], uv_b[2];
+    int side_known, side, have_p;                       /* side = the sign of the bind-pose x of the LEFT arm's vertices */
+    float p[3];
+    float hc[2][3];
+    int hseen[2];
+    float org[3], cur[3], raw[3];                       /* the left hand's centre: as the game draws it (undone lowering), as it is drawn now, and with no undo at all */
+    int have_cur;
+    uint32_t nlog, edits;
+    int bad;
+    int emode, elocked, clamp_logged;                   /* the lowering undo: 1 = A^T c (as published), 2 = A c, 3 = none; picked by the data once the gun is lowered */
+    int tm_ok, tm_miss;                                 /* mods\recomp\heal\hand_pose.txt loaded; bones of this draw that the template does not have */
+    int syr_pending;
+    int bd_on, bd_pending, bd_why, bd_drawn;           /* the bandage prop: on, to be drawn after this batch, diagnostics */
+    float bd_prog;                                     /* how much of the strip is wound round the forearm (0..1) */
+    int rh_on, have_pr, have_roll, rh_logged;           /* the RIGHT hand follows the roll (bandage): on, its start centre known, the roll's camera position known */
+    float rh_off[3], rh_ang[3];                        /* where the right hand's centre sits relative to the roll's centre (camera axes, m) and its turn (yaw, pitch, roll in degrees) */
+    float pr[3], roll_cam[3];                          /* the right hand's centre at the start (lowering undone), the roll's centre in the camera now */
+    uint32_t argb_a, argb_b;                          /* the two texels that paint the syringe */
+    int dumped, ncap;                                 /* this heal's pose written; bones captured so far */
+    int radio, rad_pending, rad_antenna, have_radio, rad_why, rad_drawn;   /* the radio call (nv2a_radio.inc): the same hand, another pose file */
+    float rad_press, rad_R[9];                         /* the thumb on the button (0..1), the hand's turn about the pose's pivot */
+    float syr_rot[3];                                  /* the syringe's own turn in the palm's bind axes (degrees about x, y, z), set by nv2a_heal_syr_rot */
+} s_hh;
+
+/* HAND POSE TEMPLATE: the game's grip changes the hand's shape with every weapon (fist, flat hand, bent wrist). While the hand is off screen at the start of
+ * the animation it is swapped for one fixed pose, recorded here from a real heal: every left bone of the three batches in camera metres (the lowering undone),
+ * keyed by (vertex count, bone row). The same file gives the pivot and the axes (needle = bind +z, forearm = bind +x, palm normal = bind -y) of that pose. */
+#define HH_TM_MAX 200
+typedef struct { uint32_t nv; int row; float m[12]; } HhBone;      /* m = 3x4, camera = M * (bind, 1) */
+static HhBone s_tm[HH_TM_MAX], s_cap[HH_TM_MAX];
+static int s_tm_n;
+static float s_tm_p[3], s_tm_n0[3], s_tm_f0[3], s_tm_pn0[3];       /* n0 here is bind +z (not flipped by the syringe's sign) */
+static float s_tm_radio[12];                                        /* radio pose file only: the radio's origin and axes in camera metres */
+static HhBone s_tm_pr[24];                                          /* radio pose file only: the bones that move when the thumb presses */
+static int s_tm_npr;
+
+static void hh_mods_path(char *out, size_t cap, const char *name)
+{
+    const char *d = getenv("RECOMP_MODS_DIR");
+    snprintf(out, cap, "%s\\recomp\\heal\\%s", d && d[0] ? d : "mods", name);
+}
+
+static void hh_tmpl_load(void)
+{
+    char path[512], line[512];
+    FILE *f;
+    s_hh.tm_ok = 0;
+    s_tm_n = 0;
+    s_tm_npr = 0;
+    s_hh.have_radio = 0;
+    hh_mods_path(path, sizeof path, "hand_pose.txt");
+    f = NULL;
+    if (s_hh.radio) {
+        const char *d = getenv("RECOMP_MODS_DIR");
+        snprintf(path, sizeof path, "%s\\recomp\\radio\\radio_hand.txt", d && d[0] ? d : "mods");
+    }
+    else {
+        /* each heal has its own hand (tools\heal\preview writes them); without it the shared hand_pose.txt is used */
+        hh_mods_path(path, sizeof path, s_hh.syr_on ? "morphine_pose.txt" : "bandage_pose.txt");
+        f = fopen(path, "r");
+        if (!f)
+            hh_mods_path(path, sizeof path, "hand_pose.txt");
+    }
+    if (!f)
+        f = fopen(path, "r");
+    if (!f)
+        return;
+    {
+        int got = 0;
+        while (fgets(line, sizeof line, f)) {
+            unsigned nv;
+            int row;
+            float v[12];
+            if (!strncmp(line, "PIVOT", 5) && sscanf(line + 5, "%f %f %f", &s_tm_p[0], &s_tm_p[1], &s_tm_p[2]) == 3)
+                got |= 1;
+            else if (!strncmp(line, "NEEDLE", 6) && sscanf(line + 6, "%f %f %f", &s_tm_n0[0], &s_tm_n0[1], &s_tm_n0[2]) == 3)
+                got |= 2;
+            else if (!strncmp(line, "FOREARM", 7) && sscanf(line + 7, "%f %f %f", &s_tm_f0[0], &s_tm_f0[1], &s_tm_f0[2]) == 3)
+                got |= 4;
+            else if (!strncmp(line, "PALMN", 5) && sscanf(line + 5, "%f %f %f", &s_tm_pn0[0], &s_tm_pn0[1], &s_tm_pn0[2]) == 3)
+                got |= 8;
+            else if (!strncmp(line, "RADIO", 5) && sscanf(line + 5, "%f %f %f %f %f %f %f %f %f %f %f %f", &s_tm_radio[0], &s_tm_radio[1], &s_tm_radio[2], &s_tm_radio[3], &s_tm_radio[4],
+                     &s_tm_radio[5], &s_tm_radio[6], &s_tm_radio[7], &s_tm_radio[8], &s_tm_radio[9], &s_tm_radio[10], &s_tm_radio[11]) == 12)
+                s_hh.have_radio = 1;
+            else if (!strncmp(line, "P ", 2) && s_tm_npr < 24 &&
+                     sscanf(line + 1, "%u %d %f %f %f %f %f %f %f %f %f %f %f %f", &nv, &row, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11]) == 14) {
+                s_tm_pr[s_tm_npr].nv = nv;
+                s_tm_pr[s_tm_npr].row = row;
+                memcpy(s_tm_pr[s_tm_npr].m, v, sizeof v);
+                s_tm_npr++;
+            }
+            else if (line[0] == 'B' && s_tm_n < HH_TM_MAX &&
+                     sscanf(line + 1, "%u %d %f %f %f %f %f %f %f %f %f %f %f %f", &nv, &row, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11]) == 14) {
+                s_tm[s_tm_n].nv = nv;
+                s_tm[s_tm_n].row = row;
+                memcpy(s_tm[s_tm_n].m, v, sizeof v);
+                s_tm_n++;
+            }
+        }
+        fclose(f);
+        s_hh.tm_ok = got == 15 && s_tm_n > 20;
+        fprintf(stderr, "[HEALHAND] hand pose template %s: %d bones%s\n", path, s_tm_n, s_hh.tm_ok ? "" : " (incomplete, not used)");
+    }
+}
+
+static void hh_tmpl_write(const char *name, int stamp, const float p[3], const float n0[3], const float f0[3], const float pn0[3], int side)
+{
+    char path[512], nm[128];
+    FILE *f;
+    int i;
+    if (stamp)
+        snprintf(nm, sizeof nm, "pose_dump_%u.txt", (unsigned)time(NULL));
+    else
+        snprintf(nm, sizeof nm, "%s", name);
+    hh_mods_path(path, sizeof path, nm);
+    f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "[HEALHAND] cannot write %s\n", path);
+        return;
+    }
+    fprintf(f, "# heal hand pose: every left bone in camera metres (lowering undone). B <vertices> <bone row> <3x4: camera = M * (bind, 1)>\n");
+    fprintf(f, "SIDE %d\nPIVOT %.5f %.5f %.5f\nNEEDLE %.5f %.5f %.5f\nFOREARM %.5f %.5f %.5f\nPALMN %.5f %.5f %.5f\n", side, (double)p[0], (double)p[1], (double)p[2], (double)n0[0],
+            (double)n0[1], (double)n0[2], (double)f0[0], (double)f0[1], (double)f0[2], (double)pn0[0], (double)pn0[1], (double)pn0[2]);
+    for (i = 0; i < s_hh.ncap; i++) {
+        int k;
+        fprintf(f, "B %u %d", (unsigned)s_cap[i].nv, s_cap[i].row);
+        for (k = 0; k < 12; k++)
+            fprintf(f, " %.6f", (double)s_cap[i].m[k]);
+        fputc('\n', f);
+    }
+    fclose(f);
+    fprintf(stderr, "[HEALHAND] wrote %s (%d bones)\n", path, s_hh.ncap);
+}
+
+void nv2a_heal_hand_set(int active, const float d[3], float align, const float tgt[3], int syr_on, const float syr[4], float roll)
+{
+    if (active && !s_hh.active) {
+        s_hh.side_known = s_hh.have_p = s_hh.hseen[0] = s_hh.hseen[1] = s_hh.have_cur = s_hh.bad = 0;
+        s_hh.have_n0 = s_hh.have_donor = s_hh.uvs_ok = s_hh.syr_drawn = s_hh.syr_why = 0;
+        s_hh.have_f0 = s_hh.pn_logged = 0;
+        s_hh.dumped = s_hh.ncap = s_hh.tm_miss = 0;
+        s_hh.syr_on = syr_on;                           /* the template file depends on the kind of heal */
+        hh_tmpl_load();
+        s_hh.roll_sign = 0.0f;
+        s_hh.nlog = 0;
+        s_hh.edits = 0;
+        s_hh.emode = 1;
+        s_hh.elocked = s_hh.clamp_logged = 0;
+        s_hh.bd_on = s_hh.bd_pending = s_hh.bd_why = s_hh.bd_drawn = 0;
+        s_hh.rh_on = s_hh.have_pr = s_hh.have_roll = s_hh.rh_logged = 0;
+        s_hh.rad_pending = s_hh.rad_why = s_hh.rad_drawn = 0;
+        if (s_hh.radio)
+            s_hh.dumped = 1;                            /* a radio call records no pose */
+    }
+    if (!active)
+        s_hh.bd_on = s_hh.rh_on = s_hh.radio = s_hh.rad_pending = 0;
+    if (d)
+        memcpy(s_hh.d, d, sizeof s_hh.d);
+    if (tgt)
+        memcpy(s_hh.tgt, tgt, sizeof s_hh.tgt);
+    if (syr)
+        memcpy(s_hh.syr, syr, sizeof s_hh.syr);
+    s_hh.align = align;
+    s_hh.roll = roll;
+    s_hh.syr_on = syr_on;
+    s_hh.active = active;
+}
+
+/* The syringe's free turn inside the palm: degrees about the palm's bind x, y, z (applied about the syringe's centre, z last). Zero = as before. */
+void nv2a_heal_syr_rot(const float r[3])
+{
+    int i;
+    for (i = 0; i < 3; i++)
+        s_hh.syr_rot[i] = r ? r[i] : 0.0f;
+}
+
+/* Radio call: call before nv2a_heal_hand_set, every poll. press = the thumb on the button (0..1), R = the hand's turn about the recorded pivot (camera axes, row major),
+ * antenna = the long one. The pose and the radio's place come from mods\recomp\radio\radio_hand.txt (tools\radio), read again at every call. */
+void nv2a_heal_radio_set(float press, const float R[9], int antenna)
+{
+    s_hh.rad_press = press < 0.0f ? 0.0f : press > 1.0f ? 1.0f : press;
+    memcpy(s_hh.rad_R, R, sizeof s_hh.rad_R);
+    s_hh.rad_antenna = antenna;
+    s_hh.radio = 1;
+}
+
+/* The bandage prop (a gauze strip wound round the left forearm + the roll): prog 0..1 = how much is wound; called after nv2a_heal_hand_set, every poll, while a bandage plays. */
+void nv2a_heal_bandage_set(float prog)
+{
+    s_hh.bd_prog = prog < 0.0f ? 0.0f : prog > 1.0f ? 1.0f : prog;
+    s_hh.bd_on = 1;
+}
+
+/* The right hand takes the roll (bandage only): its centre goes to the roll's centre + off (camera axes, m), turned by ang (yaw about up, pitch about right, roll
+ * about forward; degrees) from the way it holds the gun; how far it has come is the choreography's align. on = 0 leaves the right arm to the game. */
+void nv2a_heal_rhand_set(int on, const float off[3], const float ang[3])
+{
+    if (off)
+        memcpy(s_hh.rh_off, off, sizeof s_hh.rh_off);
+    if (ang)
+        memcpy(s_hh.rh_ang, ang, sizeof s_hh.rh_ang);
+    s_hh.rh_on = on;
+}
+
+/* Where the forearm should point at full align (camera axes, from the hand towards the elbow); a zero vector = the game's own roll about the needle. */
+void nv2a_heal_hand_elbow(const float f[3])
+{
+    if (f)
+        memcpy(s_hh.ftgt, f, sizeof s_hh.ftgt);
+}
+
+/* Where the left hand's centre is now: org = as the game draws it, cur = with the animation (camera metres); returns 0 until known. */
+int nv2a_heal_hand_probe(float org[3], float cur[3], float raw[3], uint32_t *edits)
+{
+    memcpy(org, s_hh.org, sizeof s_hh.org);
+    memcpy(cur, s_hh.cur, sizeof s_hh.cur);
+    memcpy(raw, s_hh.raw, sizeof s_hh.raw);
+    *edits = s_hh.edits;
+    return s_hh.have_cur;
+}
+
+#define HH_LOG(...) do { if (s_hh.nlog < 160u) { s_hh.nlog++; fprintf(stderr, "[HEALHAND] " __VA_ARGS__); } } while (0)
+
+/* The rotation (row-major 3x3, column vectors) that turns the unit vector a towards b by the fraction f of the whole turn. */
+static void hh_rot_between(const float a[3], const float b[3], float f, float R[9])
+{
+    float ax[3] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+    float sn = sqrtf(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]), cs = a[0] * b[0] + a[1] * b[1] + a[2] * b[2], th, c1, s1, x, y, z;
+    int i;
+    for (i = 0; i < 9; i++)
+        R[i] = (i % 4 == 0) ? 1.0f : 0.0f;
+    if (f <= 0.0f)
+        return;
+    if (sn < 1e-5f) {
+        if (cs > 0.0f)
+            return;
+        ax[0] = fabsf(a[0]) < 0.9f ? 1.0f : 0.0f;       /* opposite: any axis across a */
+        ax[1] = ax[0] > 0.5f ? 0.0f : 1.0f;
+        ax[2] = 0.0f;
+        {
+            float d = ax[0] * a[0] + ax[1] * a[1] + ax[2] * a[2];
+            float px = ax[0] - d * a[0], py = ax[1] - d * a[1], pz = ax[2] - d * a[2], l = sqrtf(px * px + py * py + pz * pz);
+            if (!(l > 1e-6f))
+                return;
+            ax[0] = px / l; ax[1] = py / l; ax[2] = pz / l;
+        }
+        sn = 1.0f;
+    } else {
+        ax[0] /= sn; ax[1] /= sn; ax[2] /= sn;
+    }
+    th = atan2f(sn, cs) * f;
+    c1 = 1.0f - cosf(th);
+    s1 = sinf(th);
+    x = ax[0]; y = ax[1]; z = ax[2];
+    R[0] = 1.0f - c1 * (y * y + z * z);  R[1] = c1 * x * y - s1 * z;  R[2] = c1 * x * z + s1 * y;
+    R[3] = c1 * x * y + s1 * z;  R[4] = 1.0f - c1 * (x * x + z * z);  R[5] = c1 * y * z - s1 * x;
+    R[6] = c1 * x * z - s1 * y;  R[7] = c1 * y * z + s1 * x;  R[8] = 1.0f - c1 * (x * x + y * y);
+}
+
+/* The rotation by ang (radians) about the unit axis ax, as R (row-major, column vectors); out = Ra * in. */
+static void hh_rot_axis(const float ax[3], float ang, float R[9])
+{
+    float c1 = 1.0f - cosf(ang), s1 = sinf(ang), x = ax[0], y = ax[1], z = ax[2];
+    R[0] = 1.0f - c1 * (y * y + z * z);  R[1] = c1 * x * y - s1 * z;  R[2] = c1 * x * z + s1 * y;
+    R[3] = c1 * x * y + s1 * z;  R[4] = 1.0f - c1 * (x * x + z * z);  R[5] = c1 * y * z - s1 * x;
+    R[6] = c1 * x * z - s1 * y;  R[7] = c1 * y * z + s1 * x;  R[8] = 1.0f - c1 * (x * x + y * y);
+}
+
+/* Two plain texels of the sleeve's texture for the syringe: a mid-dark unsaturated one (the tube) and the brightest unsaturated one (needle, cap). */
+static void hh_pick_uv(const Nv2aGpuState *st)
+{
+    const TexDec *td = &s_texdec_tab[st->tex[0].slot];
+    uint32_t w = td->lv_w[0], h = td->lv_h[0], j, nuse = s_vin_nused;
+    float ba = 1e9f, bb = -1e9f;
+    if (!td->argb || !w || !h || s_hh.uvs_ok)
+        return;
+    s_hh.uv_a[0] = s_hh.uv_a[1] = s_hh.uv_b[0] = s_hh.uv_b[1] = 0.5f;
+    for (j = 0; j < s_vin_n; j++) {
+        const float *uv = s_vin[(size_t)j * nuse + s_vin_slot[1]];
+        float fu = uv[0] - floorf(uv[0]), fv = uv[1] - floorf(uv[1]), lum, sat, sa, sb;
+        uint32_t x = (uint32_t)(fu * (float)w), y = (uint32_t)(fv * (float)h), px;
+        int r, g, b, mx, mn;
+        if (x >= w) x = w - 1;
+        if (y >= h) y = h - 1;
+        px = td->argb[(size_t)y * w + x];
+        if ((px >> 24) < 250u)
+            continue;                                   /* a see-through texel would paint nothing */
+        r = (int)((px >> 16) & 255u); g = (int)((px >> 8) & 255u); b = (int)(px & 255u);
+        mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        lum = (float)(r * 30 + g * 59 + b * 11) / 100.0f;
+        sat = (float)(mx - mn) / 255.0f;
+        sa = fabsf(lum - 105.0f) + sat * 600.0f;
+        sb = lum - sat * 600.0f;
+        /* the fraction of the coordinate only (the draw's own coordinates can lie outside 0..1, and the sampler may clamp instead of wrap) */
+        if (sa < ba) { ba = sa; s_hh.uv_a[0] = (fu * (float)w + 0.5f) / (float)w; s_hh.uv_a[1] = (fv * (float)h + 0.5f) / (float)h; s_hh.argb_a = px; }
+        if (sb > bb) { bb = sb; s_hh.uv_b[0] = (fu * (float)w + 0.5f) / (float)w; s_hh.uv_b[1] = (fv * (float)h + 0.5f) / (float)h; s_hh.argb_b = px; }
+    }
+    s_hh.uvs_ok = 1;
+    HH_LOG("SYRINGE paint: tube texel uv %.3f %.3f argb %08X, needle texel uv %.3f %.3f argb %08X (donor texture %ux%u)\n", (double)s_hh.uv_a[0], (double)s_hh.uv_a[1],
+           (unsigned)s_hh.argb_a, (double)s_hh.uv_b[0], (double)s_hh.uv_b[1], (unsigned)s_hh.argb_b, w, h);
+}
+
+/* The syringe: four pieces along the bind pose's z axis (tube, cap, collar, needle), double sided, drawn with the palm bone's matrix.
+ * Built once (the arrays stay put while a heal plays). */
+#define HH_SYR_MAXV 256
+#define HH_SYR_MAXI 2400
+static float s_syr_vin[HH_SYR_MAXV * 8][4];
+static uint32_t s_syr_gi[HH_SYR_MAXI];
+static uint32_t s_syr_nv, s_syr_ni, s_syr_nuse;
+static float s_syr_key[11];
+static float s_syr_R[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };               /* the syringe's turn in the palm's bind axes: R = Rz * Ry * Rx (hh_syr_build) */
+
+static void hh_syr_turn(const float a[3], float o[3])
+{
+    o[0] = s_syr_R[0] * a[0] + s_syr_R[1] * a[1] + s_syr_R[2] * a[2];
+    o[1] = s_syr_R[3] * a[0] + s_syr_R[4] * a[1] + s_syr_R[5] * a[2];
+    o[2] = s_syr_R[6] * a[0] + s_syr_R[7] * a[1] + s_syr_R[8] * a[2];
+}
+
+static void hh_syr_add(uint32_t nuse, const uint32_t slot[16], const float c[3], float k, float z0, float z1, float r0, float r1, const float uv[2], float bone, int caps)
+{
+    enum { SEG = 10 };
+    uint32_t base = s_syr_nv, i, side;
+    for (side = 0; side < 2; side++) {                  /* ring at z0, ring at z1 */
+        float z = side ? z1 : z0, r = side ? r1 : r0;
+        for (i = 0; i < SEG; i++) {
+            float an = (float)i * 6.2831853f / (float)SEG, cx = cosf(an), cy = sinf(an);
+            float (*v)[4] = &s_syr_vin[(size_t)(base + side * SEG + i) * nuse];
+            uint32_t q;
+            for (q = 0; q < nuse; q++)
+                v[q][0] = v[q][1] = v[q][2] = 0.0f, v[q][3] = 1.0f;
+            float lp[3] = { cx * r * k, cy * r * k, z * k }, ln[3] = { cx, cy, 0.0f }, tp[3], tn[3];
+            hh_syr_turn(lp, tp);
+            hh_syr_turn(ln, tn);
+            v[slot[0]][0] = c[0] + tp[0]; v[slot[0]][1] = c[1] + tp[1]; v[slot[0]][2] = c[2] + tp[2];
+            v[slot[1]][0] = uv[0]; v[slot[1]][1] = uv[1];
+            v[slot[2]][0] = v[slot[2]][1] = v[slot[2]][2] = 0.498f;
+            v[slot[3]][0] = tn[0]; v[slot[3]][1] = tn[1]; v[slot[3]][2] = tn[2];
+            v[slot[4]][0] = bone; v[slot[4]][1] = 0.0f; v[slot[4]][2] = 0.0f;
+        }
+    }
+    for (i = 0; i < SEG; i++) {
+        uint32_t a = base + i, b = base + (i + 1) % SEG, c2 = base + SEG + i, d = base + SEG + (i + 1) % SEG;
+        uint32_t t[6] = { a, b, c2, b, d, c2 };
+        uint32_t m;
+        for (m = 0; m < 6; m++)
+            s_syr_gi[s_syr_ni++] = t[m];
+        for (m = 6; m-- > 0;)
+            s_syr_gi[s_syr_ni++] = t[m];                /* the same triangles backwards */
+    }
+    s_syr_nv += 2 * SEG;
+    if (caps) {                                         /* flat ends: a centre vertex + the ring, normal along -z / +z */
+        for (side = 0; side < 2; side++) {
+            float z = side ? z1 : z0, r = side ? r1 : r0, nz = side ? 1.0f : -1.0f;
+            uint32_t cb = s_syr_nv;
+            for (i = 0; i <= SEG; i++) {
+                float an = (float)i * 6.2831853f / (float)SEG, cx = i == SEG ? 0.0f : cosf(an), cy = i == SEG ? 0.0f : sinf(an), rr = i == SEG ? 0.0f : r;
+                float (*v)[4] = &s_syr_vin[(size_t)(cb + i) * nuse];
+                uint32_t q;
+                for (q = 0; q < nuse; q++)
+                    v[q][0] = v[q][1] = v[q][2] = 0.0f, v[q][3] = 1.0f;
+                float lp[3] = { cx * rr * k, cy * rr * k, z * k }, ln[3] = { 0.0f, 0.0f, nz }, tp[3], tn[3];
+                hh_syr_turn(lp, tp);
+                hh_syr_turn(ln, tn);
+                v[slot[0]][0] = c[0] + tp[0]; v[slot[0]][1] = c[1] + tp[1]; v[slot[0]][2] = c[2] + tp[2];
+                v[slot[1]][0] = uv[0]; v[slot[1]][1] = uv[1];
+                v[slot[2]][0] = v[slot[2]][1] = v[slot[2]][2] = 0.498f;
+                v[slot[3]][0] = tn[0]; v[slot[3]][1] = tn[1]; v[slot[3]][2] = tn[2];
+                v[slot[4]][0] = bone;
+            }
+            for (i = 0; i < SEG; i++) {
+                uint32_t t[3] = { cb + SEG, cb + i, cb + (i + 1) % SEG }, m;
+                for (m = 0; m < 3; m++)
+                    s_syr_gi[s_syr_ni++] = t[m];
+                for (m = 3; m-- > 0;)
+                    s_syr_gi[s_syr_ni++] = t[m];
+            }
+            s_syr_nv += SEG + 1;
+        }
+    }
+}
+
+/* THE SYRINGE'S OWN PICTURE: mods\recomp\heal\syringe.png (tools\heal\make_syringe.py), a dirty side view. The mesh is a lathe along the syringe's axis and the
+ * picture is mapped like an orthographic side view: u = 0.5 + x / SYR_TEX_W, v = (SYR_TEX_Z1 - z) / SYR_TEX_H (x = distance from the axis, z along it,
+ * metres in the syringe's own axes, needle tip up). SYR_TEX_* and the profile below must match make_syringe.py. Without the file the old mesh painted
+ * with two texels of the sleeve texture is used. */
+#define HH_SYR_SLOT 1029u                       /* the GPU texture slot after the co-op body's (GPU_TEX_SLOTS is one larger) */
+#define SYR_TEX_W 0.024f
+#define SYR_TEX_Z0 -0.062f                      /* v = (z - Z0) / H: the needle tip (biggest z) is the bottom of the picture, on screen it points down */
+#define SYR_TEX_H 0.168f
+extern uint32_t *heal_syringe_load(uint32_t *w, uint32_t *h);
+static uint32_t *s_syr_px;
+static uint32_t s_syr_toff[12], s_syr_tw[12], s_syr_th[12], s_syr_tn;
+static int s_syr_tstate;                        /* 0 not tried, 1 ready, -1 no picture */
+
+static int hh_syr_tex_get(void)
+{
+    uint32_t w = 0, h = 0, *px, total = 0, l, x, y, i;
+    if (s_syr_tstate)
+        return s_syr_tstate > 0;
+    s_syr_tstate = -1;
+    px = heal_syringe_load(&w, &h);
+    if (px && (w < 16 || h < 16 || w > 1024 || h > 2048)) {
+        free(px);
+        px = NULL;
+    }
+    if (!px) {
+        HH_LOG("SYRINGE picture mods\\recomp\\heal\\syringe.png not found: the old mesh is used\n");
+        return 0;
+    }
+    for (i = 0; i < w * h; i++)
+        px[i] |= 0xFF000000u;
+    s_syr_tn = 0;
+    {
+        uint32_t cw = w, ch = h;
+        for (l = 0; l < 12; l++) {
+            s_syr_toff[l] = total; s_syr_tw[l] = cw; s_syr_th[l] = ch;
+            total += cw * ch;
+            s_syr_tn++;
+            if (cw == 1 && ch == 1)
+                break;
+            cw = cw > 1 ? cw / 2 : 1;
+            ch = ch > 1 ? ch / 2 : 1;
+        }
+    }
+    s_syr_px = (uint32_t *)malloc((size_t)total * 4);
+    if (!s_syr_px) {
+        free(px);
+        return 0;
+    }
+    memcpy(s_syr_px, px, (size_t)w * h * 4);
+    free(px);
+    for (l = 1; l < s_syr_tn; l++) {
+        const uint32_t *s = s_syr_px + s_syr_toff[l - 1];
+        uint32_t *d = s_syr_px + s_syr_toff[l], sw = s_syr_tw[l - 1], sh = s_syr_th[l - 1];
+        for (y = 0; y < s_syr_th[l]; y++)
+            for (x = 0; x < s_syr_tw[l]; x++) {
+                uint32_t x0 = x * 2 < sw ? x * 2 : sw - 1, x1 = x * 2 + 1 < sw ? x * 2 + 1 : sw - 1;
+                uint32_t y0 = y * 2 < sh ? y * 2 : sh - 1, y1 = y * 2 + 1 < sh ? y * 2 + 1 : sh - 1;
+                uint32_t p[4] = { s[y0 * sw + x0], s[y0 * sw + x1], s[y1 * sw + x0], s[y1 * sw + x1] }, ch2, o = 0xFF000000u;
+                for (ch2 = 0; ch2 < 24; ch2 += 8)
+                    o |= (((p[0] >> ch2 & 255u) + (p[1] >> ch2 & 255u) + (p[2] >> ch2 & 255u) + (p[3] >> ch2 & 255u) + 2u) / 4u) << ch2;
+                d[y * s_syr_tw[l] + x] = o;
+            }
+    }
+    s_syr_tstate = 1;
+    HH_LOG("SYRINGE picture mods\\recomp\\heal\\syringe.png: %ux%u, %u levels\n", s_syr_tw[0], s_syr_th[0], s_syr_tn);
+    return 1;
+}
+
+/* the profile of the morphine SYRETTE (the WWII aluminium tube with the needle), needle tip first: z along it, half width in x, half width in y (metres,
+ * the syrette's own axes). Equal z twice = a flat step. The crimped end is flat: wide in x, thin in y. Same numbers as PROF in make_syringe.py. */
+static const float s_syr_prof[][3] = {
+    { 0.098f, 0.0002f, 0.0002f },               /* needle tip */
+    { 0.050f, 0.0009f, 0.0009f },               /* needle base */
+    { 0.050f, 0.0042f, 0.0042f },               /* ferrule */
+    { 0.044f, 0.0046f, 0.0046f },
+    { 0.036f, 0.0040f, 0.0040f },               /* neck */
+    { 0.027f, 0.0078f, 0.0078f },               /* shoulder */
+    { 0.024f, 0.0080f, 0.0080f },               /* the tube with its label */
+    { -0.030f, 0.0086f, 0.0086f },
+    { -0.046f, 0.0105f, 0.0016f },              /* squeezed flat */
+    { -0.056f, 0.0105f, 0.0011f },              /* crimped end */
+};
+
+static void hh_syr_lathe(uint32_t nuse, const uint32_t slot[16], const float c[3], float k, float bone)
+{
+    enum { SEG = 12 };
+    const uint32_t nr = (uint32_t)(sizeof s_syr_prof / sizeof s_syr_prof[0]);
+    uint32_t i, j, m;
+    for (i = 0; i <= nr; i++) {                         /* the rings, then the centre of the bottom disc */
+        float z = s_syr_prof[i < nr ? i : nr - 1][0], rx = i < nr ? s_syr_prof[i][1] : 0.0f, ry = i < nr ? s_syr_prof[i][2] : 0.0f;
+        for (j = 0; j < (i < nr ? SEG : 1u); j++) {
+            float an = (float)j * 6.2831853f / (float)SEG, cx = i < nr ? cosf(an) : 0.0f, cy = i < nr ? sinf(an) : 0.0f;
+            float (*v)[4] = &s_syr_vin[(size_t)(s_syr_nv++) * nuse];
+            float nx = cx, ny = cy, nl;
+            uint32_t q;
+            for (q = 0; q < nuse; q++)
+                v[q][0] = v[q][1] = v[q][2] = 0.0f, v[q][3] = 1.0f;
+            if (i < nr && rx > 1e-5f && ry > 1e-5f) {   /* the normal of an ellipse */
+                nx = cx / rx; ny = cy / ry;
+                nl = sqrtf(nx * nx + ny * ny);
+                if (nl > 1e-6f) { nx /= nl; ny /= nl; }
+            }
+            float lp[3] = { cx * rx * k, cy * ry * k, z * k }, ln[3] = { nx, ny, i < nr ? 0.0f : -1.0f }, tp[3], tn[3];
+            hh_syr_turn(lp, tp);
+            hh_syr_turn(ln, tn);
+            v[slot[0]][0] = c[0] + tp[0]; v[slot[0]][1] = c[1] + tp[1]; v[slot[0]][2] = c[2] + tp[2];
+            v[slot[1]][0] = 0.5f + cx * rx / SYR_TEX_W; v[slot[1]][1] = (z - SYR_TEX_Z0) / SYR_TEX_H;
+            v[slot[2]][0] = v[slot[2]][1] = v[slot[2]][2] = 0.498f;
+            v[slot[3]][0] = tn[0]; v[slot[3]][1] = tn[1]; v[slot[3]][2] = tn[2];
+            v[slot[4]][0] = bone; v[slot[4]][1] = 0.0f; v[slot[4]][2] = 0.0f;
+        }
+    }
+    for (i = 0; i + 1 < nr; i++)
+        for (j = 0; j < SEG; j++) {
+            uint32_t a = i * SEG + j, b = i * SEG + (j + 1) % SEG, c2 = (i + 1) * SEG + j, d = (i + 1) * SEG + (j + 1) % SEG;
+            uint32_t t[6] = { a, b, c2, b, d, c2 };
+            for (m = 0; m < 6; m++)
+                s_syr_gi[s_syr_ni++] = t[m];
+            for (m = 6; m-- > 0;)
+                s_syr_gi[s_syr_ni++] = t[m];            /* the same triangles backwards */
+        }
+    for (j = 0; j < SEG; j++) {                         /* the bottom disc */
+        uint32_t t[3] = { nr * SEG, (nr - 1) * SEG + j, (nr - 1) * SEG + (j + 1) % SEG };
+        for (m = 0; m < 3; m++)
+            s_syr_gi[s_syr_ni++] = t[m];
+        for (m = 3; m-- > 0;)
+            s_syr_gi[s_syr_ni++] = t[m];
+    }
+}
+
+static int hh_syr_build(const Nv2aGpuProgram *pg, float bone)
+{
+    int own = hh_syr_tex_get();
+    float key[11] = { s_hh.palm_bind[0], s_hh.palm_bind[1], s_hh.palm_bind[2], s_hh.syr[0], s_hh.syr[1], s_hh.syr[2], s_hh.syr[3],
+                      bone + (own ? 5555.0f : 1000.0f * s_hh.uv_a[0] + 77.0f * s_hh.uv_b[1]), s_hh.syr_rot[0], s_hh.syr_rot[1], s_hh.syr_rot[2] };
+    uint32_t nuse = pg->nused, sl[16];
+    float c[3], k = fabsf(s_hh.syr[3]) > 0.1f ? s_hh.syr[3] : 1.0f;      /* a negative size = the syringe the other way round along the grip (needle towards bind -z) */
+    int i;
+    if (nuse < 5 || nuse > 8)
+        return 0;
+    for (i = 0; i < 16; i++)
+        sl[i] = pg->slot[i];
+    if (s_syr_nv && s_syr_nuse == nuse && !memcmp(key, s_syr_key, sizeof key))
+        return 1;
+    memcpy(s_syr_key, key, sizeof key);
+    s_syr_nuse = nuse;
+    s_syr_nv = s_syr_ni = 0;
+    {                                                   /* R = Rz * Ry * Rx, degrees about the palm's bind axes */
+        float ax = s_hh.syr_rot[0] * 0.0174532925f, ay = s_hh.syr_rot[1] * 0.0174532925f, az = s_hh.syr_rot[2] * 0.0174532925f;
+        float cxr = cosf(ax), sxr = sinf(ax), cyr = cosf(ay), syr_ = sinf(ay), czr = cosf(az), szr = sinf(az);
+        s_syr_R[0] = czr * cyr; s_syr_R[1] = czr * syr_ * sxr - szr * cxr; s_syr_R[2] = czr * syr_ * cxr + szr * sxr;
+        s_syr_R[3] = szr * cyr; s_syr_R[4] = szr * syr_ * sxr + czr * cxr; s_syr_R[5] = szr * syr_ * cxr - czr * sxr;
+        s_syr_R[6] = -syr_;     s_syr_R[7] = cyr * sxr;                     s_syr_R[8] = cyr * cxr;
+    }
+    c[0] = s_hh.palm_bind[0] + s_hh.syr[0];
+    c[1] = s_hh.palm_bind[1] + s_hh.syr[1];
+    c[2] = s_hh.palm_bind[2] + s_hh.syr[2];
+    if (own) {
+        hh_syr_lathe(nuse, sl, c, k, bone);
+        HH_LOG("SYRINGE built (own picture): %u vertices, %u indices, centre in the palm's bind pose %.3f %.3f %.3f, bone value %.0f\n", s_syr_nv, s_syr_ni, (double)c[0],
+               (double)c[1], (double)c[2], (double)bone);
+        return s_syr_nv <= HH_SYR_MAXV && s_syr_ni <= HH_SYR_MAXI;
+    }
+    hh_syr_add(nuse, sl, c, k, -0.050f, 0.020f, 0.0105f, 0.0105f, s_hh.uv_a, bone, 1);     /* tube */
+    hh_syr_add(nuse, sl, c, k, -0.064f, -0.050f, 0.0140f, 0.0140f, s_hh.uv_b, bone, 1);    /* cap / plunger end */
+    hh_syr_add(nuse, sl, c, k, 0.020f, 0.034f, 0.0070f, 0.0040f, s_hh.uv_b, bone, 0);      /* collar */
+    hh_syr_add(nuse, sl, c, k, 0.034f, 0.100f, 0.0024f, 0.0004f, s_hh.uv_b, bone, 0);      /* needle */
+    HH_LOG("SYRINGE built: %u vertices, %u indices, centre in the palm's bind pose %.3f %.3f %.3f, bone value %.0f\n", s_syr_nv, s_syr_ni, (double)c[0], (double)c[1], (double)c[2],
+           (double)bone);
+    return s_syr_nv <= HH_SYR_MAXV && s_syr_ni <= HH_SYR_MAXI;
+}
+
+/* THE BANDAGE (mods\recomp\heal\bandage.png, tools\heal\make_bandage.py; the geometry is mirrored in tools\heal\bnd_mesh.py): a gauze strip wound in a helix round the left
+ * forearm, then a short loose tail and the roll in the other hand. Everything is built in the bind space of the forearm batch (343 vertices, bone row 12, the wrist
+ * end of the sleeve: axis along bind x through y BD_CY / z BD_CZ, sleeve radius measured from its vertices) and drawn with that bone's matrix after the batch,
+ * so it follows the arm. The mesh is rebuilt on every draw (about 300 vertices), so the end of the strip moves smoothly. The picture has one 128-row band per
+ * turn of the wrap (u along the turn, v across the strip) and the roll's end spiral in the last band's left square. */
+#define HH_BND_SLOT 1030u
+#define BND_TW 1024.0f
+#define BND_TH 768.0f
+#define BND_BH 128.0f
+#define BD_MAXV 640
+#define BD_MAXI 4800
+#define BD_NT 5
+#define BD_CY (-0.005f)
+#define BD_CZ 1.376f
+#define BD_X0 (-0.660f)
+#define BD_X1 (-0.482f)
+#define BD_W 0.040f
+#define BD_STEP 0.31415927f
+#define BD_LAYER 0.0012f
+#define BD_TAIL 0.055f
+#define BD_BONE_ROW 12
+#define BD_NV 343u
+extern uint32_t *heal_bandage_load(uint32_t *w, uint32_t *h);
+static float s_bd_vin[BD_MAXV * 8][4];
+static uint32_t s_bd_gi[BD_MAXI];
+static uint32_t s_bd_nv, s_bd_ni;
+static int s_bd_over;
+static uint32_t *s_bd_px;
+static uint32_t s_bd_toff[12], s_bd_tw[12], s_bd_th[12], s_bd_tn;
+static int s_bd_tstate;                         /* 0 not tried, 1 ready, -1 no picture */
+
+static int hh_bnd_tex_get(void)
+{
+    uint32_t w = 0, h = 0, *px, total = 0, l, x, y, i;
+    if (s_bd_tstate)
+        return s_bd_tstate > 0;
+    s_bd_tstate = -1;
+    px = heal_bandage_load(&w, &h);
+    if (px && (w != 1024u || h != 768u)) {
+        free(px);
+        px = NULL;
+    }
+    if (!px) {
+        HH_LOG("BANDAGE picture mods\\recomp\\heal\\bandage.png not found (1024 x 768 needed): no bandage prop\n");
+        return 0;
+    }
+    for (i = 0; i < w * h; i++)
+        px[i] |= 0xFF000000u;
+    s_bd_tn = 0;
+    {
+        uint32_t cw = w, ch = h;
+        for (l = 0; l < 12; l++) {
+            s_bd_toff[l] = total; s_bd_tw[l] = cw; s_bd_th[l] = ch;
+            total += cw * ch;
+            s_bd_tn++;
+            if (cw == 1 && ch == 1)
+                break;
+            cw = cw > 1 ? cw / 2 : 1;
+            ch = ch > 1 ? ch / 2 : 1;
+        }
+    }
+    s_bd_px = (uint32_t *)malloc((size_t)total * 4);
+    if (!s_bd_px) {
+        free(px);
+        return 0;
+    }
+    memcpy(s_bd_px, px, (size_t)w * h * 4);
+    free(px);
+    for (l = 1; l < s_bd_tn; l++) {
+        const uint32_t *s = s_bd_px + s_bd_toff[l - 1];
+        uint32_t *d = s_bd_px + s_bd_toff[l], sw = s_bd_tw[l - 1], sh = s_bd_th[l - 1];
+        for (y = 0; y < s_bd_th[l]; y++)
+            for (x = 0; x < s_bd_tw[l]; x++) {
+                uint32_t x0 = x * 2 < sw ? x * 2 : sw - 1, x1 = x * 2 + 1 < sw ? x * 2 + 1 : sw - 1;
+                uint32_t y0 = y * 2 < sh ? y * 2 : sh - 1, y1 = y * 2 + 1 < sh ? y * 2 + 1 : sh - 1;
+                uint32_t p[4] = { s[y0 * sw + x0], s[y0 * sw + x1], s[y1 * sw + x0], s[y1 * sw + x1] }, ch2, o = 0xFF000000u;
+                for (ch2 = 0; ch2 < 24; ch2 += 8)
+                    o |= (((p[0] >> ch2 & 255u) + (p[1] >> ch2 & 255u) + (p[2] >> ch2 & 255u) + (p[3] >> ch2 & 255u) + 2u) / 4u) << ch2;
+                d[y * s_bd_tw[l] + x] = o;
+            }
+    }
+    s_bd_tstate = 1;
+    HH_LOG("BANDAGE picture mods\\recomp\\heal\\bandage.png: %ux%u, %u levels\n", s_bd_tw[0], s_bd_th[0], s_bd_tn);
+    return 1;
+}
+
+static uint32_t hh_bd_vtx(uint32_t nuse, const uint32_t slot[16], float x, float y, float z, float u, float v, float nx, float ny, float nz, float bone)
+{
+    uint32_t i = s_bd_nv, q;
+    float (*vv)[4];
+    if (i >= BD_MAXV) {
+        s_bd_over = 1;
+        return 0;
+    }
+    vv = &s_bd_vin[(size_t)i * nuse];
+    for (q = 0; q < nuse; q++)
+        vv[q][0] = vv[q][1] = vv[q][2] = 0.0f, vv[q][3] = 1.0f;
+    vv[slot[0]][0] = x; vv[slot[0]][1] = y; vv[slot[0]][2] = z;
+    vv[slot[1]][0] = u; vv[slot[1]][1] = v;
+    vv[slot[2]][0] = vv[slot[2]][1] = vv[slot[2]][2] = 0.498f;
+    vv[slot[3]][0] = nx; vv[slot[3]][1] = ny; vv[slot[3]][2] = nz;
+    vv[slot[4]][0] = bone;
+    s_bd_nv++;
+    return i;
+}
+
+static void hh_bd_tri(uint32_t a, uint32_t b, uint32_t c)      /* double sided: the triangle and its back */
+{
+    if (s_bd_ni + 6 > BD_MAXI) {
+        s_bd_over = 1;
+        return;
+    }
+    s_bd_gi[s_bd_ni++] = a; s_bd_gi[s_bd_ni++] = b; s_bd_gi[s_bd_ni++] = c;
+    s_bd_gi[s_bd_ni++] = c; s_bd_gi[s_bd_ni++] = b; s_bd_gi[s_bd_ni++] = a;
+}
+
+static float hh_bd_rg(float x) { return 0.062f + 0.08f * (x + 0.665f); }      /* the gauze's radius: the sleeve's (measured) plus 3..8 mm */
+
+/* the roll's centre in the forearm bone's bind space (the same numbers as in hh_bd_build below): where the right hand has to go */
+static void hh_bd_roll_centre(float prog, float C[3])
+{
+    const float TP = 6.2831853f;
+    float pitch = (BD_X1 - BD_X0 - BD_W) / (float)BD_NT, the = prog * (float)BD_NT * TP, xe = BD_X0 + BD_W * 0.5f + pitch * the / TP, cs = cosf(the), sn = sinf(the);
+    float r = hh_bd_rg(xe) + BD_LAYER * the / TP, rr = 0.016f + 0.010f * (1.0f - prog);
+    float by = BD_CY + r * cs + (-sn) * BD_TAIL + cs * 0.004f, bz = BD_CZ + r * sn + cs * BD_TAIL + sn * 0.004f;
+    C[0] = xe;
+    C[1] = by + cs * rr * 0.9f;
+    C[2] = bz + sn * rr * 0.9f;
+}
+
+static int hh_bd_build(const Nv2aGpuProgram *pg, float prog, float bone)
+{
+    const float TP = 6.2831853f;
+    float pitch = (BD_X1 - BD_X0 - BD_W) / (float)BD_NT, the = prog * (float)BD_NT * TP;
+    uint32_t nuse = pg->nused, sl[16], k, i, j, base;
+    float xe, ex[3], cs, sn, tg[2], B[3], rr, C[3], uf, vb0, vb1;
+    int kb;
+    enum { SEG = 14 };
+    if (nuse < 5 || nuse > 8)
+        return 0;
+    for (i = 0; i < 16; i++)
+        sl[i] = pg->slot[i];
+    s_bd_nv = s_bd_ni = 0;
+    s_bd_over = 0;
+    for (k = 0; k < (uint32_t)BD_NT && TP * (float)k < the - 1e-5f; k++) {          /* one strip per turn (its own band of the picture) */
+        float a = TP * (float)k, b = the < TP * (float)(k + 1) ? the : TP * (float)(k + 1), v0 = (BND_BH * (float)k + 4.0f) / BND_TH, v1 = (BND_BH * (float)(k + 1) - 4.0f) / BND_TH;
+        uint32_t n = (uint32_t)ceilf((b - a) / BD_STEP) + 1u;
+        if (n < 2)
+            n = 2;
+        base = s_bd_nv;
+        for (i = 0; i < n; i++) {
+            float th = a + (b - a) * (float)i / (float)(n - 1), xc = BD_X0 + BD_W * 0.5f + pitch * th / TP, r = hh_bd_rg(xc) + BD_LAYER * th / TP;
+            float c1 = cosf(th), s1 = sinf(th), u = ((th - a) / TP * (BND_TW - 8.0f) + 4.0f) / BND_TW;
+            hh_bd_vtx(nuse, sl, xc - BD_W * 0.5f, BD_CY + r * c1, BD_CZ + r * s1, u, v0, 0.0f, c1, s1, bone);
+            hh_bd_vtx(nuse, sl, xc + BD_W * 0.5f, BD_CY + r * c1, BD_CZ + r * s1, u, v1, 0.0f, c1, s1, bone);
+        }
+        for (i = 0; i + 1 < n; i++) {
+            uint32_t q = base + 2 * i;
+            hh_bd_tri(q, q + 2, q + 1);
+            hh_bd_tri(q + 1, q + 2, q + 3);
+        }
+    }
+    /* the loose tail and the roll, at the end of the strip */
+    xe = BD_X0 + BD_W * 0.5f + pitch * the / TP;
+    cs = cosf(the);
+    sn = sinf(the);
+    {
+        float r = hh_bd_rg(xe) + BD_LAYER * the / TP;
+        ex[0] = xe; ex[1] = BD_CY + r * cs; ex[2] = BD_CZ + r * sn;
+    }
+    tg[0] = -sn; tg[1] = cs;
+    B[0] = xe; B[1] = ex[1] + tg[0] * BD_TAIL + cs * 0.004f; B[2] = ex[2] + tg[1] * BD_TAIL + sn * 0.004f;
+    kb = (int)(the / TP);
+    if (kb > BD_NT - 1)
+        kb = BD_NT - 1;
+    uf = the / TP - (float)kb;
+    if (uf > 0.86f)
+        uf = 0.86f;
+    vb0 = (BND_BH * (float)kb + 4.0f) / BND_TH;
+    vb1 = (BND_BH * (float)(kb + 1) - 4.0f) / BND_TH;
+    base = s_bd_nv;
+    hh_bd_vtx(nuse, sl, xe - BD_W * 0.5f, ex[1], ex[2], (uf * (BND_TW - 8.0f) + 4.0f) / BND_TW, vb0, 0.0f, cs, sn, bone);
+    hh_bd_vtx(nuse, sl, xe + BD_W * 0.5f, ex[1], ex[2], (uf * (BND_TW - 8.0f) + 4.0f) / BND_TW, vb1, 0.0f, cs, sn, bone);
+    hh_bd_vtx(nuse, sl, xe - BD_W * 0.5f, B[1], B[2], ((uf + 0.13f) * (BND_TW - 8.0f) + 4.0f) / BND_TW, vb0, 0.0f, cs, sn, bone);
+    hh_bd_vtx(nuse, sl, xe + BD_W * 0.5f, B[1], B[2], ((uf + 0.13f) * (BND_TW - 8.0f) + 4.0f) / BND_TW, vb1, 0.0f, cs, sn, bone);
+    hh_bd_tri(base, base + 2, base + 1);
+    hh_bd_tri(base + 1, base + 2, base + 3);
+    rr = 0.016f + 0.010f * (1.0f - prog);                                              /* the roll shrinks as it is used up */
+    C[0] = xe; C[1] = B[1] + cs * rr * 0.9f; C[2] = B[2] + sn * rr * 0.9f;
+    {
+        float rv0 = (BND_BH * 5.0f + 4.0f) / BND_TH, rv1 = (BND_BH * 6.0f - 4.0f) / BND_TH;
+        uint32_t rb = s_bd_nv, cb;
+        for (j = 0; j <= SEG; j++) {                                                   /* the roll's side: two rings, a seam vertex at the end so the picture does not wrap */
+            float an = TP * (float)j / (float)SEG, c1 = cosf(an), s1 = sinf(an), u = ((float)j / (float)SEG * 0.32f * (BND_TW - 8.0f) + 4.0f) / BND_TW;
+            hh_bd_vtx(nuse, sl, xe - BD_W * 0.5f, C[1] + rr * c1, C[2] + rr * s1, u, rv0, 0.0f, c1, s1, bone);
+            hh_bd_vtx(nuse, sl, xe + BD_W * 0.5f, C[1] + rr * c1, C[2] + rr * s1, u, rv1, 0.0f, c1, s1, bone);
+        }
+        for (j = 0; j < (uint32_t)SEG; j++) {
+            uint32_t q = rb + 2 * j;
+            hh_bd_tri(q, q + 2, q + 1);
+            hh_bd_tri(q + 1, q + 2, q + 3);
+        }
+        for (j = 0; j < 2; j++) {                                                      /* the two flat ends: the spiral of layers */
+            float sx = j ? 1.0f : -1.0f;
+            cb = s_bd_nv;
+            hh_bd_vtx(nuse, sl, xe + sx * BD_W * 0.5f, C[1], C[2], 64.0f / BND_TW, (BND_BH * 5.0f + 64.0f) / BND_TH, sx, 0.0f, 0.0f, bone);
+            for (i = 0; i < (uint32_t)SEG; i++) {
+                float an = TP * (float)i / (float)SEG, c1 = cosf(an), s1 = sinf(an);
+                hh_bd_vtx(nuse, sl, xe + sx * BD_W * 0.5f, C[1] + rr * c1, C[2] + rr * s1, (64.0f + 60.0f * c1) / BND_TW, (BND_BH * 5.0f + 64.0f + 60.0f * s1) / BND_TH, sx, 0.0f, 0.0f, bone);
+            }
+            for (i = 0; i < (uint32_t)SEG; i++)
+                hh_bd_tri(cb, cb + 1 + i, cb + 1 + (i + 1) % (uint32_t)SEG);
+        }
+    }
+    return !s_bd_over;
+}
+
+static void heal_bandage_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
+{
+    s_hh.bd_pending = 0;
+    if (!s_hh.bd_on || !hh_bnd_tex_get())
+        return;
+    if (hh_bd_build(pg, s_hh.bd_prog, (float)(BD_BONE_ROW - 96))) {
+        Nv2aGpuState s2 = *st;
+        Nv2aGpuProgram g2 = *pg;
+        s2.tex[0].valid = 1;
+        s2.tex[0].slot = HH_BND_SLOT;
+        s2.tex[0].version = 1;
+        s2.tex[0].argb = s_bd_px;
+        s2.tex[0].levels = s_bd_tn;
+        s2.tex[0].lv_off = s_bd_toff;
+        s2.tex[0].lv_w = s_bd_tw;
+        s2.tex[0].lv_h = s_bd_th;
+        s2.tex[0].from_surface = 0;
+        s2.tex[0].force_alpha = 0;
+        s2.rs.blend_enable = 0;
+        s2.alpha_test = 0;
+        g2.vin = (const float (*)[4])s_bd_vin;
+        g2.nused = pg->nused;
+        nv2a_gpu_draw_program(&s2, &g2, s_bd_nv, s_bd_gi, s_bd_ni);
+        if (!s_hh.bd_drawn) {
+            s_hh.bd_drawn = 1;
+            HH_LOG("BANDAGE drawn (first): %u vertices, %u indices, progress %.2f\n", s_bd_nv, s_bd_ni, (double)s_hh.bd_prog);
+        }
+    } else if (!s_hh.bd_why) {
+        s_hh.bd_why = 1;
+        HH_LOG("BANDAGE not drawn: build failed (too many vertices / indices or an unusual vertex layout)\n");
+    }
+}
+
+#include "nv2a_radio.inc"
+
+static void heal_hand_edit(const Nv2aGpuState *st, Nv2aGpuProgram *pg)
+{
+    static float gc[192][4];
+    static uint32_t ver;
+    struct { uint32_t n; double sum[3]; int row; } bs[48];
+    const float (*c)[4] = pg->consts;
+    uint64_t th;
+    float dir[3][3], len[3], w[3], F[9], e[3], s, det, Ae[3], Q[9], L[9], tc[3], t[3], Rp[3], R[9];
+    float erel[9], Am[3][9], mx_all = 0.0f;
+    double cen[3] = { 0, 0, 0 };
+    uint32_t j, nb = 0, cn = 0;
+    int i, k, r, a, b, left_sign = 0, hand;
+    float bsign[48];
+    uint32_t nuse = s_vin_nused;
+    int tm = 0, rh_use = 0;
+    float sv_p[3], sv_n0[3], sv_f0[3], sv_pn0[3];
+    float Lr[9], rtc[3], rt[3];                          /* the right hand's transform (bandage) */
+
+    if (!s_hh.active || !g_nv_wpn_pass || !c || pg->nins != 34 || s_u_used != 0x1Fu || !st->tex[0].valid || st->tex[0].slot >= TEXDEC_SLOTS
+        || !s_vin_n || !nuse || s_hh.bad > 6)
+        return;
+    th = s_texdec_tab[st->tex[0].slot].hash;
+    if (th != 0xa4b822166fde094fULL && th != 0x6b010f1728d99aa8ULL)
+        return;
+    /* the camera frame, from K = c[164..167] (rows 0, 1, 3: clip x, clip y, clip w) */
+    for (i = 0; i < 3; i++) {
+        const float *kr = c[164 + (i == 2 ? 3 : i)];
+        len[i] = sqrtf(kr[0] * kr[0] + kr[1] * kr[1] + kr[2] * kr[2]);
+        if (!(len[i] > 1e-6f)) {
+            s_hh.bad++;
+            HH_LOG("K row %d has no direction (%g %g %g %g)\n", i, (double)kr[0], (double)kr[1], (double)kr[2], (double)kr[3]);
+            return;
+        }
+        for (k = 0; k < 3; k++)
+            dir[i][k] = kr[k] / len[i];
+        w[i] = kr[3];
+    }
+    {
+        float d01 = dir[0][0] * dir[1][0] + dir[0][1] * dir[1][1] + dir[0][2] * dir[1][2];
+        float d02 = dir[0][0] * dir[2][0] + dir[0][1] * dir[2][1] + dir[0][2] * dir[2][2];
+        float d12 = dir[1][0] * dir[2][0] + dir[1][1] * dir[2][1] + dir[1][2] * dir[2][2];
+        int off = fabsf(d01) > 0.03f || fabsf(d02) > 0.03f || fabsf(d12) > 0.03f;
+        if (s_hh.nlog < 12 || (off && s_hh.nlog < 40))
+            HH_LOG("frame: tex %016llx row lengths %.4f %.4f %.4f, dots %.4f %.4f %.4f, w %.4f %.4f %.4f%s\n", (unsigned long long)th, (double)len[0],
+                   (double)len[1], (double)len[2], (double)d01, (double)d02, (double)d12, (double)w[0], (double)w[1], (double)w[2],
+                   off ? "  NOT ORTHOGONAL (an off-centre projection?): the rows are made orthogonal to the forward row" : "");
+        if (off) {                                      /* forward stays, right and up lose their forward part (Gram-Schmidt) */
+            for (i = 0; i < 2; i++) {
+                float dd = dir[i][0] * dir[2][0] + dir[i][1] * dir[2][1] + dir[i][2] * dir[2][2], l2 = 0.0f;
+                if (i == 1) {
+                    float d0 = dir[1][0] * dir[0][0] + dir[1][1] * dir[0][1] + dir[1][2] * dir[0][2];
+                    for (k = 0; k < 3; k++)
+                        dir[1][k] -= d0 * dir[0][k];
+                }
+                for (k = 0; k < 3; k++) {
+                    dir[i][k] -= dd * dir[2][k];
+                    l2 += dir[i][k] * dir[i][k];
+                }
+                l2 = sqrtf(l2);
+                if (!(l2 > 1e-4f)) {
+                    s_hh.bad++;
+                    return;
+                }
+                for (k = 0; k < 3; k++)
+                    dir[i][k] /= l2;
+            }
+        }
+    }
+    /* the eye: the point where clip x = clip y = clip w = 0 (3x3 solve of n_i . e = -w_i) */
+    {
+        float n[3][3], inv[9];
+        for (i = 0; i < 3; i++) {
+            const float *kr = c[164 + (i == 2 ? 3 : i)];
+            n[i][0] = kr[0]; n[i][1] = kr[1]; n[i][2] = kr[2];
+        }
+        det = n[0][0] * (n[1][1] * n[2][2] - n[1][2] * n[2][1]) - n[0][1] * (n[1][0] * n[2][2] - n[1][2] * n[2][0]) + n[0][2] * (n[1][0] * n[2][1] - n[1][1] * n[2][0]);
+        if (!(fabsf(det) > 1e-12f)) {
+            s_hh.bad++;
+            return;
+        }
+        inv[0] = (n[1][1] * n[2][2] - n[1][2] * n[2][1]) / det;  inv[1] = (n[0][2] * n[2][1] - n[0][1] * n[2][2]) / det;  inv[2] = (n[0][1] * n[1][2] - n[0][2] * n[1][1]) / det;
+        inv[3] = (n[1][2] * n[2][0] - n[1][0] * n[2][2]) / det;  inv[4] = (n[0][0] * n[2][2] - n[0][2] * n[2][0]) / det;  inv[5] = (n[0][2] * n[1][0] - n[0][0] * n[1][2]) / det;
+        inv[6] = (n[1][0] * n[2][1] - n[1][1] * n[2][0]) / det;  inv[7] = (n[0][1] * n[2][0] - n[0][0] * n[2][1]) / det;  inv[8] = (n[0][0] * n[1][1] - n[0][1] * n[1][0]) / det;
+        for (i = 0; i < 3; i++)
+            e[i] = -(inv[i * 3 + 0] * w[0] + inv[i * 3 + 1] * w[1] + inv[i * 3 + 2] * w[2]);
+    }
+    s = len[2];                                         /* view metres per object unit */
+    for (i = 0; i < 3; i++)
+        for (k = 0; k < 3; k++)
+            F[i * 3 + k] = dir[k][i];                   /* columns: right, up, forward (in object space) */
+    for (i = 0; i < 9; i++)
+        erel[i] = g_heal_erel[i];
+    for (r = 0; r < 3; r++)                             /* the three candidates for "undo the lowering": c0 = Am[v] * c */
+        for (k = 0; k < 3; k++) {
+            Am[0][r * 3 + k] = erel[k * 3 + r];         /* A^T (the weapon pass's rotation as published) */
+            Am[1][r * 3 + k] = erel[r * 3 + k];         /* A   (in case the sense is the other one) */
+            Am[2][r * 3 + k] = r == k ? 1.0f : 0.0f;    /* no undo */
+        }
+    /* per bone: vertex count, sum of the bind position, matrix row */
+    memset(bs, 0, sizeof bs);
+    for (j = 0; j < s_vin_n; j++) {
+        const float *pv = s_vin[(size_t)j * nuse + s_vin_slot[0]];
+        float a4 = s_vin[(size_t)j * nuse + s_vin_slot[4]][0];
+        int row = (int)(a4 + 96.5f), bi;
+        if (row < 0 || (row & 3) != 0 || row + 2 >= 192)
+            continue;
+        bi = row >> 2;
+        if (bi >= 48)
+            continue;
+        bs[bi].n++;
+        bs[bi].row = row;
+        bs[bi].sum[0] += pv[0]; bs[bi].sum[1] += pv[1]; bs[bi].sum[2] += pv[2];
+        mx_all += pv[0];
+        cn++;
+    }
+    if (!cn)
+        return;
+    mx_all /= (float)cn;
+    hand = th == 0xa4b822166fde094fULL && s_vin_n >= 500u;
+    if (th == 0x6b010f1728d99aa8ULL || (th == 0xa4b822166fde094fULL && !hand)) {   /* the sleeve / forearm: its texels paint the syringe (the first log showed no 6b01 batch in the level) */
+        if (!s_hh.uvs_ok) {                             /* the texels are picked from THIS texture, so it stays the donor (an earlier build kept swapping it) */
+            s_hh.donor = st->tex[0];
+            s_hh.have_donor = 1;
+            hh_pick_uv(st);
+        }
+    }
+    {   /* which bones are on the left: a4b8 batches are one arm each (the batch's mean x); the sleeve batch by bone, when its bones lie on both sides */
+        int strong[2] = { 0, 0 };
+        for (i = 0; i < 48; i++) {
+            bsign[i] = 0.0f;
+            if (bs[i].n) {
+                float mx = (float)(bs[i].sum[0] / bs[i].n);
+                if (fabsf(mx) > 0.17f) {
+                    bsign[i] = mx < 0.0f ? -1.0f : 1.0f;
+                    strong[mx < 0.0f ? 0 : 1] = 1;
+                }
+                nb++;
+            }
+        }
+        if (th == 0xa4b822166fde094fULL || !(strong[0] && strong[1]))
+            for (i = 0; i < 48; i++)
+                bsign[i] = bs[i].n && fabsf(mx_all) > 0.02f ? (mx_all < 0.0f ? -1.0f : 1.0f) : 0.0f;
+    }
+    /* the centre of what the game draws (the lowering undone), per sign of x */
+    {
+        double sum_n[3] = { 0, 0, 0 }, tot = 0;
+        double csg[2][3] = { { 0, 0, 0 }, { 0, 0, 0 } }, nsg[2] = { 0, 0 };
+        double cv[3][2][3];                              /* the same sums for each candidate undo */
+        memset(cv, 0, sizeof cv);
+        for (i = 0; i < 48; i++) {
+            float mxs, mys, mzs, o[3], v[3], cam[3], c0[3];
+            if (!bs[i].n || bsign[i] == 0.0f)
+                continue;
+            mxs = (float)(bs[i].sum[0] / bs[i].n); mys = (float)(bs[i].sum[1] / bs[i].n); mzs = (float)(bs[i].sum[2] / bs[i].n);
+            for (a = 0; a < 3; a++)
+                o[a] = c[bs[i].row + a][0] * mxs + c[bs[i].row + a][1] * mys + c[bs[i].row + a][2] * mzs + c[bs[i].row + a][3];
+            for (a = 0; a < 3; a++)
+                v[a] = o[a] - e[a];
+            for (a = 0; a < 3; a++)
+                cam[a] = s * (dir[a][0] * v[0] + dir[a][1] * v[1] + dir[a][2] * v[2]);
+            for (a = 0; a < 3; a++)
+                c0[a] = Am[s_hh.emode - 1][a * 3 + 0] * cam[0] + Am[s_hh.emode - 1][a * 3 + 1] * cam[1] + Am[s_hh.emode - 1][a * 3 + 2] * cam[2];
+            for (a = 0; a < 3; a++) {
+                int v3;
+                csg[bsign[i] < 0.0f ? 0 : 1][a] += (double)c0[a] * bs[i].n;
+                sum_n[a] += (double)c0[a] * bs[i].n;
+                for (v3 = 0; v3 < 3; v3++)
+                    cv[v3][bsign[i] < 0.0f ? 0 : 1][a] += (double)(Am[v3][a * 3 + 0] * cam[0] + Am[v3][a * 3 + 1] * cam[1] + Am[v3][a * 3 + 2] * cam[2]) * bs[i].n;
+            }
+            nsg[bsign[i] < 0.0f ? 0 : 1] += bs[i].n;
+            tot += bs[i].n;
+            if (s_hh.nlog < 100u && !s_hh.have_p)
+                HH_LOG("  %016llx %uv bone %2d rows %3d n %3u side %+d bind %.3f %.3f %.3f -> object %.3f %.3f %.3f -> camera %.3f %.3f %.3f (m)\n", (unsigned long long)th,
+                       s_vin_n, i, bs[i].row, bs[i].n, (int)bsign[i], (double)mxs, (double)mys, (double)mzs, (double)o[0], (double)o[1], (double)o[2], (double)c0[0],
+                       (double)c0[1], (double)c0[2]);
+        }
+        (void)sum_n; (void)tot;
+        if (hand) {                                      /* one arm's hand: side and pivot */
+            int sg = mx_all < 0.0f ? 0 : 1;
+            if (nsg[sg] > 0.0) {
+                for (a = 0; a < 3; a++)
+                    s_hh.hc[sg][a] = (float)(csg[sg][a] / nsg[sg]);
+                s_hh.hseen[sg] = 1;
+                if (!s_hh.have_p)
+                    HH_LOG("hand batch %uv tex %016llx: bind x mean %.3f, centre in the camera %.3f %.3f %.3f m (right, up, forward)\n", s_vin_n, (unsigned long long)th,
+                           (double)mx_all, (double)s_hh.hc[sg][0], (double)s_hh.hc[sg][1], (double)s_hh.hc[sg][2]);
+            }
+            if (!s_hh.side_known && s_hh.hseen[0] && s_hh.hseen[1]) {
+                /* both hands lie close together in the picture (x 0.064 vs 0.068 in the first log), so the screen decides only when the gap is clear;
+                 * otherwise the model's own side counts (bind x < 0 = the left arm, and its hand is the forward one that holds the fore-end) */
+                s_hh.side = fabsf(s_hh.hc[0][0] - s_hh.hc[1][0]) < 0.05f ? -1 : (s_hh.hc[0][0] < s_hh.hc[1][0] ? -1 : 1);
+                s_hh.side_known = 1;
+                HH_LOG("SIDE: the hand with bind x %s is on the screen's left (camera x %.3f vs %.3f)\n", s_hh.side < 0 ? "<0" : ">0", (double)s_hh.hc[0][0],
+                       (double)s_hh.hc[1][0]);
+            }
+            if (s_hh.side_known && s_hh.have_p && nsg[sg] > 0.0 && sg == (s_hh.side < 0 ? 0 : 1)) {
+                for (a = 0; a < 3; a++)
+                    s_hh.raw[a] = (float)(cv[2][sg][a] / nsg[sg]);
+                if (!s_hh.elocked && fabsf(erel[4] - 1.0f) > 0.1f) {   /* the gun is down: the right undo keeps the hand where it was (near the pivot) */
+                    float dist[3], best = 1e30f;
+                    int v3;
+                    for (v3 = 0; v3 < 3; v3++) {
+                        float dx = (float)(cv[v3][sg][0] / nsg[sg]) - s_hh.p[0], dy = (float)(cv[v3][sg][1] / nsg[sg]) - s_hh.p[1], dz = (float)(cv[v3][sg][2] / nsg[sg]) - s_hh.p[2];
+                        dist[v3] = sqrtf(dx * dx + dy * dy + dz * dz);
+                        if (dist[v3] < best) {
+                            best = dist[v3];
+                            s_hh.emode = v3 + 1;
+                        }
+                    }
+                    s_hh.elocked = 1;
+                    HH_LOG("UNDO: distance of the left hand from its pivot with A^T %.3f m, with A %.3f m, with none %.3f m -> mode %d (%s)\n", (double)dist[0], (double)dist[1],
+                           (double)dist[2], s_hh.emode, s_hh.emode == 1 ? "A^T" : s_hh.emode == 2 ? "A" : "none");
+                }
+            }
+            if (s_hh.side_known && !s_hh.have_p && sg == (s_hh.side < 0 ? 0 : 1)) {
+                for (a = 0; a < 3; a++)
+                    s_hh.p[a] = s_hh.hc[sg][a];
+                s_hh.have_p = 1;
+                {   /* the palm = the left hand's biggest bone; the syringe's axis (bind +z) in the camera */
+                    int best = -1;
+                    float od[3], cam[3], ln;
+                    for (i = 0; i < 48; i++)
+                        if (bs[i].n && bsign[i] == (float)s_hh.side && (best < 0 || bs[i].n > bs[best].n))
+                            best = i;
+                    if (best >= 0) {
+                        s_hh.palm_row = bs[best].row;
+                        for (a = 0; a < 3; a++)
+                            s_hh.palm_bind[a] = (float)(bs[best].sum[a] / bs[best].n);
+                        for (a = 0; a < 3; a++)
+                            od[a] = c[bs[best].row + a][2];
+                        for (a = 0; a < 3; a++)
+                            cam[a] = dir[a][0] * od[0] + dir[a][1] * od[1] + dir[a][2] * od[2];
+                        for (a = 0; a < 3; a++)
+                            s_hh.n0[a] = Am[s_hh.emode - 1][a * 3 + 0] * cam[0] + Am[s_hh.emode - 1][a * 3 + 1] * cam[1] + Am[s_hh.emode - 1][a * 3 + 2] * cam[2];
+                        ln = sqrtf(s_hh.n0[0] * s_hh.n0[0] + s_hh.n0[1] * s_hh.n0[1] + s_hh.n0[2] * s_hh.n0[2]);
+                        if (ln > 1e-6f) {
+                            if (s_hh.syr[3] < 0.0f)
+                                ln = -ln;                       /* the needle points to bind -z */
+                            for (a = 0; a < 3; a++)
+                                s_hh.n0[a] /= ln;
+                            s_hh.have_n0 = 1;
+                        }
+                        {   /* the forearm: bind +x points from the hand to the elbow (checked on the dump: dot 0.96) */
+                            float fo[3], fc[3], fl;
+                            for (a = 0; a < 3; a++)
+                                fo[a] = c[bs[best].row + a][0];
+                            for (a = 0; a < 3; a++)
+                                fc[a] = dir[a][0] * fo[0] + dir[a][1] * fo[1] + dir[a][2] * fo[2];
+                            for (a = 0; a < 3; a++)
+                                s_hh.f0[a] = Am[s_hh.emode - 1][a * 3 + 0] * fc[0] + Am[s_hh.emode - 1][a * 3 + 1] * fc[1] + Am[s_hh.emode - 1][a * 3 + 2] * fc[2];
+                            fl = sqrtf(s_hh.f0[0] * s_hh.f0[0] + s_hh.f0[1] * s_hh.f0[1] + s_hh.f0[2] * s_hh.f0[2]);
+                            if (fl > 1e-6f) {
+                                for (a = 0; a < 3; a++)
+                                    s_hh.f0[a] /= fl;
+                                s_hh.have_f0 = 1;
+                                HH_LOG("FOREARM direction (hand -> elbow) in the camera at the start: %.3f %.3f %.3f\n", (double)s_hh.f0[0], (double)s_hh.f0[1], (double)s_hh.f0[2]);
+                            }
+                        }
+                        {   /* the palm's normal: bind -y (the fingers curl to -y in the bind pose) */
+                            float py[3], pc[3], pl;
+                            for (a = 0; a < 3; a++)
+                                py[a] = -c[bs[best].row + a][1];
+                            for (a = 0; a < 3; a++)
+                                pc[a] = dir[a][0] * py[0] + dir[a][1] * py[1] + dir[a][2] * py[2];
+                            for (a = 0; a < 3; a++)
+                                s_hh.pn0[a] = Am[s_hh.emode - 1][a * 3 + 0] * pc[0] + Am[s_hh.emode - 1][a * 3 + 1] * pc[1] + Am[s_hh.emode - 1][a * 3 + 2] * pc[2];
+                            pl = sqrtf(s_hh.pn0[0] * s_hh.pn0[0] + s_hh.pn0[1] * s_hh.pn0[1] + s_hh.pn0[2] * s_hh.pn0[2]);
+                            if (pl > 1e-6f)
+                                for (a = 0; a < 3; a++)
+                                    s_hh.pn0[a] /= pl;
+                            HH_LOG("PALM normal in the camera at the start: %.3f %.3f %.3f\n", (double)s_hh.pn0[0], (double)s_hh.pn0[1], (double)s_hh.pn0[2]);
+                        }
+                        HH_LOG("PALM: bone %d (rows %d, %u vertices), bind centre %.3f %.3f %.3f, the syringe axis (bind +z) in the camera at the start: %.3f %.3f %.3f (right, up, forward)\n",
+                               best, s_hh.palm_row, bs[best].n, (double)s_hh.palm_bind[0], (double)s_hh.palm_bind[1], (double)s_hh.palm_bind[2], (double)s_hh.n0[0], (double)s_hh.n0[1],
+                               (double)s_hh.n0[2]);
+                    }
+                }
+                HH_LOG("PIVOT: the left hand centre %.3f %.3f %.3f m (right, up, forward), eye in the object %.3f %.3f %.3f, view m per unit %.4f, lowering undo [%.3f %.3f %.3f | %.3f %.3f %.3f | %.3f %.3f %.3f]\n",
+                       (double)s_hh.p[0], (double)s_hh.p[1], (double)s_hh.p[2], (double)e[0], (double)e[1], (double)e[2], (double)s, (double)erel[0], (double)erel[1],
+                       (double)erel[2], (double)erel[3], (double)erel[4], (double)erel[5], (double)erel[6], (double)erel[7], (double)erel[8]);
+            }
+        }
+    }
+    if (!s_hh.side_known || !s_hh.have_p)
+        return;
+    left_sign = s_hh.side;
+    if (s_hh.rh_on && !s_hh.have_pr && s_hh.hseen[left_sign < 0 ? 1 : 0] && fabsf(erel[4] - 1.0f) < 0.02f) {      /* the right hand's centre while the gun is still up */
+        for (a = 0; a < 3; a++)
+            s_hh.pr[a] = s_hh.hc[left_sign < 0 ? 1 : 0][a];
+        s_hh.have_pr = 1;
+        HH_LOG("RIGHT HAND start centre %.3f %.3f %.3f m (right, up, forward)\n", (double)s_hh.pr[0], (double)s_hh.pr[1], (double)s_hh.pr[2]);
+    }
+    /* RECORD the pose: while the gun is not yet lowered, every left bone of this draw in camera metres (the lowering undone), once per (vertices, row) */
+    if (!s_hh.dumped && fabsf(erel[4] - 1.0f) < 0.02f) {
+        for (i = 0; i < 48; i++) {
+            int q, dup = 0;
+            float cm[12];
+            if (!bs[i].n || bsign[i] != (float)left_sign)
+                continue;
+            for (q = 0; q < s_hh.ncap; q++)
+                if (s_cap[q].nv == s_vin_n && s_cap[q].row == bs[i].row) {
+                    dup = 1;
+                    break;
+                }
+            if (dup || s_hh.ncap >= HH_TM_MAX)
+                continue;
+            for (a = 0; a < 3; a++)
+                for (k = 0; k < 4; k++) {
+                    float sum = 0.0f;
+                    for (r = 0; r < 3; r++)
+                        sum += F[r * 3 + a] * (k < 3 ? c[bs[i].row + r][k] : c[bs[i].row + r][3] - e[r]);
+                    cm[a * 4 + k] = s * sum;
+                }
+            for (a = 0; a < 3; a++)
+                for (k = 0; k < 4; k++)
+                    s_cap[s_hh.ncap].m[a * 4 + k] = Am[s_hh.emode - 1][a * 3 + 0] * cm[0 * 4 + k] + Am[s_hh.emode - 1][a * 3 + 1] * cm[1 * 4 + k] + Am[s_hh.emode - 1][a * 3 + 2] * cm[2 * 4 + k];
+            s_cap[s_hh.ncap].nv = s_vin_n;
+            s_cap[s_hh.ncap].row = bs[i].row;
+            s_hh.ncap++;
+        }
+    } else if (!s_hh.dumped && s_hh.ncap > 0) {          /* the gun starts to go down: write what was recorded (a numbered dump; the template file too if there is none and the pivot is the usual one) */
+        float nn[3], pbz = s_hh.syr[3] < 0.0f ? -1.0f : 1.0f;
+        for (a = 0; a < 3; a++)
+            nn[a] = s_hh.n0[a] * pbz;
+        s_hh.dumped = 1;
+        hh_tmpl_write(NULL, 1, s_hh.p, nn, s_hh.f0, s_hh.pn0, left_sign);
+        if (!s_hh.tm_ok && fabsf(s_hh.p[0] - 0.064f) < 0.02f && fabsf(s_hh.p[1] + 0.115f) < 0.02f && fabsf(s_hh.p[2] - 0.619f) < 0.02f)
+            hh_tmpl_write("hand_pose.txt", 0, s_hh.p, nn, s_hh.f0, s_hh.pn0, left_sign);
+    }
+    /* the fixed pose takes over while the hand is off screen (align above 0.05 = it has started to come up, the drop keys are far below the picture) */
+    {
+        float al0 = s_hh.align < 0.0f ? 0.0f : s_hh.align > 1.0f ? 1.0f : s_hh.align, pbz = s_hh.syr[3] < 0.0f ? -1.0f : 1.0f;
+        tm = s_hh.tm_ok && al0 > 0.05f;
+        if (tm) {
+            memcpy(sv_p, s_hh.p, sizeof sv_p); memcpy(sv_n0, s_hh.n0, sizeof sv_n0); memcpy(sv_f0, s_hh.f0, sizeof sv_f0); memcpy(sv_pn0, s_hh.pn0, sizeof sv_pn0);
+            memcpy(s_hh.p, s_tm_p, sizeof s_hh.p);
+            memcpy(s_hh.f0, s_tm_f0, sizeof s_hh.f0);
+            memcpy(s_hh.pn0, s_tm_pn0, sizeof s_hh.pn0);
+            for (a = 0; a < 3; a++)
+                s_hh.n0[a] = s_tm_n0[a] * pbz;
+        }
+    }
+    /* X: camera metres -> object space */
+    {   /* the syringe's turn: its axis n0 (at the start) towards the wanted direction, by the fraction align; about the hand's centre */
+        float tg[3] = { s_hh.tgt[0], s_hh.tgt[1], s_hh.tgt[2] }, tl = sqrtf(tg[0] * tg[0] + tg[1] * tg[1] + tg[2] * tg[2]);
+        if (tl > 1e-6f && s_hh.have_n0) {
+            tg[0] /= tl; tg[1] /= tl; tg[2] /= tl;
+            float al = s_hh.align < 0.0f ? 0.0f : s_hh.align > 1.0f ? 1.0f : s_hh.align;
+            hh_rot_between(s_hh.n0, tg, al, R);
+            if (s_hh.have_f0 && (s_hh.ftgt[0] != 0.0f || s_hh.ftgt[1] != 0.0f || s_hh.ftgt[2] != 0.0f) && al > 0.0f) {
+                /* a twist about the (turned) needle: the forearm goes from where the one-vector turn leaves it to the wanted direction (blended with the start one by align) */
+                float N[3], F1[3], Fb[3], Fd[3], ft[3], fl, cr2[3], ang, Rt[9], R3[9];
+                int m, n;
+                for (m = 0; m < 3; m++) {
+                    N[m] = R[m * 3 + 0] * s_hh.n0[0] + R[m * 3 + 1] * s_hh.n0[1] + R[m * 3 + 2] * s_hh.n0[2];
+                    F1[m] = R[m * 3 + 0] * s_hh.f0[0] + R[m * 3 + 1] * s_hh.f0[1] + R[m * 3 + 2] * s_hh.f0[2];
+                }
+                fl = sqrtf(s_hh.ftgt[0] * s_hh.ftgt[0] + s_hh.ftgt[1] * s_hh.ftgt[1] + s_hh.ftgt[2] * s_hh.ftgt[2]);
+                for (m = 0; m < 3; m++) {
+                    ft[m] = s_hh.ftgt[m] / fl;
+                    Fb[m] = s_hh.f0[m] * (1.0f - al) + ft[m] * al;
+                }
+                fl = Fb[0] * N[0] + Fb[1] * N[1] + Fb[2] * N[2];
+                for (m = 0; m < 3; m++)
+                    Fd[m] = Fb[m] - N[m] * fl;
+                {
+                    float l2 = sqrtf(Fd[0] * Fd[0] + Fd[1] * Fd[1] + Fd[2] * Fd[2]);
+                    if (l2 > 1e-4f) {
+                        float f1l;
+                        for (m = 0; m < 3; m++)
+                            Fd[m] /= l2;
+                        f1l = F1[0] * N[0] + F1[1] * N[1] + F1[2] * N[2];
+                        for (m = 0; m < 3; m++)
+                            F1[m] -= N[m] * f1l;
+                        f1l = sqrtf(F1[0] * F1[0] + F1[1] * F1[1] + F1[2] * F1[2]);
+                        if (f1l > 1e-4f) {
+                            for (m = 0; m < 3; m++)
+                                F1[m] /= f1l;
+                            cr2[0] = F1[1] * Fd[2] - F1[2] * Fd[1];
+                            cr2[1] = F1[2] * Fd[0] - F1[0] * Fd[2];
+                            cr2[2] = F1[0] * Fd[1] - F1[1] * Fd[0];
+                            ang = atan2f(N[0] * cr2[0] + N[1] * cr2[1] + N[2] * cr2[2], F1[0] * Fd[0] + F1[1] * Fd[1] + F1[2] * Fd[2]);
+                            hh_rot_axis(N, ang, Rt);
+                            for (m = 0; m < 3; m++)
+                                for (n = 0; n < 3; n++)
+                                    R3[m * 3 + n] = Rt[m * 3 + 0] * R[0 * 3 + n] + Rt[m * 3 + 1] * R[1 * 3 + n] + Rt[m * 3 + 2] * R[2 * 3 + n];
+                            memcpy(R, R3, sizeof R);
+                            if (!s_hh.pn_logged && al > 0.95f) {
+                                float pf[3];
+                                s_hh.pn_logged = 1;
+                                for (m = 0; m < 3; m++)
+                                    pf[m] = R[m * 3 + 0] * s_hh.pn0[0] + R[m * 3 + 1] * s_hh.pn0[1] + R[m * 3 + 2] * s_hh.pn0[2];
+                                HH_LOG("FOREARM twist %.1f deg; at full align: needle %.2f %.2f %.2f, forearm %.2f %.2f %.2f, palm normal %.2f %.2f %.2f\n", (double)(ang * 57.2957795f), (double)N[0],
+                                       (double)N[1], (double)N[2], (double)Fd[0], (double)Fd[1], (double)Fd[2], (double)pf[0], (double)pf[1], (double)pf[2]);
+                            }
+                        }
+                    }
+                }
+            }
+            if (s_hh.roll != 0.0f && al > 0.0f) {      /* the palm turned to the right: a roll about the needle's current direction, the way that moves the palm's normal towards +x */
+                float an[3], pn[3], cr[3], Rr[9], R2[9], sgn;
+                int m, n;
+                for (m = 0; m < 3; m++) {
+                    an[m] = R[m * 3 + 0] * s_hh.n0[0] + R[m * 3 + 1] * s_hh.n0[1] + R[m * 3 + 2] * s_hh.n0[2];
+                    pn[m] = R[m * 3 + 0] * s_hh.pn0[0] + R[m * 3 + 1] * s_hh.pn0[1] + R[m * 3 + 2] * s_hh.pn0[2];
+                }
+                cr[0] = an[1] * pn[2] - an[2] * pn[1];          /* d(pn)/d(angle) = an x pn: its x part says which way is "right" */
+                if (s_hh.roll_sign == 0.0f && al > 0.6f) {      /* decided once, when the syringe is mostly turned (the sign would flicker near zero) */
+                    s_hh.roll_sign = cr[0] >= 0.0f ? 1.0f : -1.0f;
+                    HH_LOG("ROLL: needle %.3f %.3f %.3f, palm normal %.3f %.3f %.3f, roll direction %+.0f\n", (double)an[0], (double)an[1], (double)an[2], (double)pn[0], (double)pn[1],
+                           (double)pn[2], (double)s_hh.roll_sign);
+                }
+                sgn = s_hh.roll_sign != 0.0f ? s_hh.roll_sign : (cr[0] >= 0.0f ? 1.0f : -1.0f);
+                hh_rot_axis(an, sgn * s_hh.roll * 0.0174532925f * al, Rr);
+                for (m = 0; m < 3; m++)
+                    for (n = 0; n < 3; n++)
+                        R2[m * 3 + n] = Rr[m * 3 + 0] * R[0 * 3 + n] + Rr[m * 3 + 1] * R[1 * 3 + n] + Rr[m * 3 + 2] * R[2 * 3 + n];
+                memcpy(R, R2, sizeof R);
+            }
+        } else
+            for (i = 0; i < 9; i++)
+                R[i] = (i % 4 == 0) ? 1.0f : 0.0f;
+    }
+    if (s_hh.radio && tm)
+        memcpy(R, s_hh.rad_R, sizeof R);
+    {
+        const float *Aq = Am[s_hh.emode - 1];
+        for (r = 0; r < 3; r++)
+            for (k = 0; k < 3; k++)
+                Q[r * 3 + k] = R[r * 3 + 0] * Aq[0 * 3 + k] + R[r * 3 + 1] * Aq[1 * 3 + k] + R[r * 3 + 2] * Aq[2 * 3 + k];
+    }
+    for (r = 0; r < 3; r++)
+        Rp[r] = R[r * 3 + 0] * s_hh.p[0] + R[r * 3 + 1] * s_hh.p[1] + R[r * 3 + 2] * s_hh.p[2];
+    {   /* the hand's centre goes to p + d (the hand may leave the picture: the gun and the hand drop out of it); never behind the eye */
+        /* the raised poses are measured from a fixed reference point, not from where the hand happens to be (it sits much lower with some weapons / stances:
+         * log 2026-12-04 had it at y -0.37, below the picture, so every key stayed off screen); the drop keys (align 0) stay relative to the hand */
+        static const float aref[3] = { 0.064f, -0.115f, 0.619f };
+        float al2 = s_hh.align < 0.0f ? 0.0f : s_hh.align > 1.0f ? 1.0f : s_hh.align;
+        float cx = (1.0f - al2) * (s_hh.p[0] + s_hh.d[0]) + al2 * (aref[0] + s_hh.d[0]);
+        float cy = (1.0f - al2) * (s_hh.p[1] + s_hh.d[1]) + al2 * (aref[1] + s_hh.d[1]);
+        float cz = (1.0f - al2) * (s_hh.p[2] + s_hh.d[2]) + al2 * (aref[2] + s_hh.d[2]);
+        if (cz < 0.12f)
+            cz = 0.12f;
+        tc[0] = cx - Rp[0];
+        tc[1] = cy - Rp[1];
+        tc[2] = cz - Rp[2];
+    }
+    for (r = 0; r < 3; r++)
+        for (k = 0; k < 3; k++) {
+            float sum = 0.0f;
+            for (a = 0; a < 3; a++)
+                for (b = 0; b < 3; b++)
+                    sum += F[r * 3 + a] * Q[a * 3 + b] * F[k * 3 + b];
+            L[r * 3 + k] = sum;
+        }
+    for (r = 0; r < 3; r++) {
+        Ae[r] = L[r * 3 + 0] * e[0] + L[r * 3 + 1] * e[1] + L[r * 3 + 2] * e[2];
+        t[r] = e[r] - Ae[r] + (F[r * 3 + 0] * tc[0] + F[r * 3 + 1] * tc[1] + F[r * 3 + 2] * tc[2]) / s;
+    }
+    /* THE RIGHT HAND (bandage): its bones move rigidly (no template, the gun grip stays) about its start centre pr, to the roll's centre + offset, turned by the
+     * wanted angles; how far it has come = align (0 = it drops with the left hand's offset d, 1 = at the roll). Same maths as the left hand's non-template path. */
+    {
+        int ri = left_sign < 0 ? 1 : 0;
+        rh_use = s_hh.rh_on && s_hh.hseen[ri];
+        if (rh_use && s_hh.have_pr && !(s_hh.rh_logged & 2) && s_vin_n >= 500u) {   /* once: the right hand's biggest bone, its three axes in the camera (to aim the roll grip) */
+            int best = -1;
+            for (i = 0; i < 48; i++)
+                if (bs[i].n && bsign[i] == -(float)left_sign && (best < 0 || bs[i].n > bs[best].n))
+                    best = i;
+            if (best >= 0) {
+                float ax[3][3];
+                int q;
+                for (q = 0; q < 3; q++)
+                    for (a = 0; a < 3; a++)
+                        ax[q][a] = dir[a][0] * c[bs[best].row + 0][q] + dir[a][1] * c[bs[best].row + 1][q] + dir[a][2] * c[bs[best].row + 2][q];
+                HH_LOG("RIGHT HAND bone %d (%u vertices, row %d): bind x in the camera %.2f %.2f %.2f, bind y %.2f %.2f %.2f, bind z %.2f %.2f %.2f\n", best, s_vin_n, bs[best].row, (double)ax[0][0],
+                       (double)ax[0][1], (double)ax[0][2], (double)ax[1][0], (double)ax[1][1], (double)ax[1][2], (double)ax[2][0], (double)ax[2][1], (double)ax[2][2]);
+                s_hh.rh_logged |= 2;
+            }
+        }
+        if (rh_use) {
+            float pR[3], base[3], T[3], wgt = s_hh.align < 0.0f ? 0.0f : s_hh.align > 1.0f ? 1.0f : s_hh.align, Rr[9], Rx[9], Ry[9], Rz[9], Rt[9], Qr[9];
+            const float *Aq = Am[s_hh.emode - 1];
+            static const float ux[3] = { 1, 0, 0 }, uy[3] = { 0, 1, 0 }, uz[3] = { 0, 0, 1 };
+            wgt = wgt * wgt * (3.0f - 2.0f * wgt);
+            for (a = 0; a < 3; a++) {
+                pR[a] = s_hh.have_pr ? s_hh.pr[a] : s_hh.hc[ri][a];
+                base[a] = pR[a] + s_hh.d[a];
+                T[a] = s_hh.have_roll ? s_hh.roll_cam[a] + s_hh.rh_off[a] : base[a];
+                T[a] = base[a] * (1.0f - wgt) + T[a] * wgt;
+            }
+            hh_rot_axis(uy, s_hh.rh_ang[0] * 0.0174532925f * wgt, Ry);
+            hh_rot_axis(ux, s_hh.rh_ang[1] * 0.0174532925f * wgt, Rx);
+            hh_rot_axis(uz, s_hh.rh_ang[2] * 0.0174532925f * wgt, Rz);
+            for (r = 0; r < 3; r++)
+                for (k = 0; k < 3; k++)
+                    Rt[r * 3 + k] = Rx[r * 3 + 0] * Ry[0 * 3 + k] + Rx[r * 3 + 1] * Ry[1 * 3 + k] + Rx[r * 3 + 2] * Ry[2 * 3 + k];
+            for (r = 0; r < 3; r++)
+                for (k = 0; k < 3; k++)
+                    Rr[r * 3 + k] = Rz[r * 3 + 0] * Rt[0 * 3 + k] + Rz[r * 3 + 1] * Rt[1 * 3 + k] + Rz[r * 3 + 2] * Rt[2 * 3 + k];
+            for (r = 0; r < 3; r++)
+                for (k = 0; k < 3; k++)
+                    Qr[r * 3 + k] = Rr[r * 3 + 0] * Aq[0 * 3 + k] + Rr[r * 3 + 1] * Aq[1 * 3 + k] + Rr[r * 3 + 2] * Aq[2 * 3 + k];
+            for (r = 0; r < 3; r++)
+                rtc[r] = T[r] - (Rr[r * 3 + 0] * pR[0] + Rr[r * 3 + 1] * pR[1] + Rr[r * 3 + 2] * pR[2]);
+            for (r = 0; r < 3; r++)
+                for (k = 0; k < 3; k++) {
+                    float sum = 0.0f;
+                    for (a = 0; a < 3; a++)
+                        for (b = 0; b < 3; b++)
+                            sum += F[r * 3 + a] * Qr[a * 3 + b] * F[k * 3 + b];
+                    Lr[r * 3 + k] = sum;
+                }
+            for (r = 0; r < 3; r++)
+                rt[r] = e[r] - (Lr[r * 3 + 0] * e[0] + Lr[r * 3 + 1] * e[1] + Lr[r * 3 + 2] * e[2]) + (F[r * 3 + 0] * rtc[0] + F[r * 3 + 1] * rtc[1] + F[r * 3 + 2] * rtc[2]) / s;
+            if (!(s_hh.rh_logged & 1) && wgt > 0.95f) {
+                s_hh.rh_logged |= 1;
+                HH_LOG("RIGHT HAND at full: start centre %.3f %.3f %.3f -> target %.3f %.3f %.3f (roll %.3f %.3f %.3f, have %d), angles %.0f %.0f %.0f\n", (double)pR[0], (double)pR[1],
+                       (double)pR[2], (double)T[0], (double)T[1], (double)T[2], (double)s_hh.roll_cam[0], (double)s_hh.roll_cam[1], (double)s_hh.roll_cam[2], s_hh.have_roll,
+                       (double)s_hh.rh_ang[0], (double)s_hh.rh_ang[1], (double)s_hh.rh_ang[2]);
+            }
+        }
+    }
+    memcpy(gc, c, sizeof gc);
+    for (i = 0; i < 48; i++) {
+        float old[3][4];
+        const HhBone *tb = NULL;
+        if (rh_use && bs[i].n && bsign[i] == -(float)left_sign) {            /* the right arm: rigid, about the right hand's centre */
+            for (a = 0; a < 3; a++)
+                for (k = 0; k < 4; k++)
+                    old[a][k] = c[bs[i].row + a][k];
+            for (a = 0; a < 3; a++) {
+                for (k = 0; k < 4; k++)
+                    gc[bs[i].row + a][k] = Lr[a * 3 + 0] * old[0][k] + Lr[a * 3 + 1] * old[1][k] + Lr[a * 3 + 2] * old[2][k];
+                gc[bs[i].row + a][3] += rt[a];
+            }
+            continue;
+        }
+        if (!bs[i].n || bsign[i] != (float)left_sign)
+            continue;
+        if (tm) {
+            int q;
+            for (q = 0; q < s_tm_n; q++)
+                if (s_tm[q].nv == s_vin_n && s_tm[q].row == bs[i].row) {
+                    tb = &s_tm[q];
+                    break;
+                }
+            if (!tb && !s_hh.tm_miss++)
+                HH_LOG("template has no bone for %u vertices, row %d (the game's own matrix is used for it)\n", (unsigned)s_vin_n, bs[i].row);
+        }
+        if (tb) {                                       /* the template bone, in camera metres: camera' = R camera + tc, back to the object space */
+            float pm[12];
+            const float *tbm = tb->m;
+            if (s_hh.radio && s_hh.rad_press > 0.0f) {  /* the thumb goes down on the button */
+                int q;
+                for (q = 0; q < s_tm_npr; q++)
+                    if (s_tm_pr[q].nv == tb->nv && s_tm_pr[q].row == tb->row) {
+                        for (k = 0; k < 12; k++)
+                            pm[k] = tb->m[k] + (s_tm_pr[q].m[k] - tb->m[k]) * s_hh.rad_press;
+                        tbm = pm;
+                        break;
+                    }
+            }
+            for (a = 0; a < 3; a++) {
+                float rc[4];
+                for (k = 0; k < 4; k++)
+                    rc[k] = R[a * 3 + 0] * tbm[0 * 4 + k] + R[a * 3 + 1] * tbm[1 * 4 + k] + R[a * 3 + 2] * tbm[2 * 4 + k];
+                rc[3] += tc[a];
+                for (k = 0; k < 4; k++)
+                    old[a][k] = rc[k];
+            }
+            for (a = 0; a < 3; a++) {
+                for (k = 0; k < 3; k++)
+                    gc[bs[i].row + a][k] = (F[a * 3 + 0] * old[0][k] + F[a * 3 + 1] * old[1][k] + F[a * 3 + 2] * old[2][k]) / s;
+                gc[bs[i].row + a][3] = e[a] + (F[a * 3 + 0] * old[0][3] + F[a * 3 + 1] * old[1][3] + F[a * 3 + 2] * old[2][3]) / s;
+            }
+            continue;
+        }
+        for (a = 0; a < 3; a++)
+            for (k = 0; k < 4; k++)
+                old[a][k] = c[bs[i].row + a][k];
+        for (a = 0; a < 3; a++) {
+            for (k = 0; k < 4; k++)
+                gc[bs[i].row + a][k] = L[a * 3 + 0] * old[0][k] + L[a * 3 + 1] * old[1][k] + L[a * 3 + 2] * old[2][k];
+            gc[bs[i].row + a][3] += t[a];
+        }
+    }
+    if (tm) {
+        memcpy(s_hh.p, sv_p, sizeof sv_p); memcpy(s_hh.n0, sv_n0, sizeof sv_n0); memcpy(s_hh.f0, sv_f0, sizeof sv_f0); memcpy(s_hh.pn0, sv_pn0, sizeof sv_pn0);
+    }
+    (void)cen;
+    if (hand && mx_all * (float)left_sign > 0.0f) {      /* the animated centre of the left hand (for the log): c' = R c0 + tc */
+        for (a = 0; a < 3; a++)
+            s_hh.org[a] = s_hh.hc[left_sign < 0 ? 0 : 1][a];
+        for (a = 0; a < 3; a++)
+            s_hh.cur[a] = R[a * 3 + 0] * s_hh.org[0] + R[a * 3 + 1] * s_hh.org[1] + R[a * 3 + 2] * s_hh.org[2] + tc[a];
+        s_hh.have_cur = 1;
+    }
+    if (s_hh.bd_on && tm && th == 0xa4b822166fde094fULL && !hand && s_vin_n == BD_NV && mx_all * (float)left_sign > 0.0f && bs[BD_BONE_ROW >> 2].n) {
+        float Cb[3], o[3], v3[3];                       /* the roll's centre in the camera as drawn now (for the right hand, next batch / frame) */
+        hh_bd_roll_centre(s_hh.bd_prog, Cb);
+        for (a = 0; a < 3; a++)
+            o[a] = gc[BD_BONE_ROW + a][0] * Cb[0] + gc[BD_BONE_ROW + a][1] * Cb[1] + gc[BD_BONE_ROW + a][2] * Cb[2] + gc[BD_BONE_ROW + a][3];
+        for (a = 0; a < 3; a++)
+            v3[a] = o[a] - e[a];
+        for (a = 0; a < 3; a++)
+            s_hh.roll_cam[a] = s * (dir[a][0] * v3[0] + dir[a][1] * v3[1] + dir[a][2] * v3[2]);
+        s_hh.have_roll = 1;
+    }
+    s_hh.edits++;
+    pg->consts = (const float (*)[4])gc;
+    pg->const_version = 0xE1000000u + (++ver & 0x00FFFFFFu);
+    (void)nb;
+    if (hand && mx_all * (float)left_sign > 0.0f && !s_hh.radio)
+        s_hh.syr_pending = 1;                           /* the syringe is drawn right after this batch's own draw (heal_syringe_draw), when the draw's other fields are set */
+    if (hand && mx_all * (float)left_sign > 0.0f && s_hh.radio && tm)
+        s_hh.rad_pending = 1;                           /* the radio, the same way (heal_radio_draw) */
+    if (s_hh.bd_on && tm && th == 0xa4b822166fde094fULL && !hand && s_vin_n == BD_NV && mx_all * (float)left_sign > 0.0f && bs[BD_BONE_ROW >> 2].n)
+        s_hh.bd_pending = 1;                            /* the bandage: after the left forearm's batch, with its bone 12 (the template pose is in use) */
+}
+
+/* The syringe, in the left hand: drawn with the palm bone's (edited) matrix, painted with the sleeve's texture, after the hand's own draw (depth tested against
+ * it). It needs the finished program struct (aa_sx / aa_sy, near_z, fog ...: the first versions copied it before those were set, so every vertex collapsed). */
+static void heal_syringe_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
+{
+    s_hh.syr_pending = 0;
+    {
+        int own = s_hh.syr_on && s_hh.have_n0 && s_hh.palm_row >= 0 && hh_syr_tex_get();     /* the syringe's own picture needs no donor texture */
+        if (s_hh.syr_on && s_hh.have_n0 && (own || (s_hh.have_donor && s_hh.uvs_ok)) && s_hh.palm_row >= 0) {
+            const TexDec *td = &s_texdec_tab[own || s_hh.donor.slot >= TEXDEC_SLOTS ? 0 : s_hh.donor.slot];
+            if ((own || (s_hh.donor.slot < TEXDEC_SLOTS && td->version == s_hh.donor.version && td->argb == s_hh.donor.argb)) && hh_syr_build(pg, (float)(s_hh.palm_row - 96))) {
+                Nv2aGpuState s2 = *st;
+                Nv2aGpuProgram g2 = *pg;
+                if (own) {
+                    s2.tex[0].valid = 1;
+                    s2.tex[0].slot = HH_SYR_SLOT;
+                    s2.tex[0].version = 1;
+                    s2.tex[0].argb = s_syr_px;
+                    s2.tex[0].levels = s_syr_tn;
+                    s2.tex[0].lv_off = s_syr_toff;
+                    s2.tex[0].lv_w = s_syr_tw;
+                    s2.tex[0].lv_h = s_syr_th;
+                    s2.tex[0].from_surface = 0;
+                    s2.tex[0].force_alpha = 0;
+                } else
+                    s2.tex[0] = s_hh.donor;
+                s2.rs.blend_enable = 0;                 /* opaque: the hand batch's blend must not make the syringe see-through */
+                s2.alpha_test = 0;
+                g2.vin = (const float (*)[4])s_syr_vin;
+                g2.nused = s_syr_nuse;
+                nv2a_gpu_draw_program(&s2, &g2, s_syr_nv, s_syr_gi, s_syr_ni);
+                if (!s_hh.syr_drawn) {
+                    s_hh.syr_drawn = 1;
+                    HH_LOG("SYRINGE drawn (first): %u vertices, %u indices, tex slot %u, program %u ops, nused %u, blend %d depth test %d write %d\n", s_syr_nv, s_syr_ni, s_hh.donor.slot,
+                           g2.nins, g2.nused, (int)s2.rs.blend_enable, (int)s2.rs.depth_test_enable, (int)s2.rs.depth_write);
+                }
+            } else if (!s_hh.syr_why) {
+                s_hh.syr_why = 1;
+                HH_LOG("SYRINGE not drawn: donor slot %u version ok %d, build ok\n", s_hh.donor.slot, s_hh.donor.slot < TEXDEC_SLOTS && td->version == s_hh.donor.version);
+            }
+        } else if (!s_hh.syr_why && s_hh.edits > 40) {
+            s_hh.syr_why = 1;
+            HH_LOG("SYRINGE not drawn: on %d, n0 %d, donor %d, uvs %d, palm row %d\n", s_hh.syr_on, s_hh.have_n0, s_hh.have_donor, s_hh.uvs_ok, s_hh.palm_row);
+        }
+    }
+}
+
+/* PARALLAX: is this program draw an opaque piece of the world (wall, floor, ground)? Opaque (no blend, no alpha test), depth tested and
+ * written, a decoded stage-0 texture of at least 64 x 64 (no render-to-texture, no tiny sprites), the scene's own surface (not a
+ * 256x256 bloom or reflection target), not a HUD batch, not the weapon pass and not a skinned mesh (soldiers and the weapon use the
+ * 34-op program with attributes 0x1F). Only a flag: the level and the view are read in nv2a_gpu.c, the shader does the rest. */
+extern volatile int g_gpu_parallax;
+extern volatile int g_gpu_spec;
+extern int nv2a_gpu_pbr_need(void);
+extern uint32_t nv2a_gpu_world_view_age(void);
+static uint32_t plx_cnt[12];           /* [PLX] diagnostics: calls, level 0, wpn/hud, skinned, depth, blend, alpha test, width, texture, small, ok */
+static struct { uint64_t key; uint32_t n; } plx_rej[16];   /* refused textured draws by render state */
+static int plx_batch(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
+{
+    uint32_t w, h;
+    int r = -1;
+    if (g_gpu_parallax > 0) {
+        static time_t last;
+        time_t now = time(NULL);
+        plx_cnt[0]++;
+        if (now - last >= 5) {
+            if (last)
+                fprintf(stderr, "[PLX] setting %d view age %u frames | draws %u level0 %u wpn/hud %u skinned %u nodepth %u blend %u alphatest %u narrow %u notex %u small %u ok %u\n",
+                        g_gpu_parallax, nv2a_gpu_world_view_age(), plx_cnt[0], plx_cnt[1], plx_cnt[2], plx_cnt[3], plx_cnt[4], plx_cnt[5], plx_cnt[6],
+                        plx_cnt[7], plx_cnt[8], plx_cnt[9], plx_cnt[10]);
+            if (last) {
+                int k;
+                for (k = 0; k < 16 && plx_rej[k].n; k++)
+                    fprintf(stderr, "[PLXREJ] %u draws: ztest %d zwrite %d blend %d src %04x dst %04x zfunc %03x atest %d\n", plx_rej[k].n,
+                            (int)(plx_rej[k].key & 1), (int)((plx_rej[k].key >> 1) & 1), (int)((plx_rej[k].key >> 2) & 1), (unsigned)((plx_rej[k].key >> 8) & 0xFFFF),
+                            (unsigned)((plx_rej[k].key >> 24) & 0xFFFF), (unsigned)((plx_rej[k].key >> 40) & 0xFFF), (int)((plx_rej[k].key >> 56) & 1));
+            }
+            memset(plx_rej, 0, sizeof plx_rej);
+            memset(plx_cnt, 0, sizeof plx_cnt);
+            last = now;
+        }
+    }
+    if (!nv2a_gpu_parallax_level() && !g_gpu_spec && !nv2a_gpu_pbr_need())    /* Surface shine's gloss maps and the PBR emissive / normal maps ride the same selection */
+        r = 1;
+    else if (g_nv_wpn_pass || pg->weapon || pg->hud_k > 0.0f)
+        r = 2;
+    else if (pg->nins == 34 && s_u_used == 0x1Fu)
+        r = 3;
+    else if (!st->rs.depth_test_enable || !st->rs.depth_write || st->rs.depth_func == 0x207 || st->rs.depth_func == 0x200)   /* ALWAYS / NEVER: HUD sprites, full-screen quads */
+        r = 4;
+    else if (st->rs.blend_enable && !(st->rs.blend_src == 1 && st->rs.blend_dst == 0)    /* ONE / ZERO is no blend at all (the draw code skips it too) */
+             && !(st->rs.blend_src == 0x302 && st->rs.blend_dst == 0x303))                /* the game draws nearly everything with SRC_ALPHA / ONE_MINUS_SRC_ALPHA and an alpha test on: the shader skips the pixels that really are see-through */
+        r = 5;
+    else if (0)
+        r = 6;
+    else if (st->color.width < 512)
+        r = 7;
+    else if (!st->tex[0].valid || st->tex[0].from_surface || !st->tex[0].lv_w || !st->tex[0].lv_h)
+        r = 8;
+    else {
+        w = st->tex[0].lv_w[0];
+        h = st->tex[0].lv_h[0];
+        r = (w >= 64 && h >= 64) ? 10 : 9;
+    }
+    if (g_gpu_parallax > 0) {
+        plx_cnt[r]++;
+        if ((r == 4 || r == 5 || r == 6) && st->color.width >= 512 && st->tex[0].valid && !st->tex[0].from_surface) {   /* textured world-like draws that were refused: which states do they carry? */
+            uint64_t key = (uint64_t)(st->rs.depth_test_enable != 0) | ((uint64_t)(st->rs.depth_write != 0) << 1) | ((uint64_t)(st->rs.blend_enable != 0) << 2)
+                           | ((uint64_t)(st->rs.blend_src & 0xFFFF) << 8) | ((uint64_t)(st->rs.blend_dst & 0xFFFF) << 24) | ((uint64_t)(st->rs.depth_func & 0xFFF) << 40)
+                           | ((uint64_t)(st->alpha_test != 0) << 56);
+            int k;
+            for (k = 0; k < 16 && plx_rej[k].n; k++)
+                if (plx_rej[k].key == key)
+                    break;
+            if (k < 16) {
+                plx_rej[k].key = key;
+                plx_rej[k].n++;
+            }
+        }
+    }
+    return r == 10;
+}
+
 /* GHOST BODY (third person, last build). In single player the player has no body, so one is drawn from a soldier's meshes, kept in a cache.
  *   Cache   One soldier who stands upright and still for half a second, 1..15 m away: every skinned body batch of his that frame (same
  *           feet position, attribute mask 0x1F, 34-op program, pure-yaw object matrix) is copied: vertices, indices, the program, the render
@@ -4131,6 +5936,8 @@ typedef struct {
     float eye[3];               /* the third-person camera's eye, world */
     int fp;                     /* first-person body: no loop playback, head and arms hidden, shifted back, hidden when crouched */
     float back;                 /* first-person body: metres behind the feet position (along the heading) */
+    int nfr;                    /* first-person body: living squad mates (the right uniform), their roots */
+    float fr[8][3];
 } NvGhost;
 NvGhost g_nv_ghost;
 
@@ -4168,6 +5975,7 @@ typedef struct {
     uint32_t frame;
     float spd;
     int used, have, rej;
+    double rej_t;               /* when rej was set: first-person mode forgets it after a few seconds (a squad mate who was crouched stands up) */
 } GhNpc;
 static GhNpc gh_npc[24];
 
@@ -4416,12 +6224,31 @@ static void gh_cap_add(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint32_
     gh_bn++;
 }
 
+/* First-person body: is the soldier at (x, y, z) one of the living squad mates the game named (g_nv_ghost.fr)? His A translation is his root. */
+static int gh_cache_friend, gh_upgrading, gh_upg_n;
+static uint32_t gh_main_w, gh_main_h;                           /* first-person body: the biggest colour target seen with a valid view = the main pass */
+static double gh_nb_t0;
+static int gh_isfriend(float x, float y, float z)
+{
+    int i;
+    for (i = 0; i < g_nv_ghost.nfr && i < 8; i++) {
+        float dx = x - g_nv_ghost.fr[i][0], dy = y - g_nv_ghost.fr[i][1], dz = z - g_nv_ghost.fr[i][2];
+        if (dx * dx + dy * dy < 0.6f * 0.6f && fabsf(dz) < 1.5f)
+            return 1;
+    }
+    return 0;
+}
+
 static void gh_finalize(void)
 {
     float h = gh_bn >= 4 ? gh_height() : 0.0f;
     gh_capturing = 0;
     if (gh_bn >= 4 && h >= 1.35f) {
         gh_cache_ok = 1;
+        gh_cache_friend = g_nv_ghost.fp && gh_isfriend(gh_cap_pos[0], gh_cap_pos[1], gh_cap_pos[2]);
+        gh_nb_t0 = 0.0;
+        gh_upgrading = 0;
+        fprintf(stderr, "[GHOST4] body from a %s (squad mates known: %d)\n", gh_cache_friend ? "squad mate" : "soldier of any team", g_nv_ghost.nfr);
         fprintf(stderr, "[GHOST4] captured soldier %d: %d batches, height %.2f m, pass %ux%u\n", gh_cap_ei, gh_bn, (double)h, gh_cw, gh_ch);
         {
             int i;
@@ -4431,8 +6258,13 @@ static void gh_finalize(void)
         gh_analyse();
     } else {
         fprintf(stderr, "[GHOST4] capture rejected (soldier %d): %d batches, height %.2f m\n", gh_cap_ei, gh_bn, (double)h);
-        if (gh_cap_ei >= 0)
+        if (gh_cap_ei >= 0) {
             gh_npc[gh_cap_ei].rej = 1;
+            gh_npc[gh_cap_ei].rej_t = gh_ft;
+        }
+        if (gh_upgrading)                                       /* the squad mate was no good and the old body is gone: anyone at once */
+            gh_nb_t0 = gh_ft - 100.0;
+        gh_upgrading = 0;
         gh_free_cache();
     }
 }
@@ -4514,7 +6346,30 @@ static void gh_frame_begin(void)
 }
 
 /* The body of the player: V = the view of the draw this is called from. */
+static void gh_do_draw_i(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, const float V[16]);
+/* RECOMP_FP_DEBUG=1: the body of the first-person mode is drawn WHOLE, 2 m in front of the camera facing it, whatever the stance; any soldier is copied.
+ * Shows at once whether the draw path puts pixels on the screen at all. */
+static int gh_dbg_mode(void)
+{
+    static int d = -1;
+    if (d < 0) {
+        const char *e = getenv("RECOMP_FP_DEBUG");
+        d = e && e[0] == '1';
+    }
+    return d;
+}
+static double gh_cost_sum, gh_cost_max;                         /* CPU time of the body draw (submission), shown in the status line */
+static unsigned gh_cost_n;
 static void gh_do_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, const float V[16])
+{
+    double t0 = gh_now(), dt;
+    gh_do_draw_i(st, pg, V);
+    dt = gh_now() - t0;
+    gh_cost_sum += dt;
+    if (dt > gh_cost_max) gh_cost_max = dt;
+    gh_cost_n++;
+}
+static void gh_do_draw_i(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, const float V[16])
 {
     static uint32_t ver, nlog;
     static float gc[192][4];
@@ -4528,7 +6383,7 @@ static void gh_do_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, const f
     }
     if (nodraw || !gh_cache_ok || !gh_sp_ok || gh_drawn_frame == g_nv_ghost.frame)
         return;
-    if (g_nv_ghost.fp && g_nv_ghost.eyeh < 1.25f)               /* crouched or prone: a standing body would fill the view */
+    if (g_nv_ghost.fp && g_nv_ghost.eyeh < 1.25f && !gh_dbg_mode())   /* crouched or prone: a standing body would fill the view */
         return;
     for (i2 = 0; i2 < gh_bn; i2++) {                            /* the textures of the copy must still be what they were */
         int bad = 0;
@@ -4543,6 +6398,7 @@ static void gh_do_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, const f
         if (bad) {
             gh_n_texbad++;
             fprintf(stderr, "[GHOST4] texture decode changed (batch %d): the cache is dropped\n", i2);
+            gh_upg_n = 0;                                       /* a new level most likely: the squad-mate retake counts again */
             gh_free_cache();
             return;
         }
@@ -4558,7 +6414,12 @@ static void gh_do_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, const f
     memset(Ap, 0, sizeof Ap);
     Ap[0] = cs;  Ap[1] = -sn; Ap[4] = sn; Ap[5] = cs; Ap[10] = 1.0f; Ap[15] = 1.0f;
     Ap[3] = g_nv_ghost.pos[0]; Ap[7] = g_nv_ghost.pos[1]; Ap[11] = g_nv_ghost.pos[2];
-    if (g_nv_ghost.fp) {                                        /* the camera is at the neck: the body stands a little behind it */
+    if (g_nv_ghost.fp && gh_dbg_mode()) {                       /* debug: 2 m ahead, turned to face the camera */
+        Ap[3] += 2.0f * cosf(g_nv_ghost.yaw);
+        Ap[7] += 2.0f * sinf(g_nv_ghost.yaw);
+        cs = cosf(th + 3.14159265f); sn = sinf(th + 3.14159265f);
+        Ap[0] = cs;  Ap[1] = -sn; Ap[4] = sn; Ap[5] = cs;
+    } else if (g_nv_ghost.fp) {                                 /* the camera is at the neck: the body stands a little behind it */
         Ap[3] -= g_nv_ghost.back * cosf(g_nv_ghost.yaw);
         Ap[7] -= g_nv_ghost.back * sinf(g_nv_ghost.yaw);
     }
@@ -4594,9 +6455,9 @@ static void gh_do_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, const f
         if (gh_play && gh_pk[i2] >= 0)
             pal = gh_smp[i2][gh_pk[i2]].pal;
         memcpy(gc, pal, sizeof gb->pal);                        /* rows 0..55 (the rest of gc stays) */
-        if (g_nv_ghost.fp)
+        if (g_nv_ghost.fp && !gh_dbg_mode())
             for (k = 0; k < 14; k++)
-                if (gh_cut[i2][k])                              /* a bone with all-zero matrix rows: its vertices collapse to a point, nothing is drawn */
+                if (gh_cut[i2][k])                            /* a bone with all-zero matrix rows: its vertices collapse to a point, nothing is drawn */
                     memset(gc[k * 4], 0, 4 * sizeof gc[0]);
         if (i2 && gb->nins == gh_b[0].nins && gb->prog_ver == gh_b[0].prog_ver && !memcmp(gb->prog, gh_b[0].prog, (size_t)gb->nins * 16))
             prog = (const uint32_t (*)[4])gh_b[0].prog;         /* one program pointer: the GPU loads it once for all of them */
@@ -4661,6 +6522,8 @@ static void ghost_soldier(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint
         if (dm > gh_sp_drift)
             gh_sp_drift = dm;
     }
+    if (g_nv_ghost.fp && gh_main_w && (st->color.width != gh_main_w || st->color.height != gh_main_h))
+        return;                                                 /* a shadow or reflection pass has other matrices: SP only from the main pass */
     memcpy(gh_sp, T, sizeof gh_sp);
     gh_sp_ok = 1;
 
@@ -4710,8 +6573,22 @@ static void ghost_soldier(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint
     e->pos[0] = A[3]; e->pos[1] = A[7]; e->pos[2] = A[11];
     hh = gh_hash(pg, vin_n, gi_n);
 
+    if (e->rej && g_nv_ghost.fp && gh_ft - e->rej_t > 5.0)      /* a squad mate who was crouched in cover, or half hidden, may be tried again */
+        e->rej = 0;
+    if (gh_cache_ok && g_nv_ghost.fp && !gh_cache_friend && !gh_capturing && g_nv_ghost.nfr > 0 && gh_upg_n < 2 && !e->rej && e->still_t != 0.0
+        && gh_ft - e->still_t >= 0.5 && gh_isfriend(A[3], A[7], A[11])) {   /* the body came from an enemy and a squad mate stands still in view: take his */
+        float dx = A[3] - g_nv_ghost.pos[0], dy = A[7] - g_nv_ghost.pos[1], d = sqrtf(dx * dx + dy * dy);
+        if (d >= 1.0f && d <= 15.0f && fabsf(A[11] - g_nv_ghost.pos[2]) < 3.0f) {
+            fprintf(stderr, "[GHOST4] a squad mate is in view: the body is taken again from him (try %d of 2)\n", gh_upg_n + 1);
+            gh_upg_n++;
+            gh_upgrading = 1;
+            gh_free_cache();
+        }
+    }
     if (!gh_cache_ok) {                                         /* no body yet: wait for a good soldier, then copy him in one frame */
         n_seen++;
+        if (g_nv_ghost.fp && gh_nb_t0 == 0.0)
+            gh_nb_t0 = gh_ft;
         if (gh_capturing) {
             if (gh_cap_frame == g_nv_ghost.frame && A[3] == gh_cap_pos[0] && A[7] == gh_cap_pos[1] && A[11] == gh_cap_pos[2])
                 gh_cap_add(st, pg, vin_n, gi, gi_n, hh);
@@ -4721,6 +6598,8 @@ static void ghost_soldier(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint
             for (i2 = 0; i2 < gh_ban_n; i2++)
                 if (gh_ban[i2] == hh)
                     banned = 1;
+            if (g_nv_ghost.fp && !gh_dbg_mode() && !gh_isfriend(A[3], A[7], A[11]) && gh_ft - gh_nb_t0 < (g_nv_ghost.nfr > 0 ? 20.0 : 12.0))
+                banned = 1;                                     /* the player's uniform: a squad mate; no body for 12 s (20 s with squad mates about): anyone */
             n_still++;
             if (d >= 1.0f && d <= 15.0f && fabsf(A[11] - g_nv_ghost.pos[2]) < 3.0f) {
                 n_near++;
@@ -4795,19 +6674,3572 @@ static int gh_eye_match(const float (*c)[4])
     return d2 < 0.09f || d3 < 0.09f;
 }
 
+/* First-person body: is this draw in the main pass? A valid view in c[160..163] (unit rotation rows, bottom row 0 0 0 1) and the biggest colour
+ * target seen so far (the screen; shadow maps and the like are smaller). The camera eye the game feeds does not match the draws' view (the log
+ * showed "eye-matching draws 0"), so this is the same test the corpse ghosts use. The first-person hands have a scaled C and fail the rows test. */
+static int gh_main_match(const Nv2aGpuState *st, const float (*c)[4])
+{
+    int i;
+    if (c[163][0] != 0.0f || c[163][1] != 0.0f || c[163][2] != 0.0f || c[163][3] != 1.0f)
+        return 0;
+    for (i = 0; i < 3; i++) {
+        float l = c[160 + i][0] * c[160 + i][0] + c[160 + i][1] * c[160 + i][1] + c[160 + i][2] * c[160 + i][2];
+        if (!(l > 0.96f && l < 1.04f))
+            return 0;
+    }
+    if ((uint64_t)st->color.width * st->color.height > (uint64_t)gh_main_w * gh_main_h) {
+        gh_main_w = st->color.width;
+        gh_main_h = st->color.height;
+        gh_sp_ok = 0;                                           /* learned from a smaller pass until now */
+        fprintf(stderr, "[GHOST4] main colour target is now %ux%u\n", (unsigned)gh_main_w, (unsigned)gh_main_h);
+    }
+    return st->color.width == gh_main_w && st->color.height == gh_main_h;
+}
+
+/* BODY PROBE (Dead Eye). The game's soldier object (+0x60) is the collision capsule's root, not where the visible body is (crouch, lean,
+ * rolls, strafe animations). While g_nv_body_probe is set, every skinned soldier batch is skinned on the CPU (every 2nd vertex, the same
+ * bone rows the ghost code reads: c[0..55] bind pose -> object space, A = object -> world) into a height histogram per soldier, keyed by
+ * his root (A's translation). A pass of one soldier ends when one of his batches repeats or 20 ms pass; then it is published. The game
+ * side asks with the root it knows and gets the visible body relative to that root: lowest / highest point and the torso's centre. */
+volatile int g_nv_body_probe;
+#define BP_N 32
+#define BP_BINS 32
+typedef struct { unsigned n[BP_BINS]; float sx[BP_BINS], sy[BP_BINS]; } BpAcc;
+typedef struct {
+    volatile unsigned seq;
+    int used, nsig;
+    uint64_t sig[12];
+    float root[3], proot[3];
+    double t_last, t_pub;
+    BpAcc cur, pub;
+} BpEnt;
+static BpEnt bp_ent[BP_N];
+
+static void body_probe(const Nv2aGpuProgram *pg, uint32_t vin_n, uint32_t gi_n)
+{
+    const float (*c)[4] = pg->consts;
+    float A[12], l1, bd = 1.2f;
+    uint32_t r, b, v;
+    uint64_t hh;
+    double now;
+    int i, k, ei = -1, same = 0;
+    BpEnt *e;
+    if (pg->nins != 34 || s_u_used != 0x1Fu || !c || !gi_n || !pg->vin || pg->nused > 16 || !vin_n)
+        return;
+    if (c[171][0] != 0.0f || c[171][1] != 0.0f || c[171][2] != 0.0f || c[171][3] != 1.0f)
+        return;
+    for (r = 0; r < 3; r++)
+        for (b = 0; b < 4; b++)
+            A[r * 4 + b] = c[168 + r][b];
+    l1 = A[0] * A[0] + A[1] * A[1] + A[2] * A[2];
+    if (l1 < 0.96f || l1 > 1.04f || fabsf(A[2]) > 1e-3f || fabsf(A[6]) > 1e-3f || fabsf(A[8]) > 1e-3f || fabsf(A[9]) > 1e-3f || fabsf(A[10] - 1.0f) > 1e-3f)
+        return;
+    now = gh_now();
+    hh = gh_hash(pg, vin_n, gi_n);
+    for (i = 0; i < BP_N; i++) {
+        e = &bp_ent[i];
+        if (e->used && now - e->t_last < 0.02 && fabsf(A[3] - e->root[0]) < 0.02f && fabsf(A[7] - e->root[1]) < 0.02f && fabsf(A[11] - e->root[2]) < 0.02f) {
+            ei = i;
+            same = 1;
+            for (k = 0; k < e->nsig; k++)
+                if (e->sig[k] == hh)
+                    same = 0;                                   /* one of his batches again: a new pass */
+            break;
+        }
+    }
+    if (ei < 0) {                                               /* the same man a little later (he moved), or a new one */
+        for (i = 0; i < BP_N; i++) {
+            float dx, dy, d;
+            e = &bp_ent[i];
+            if (!e->used || now - e->t_last < 0.02 || now - e->t_last > 0.5)
+                continue;
+            dx = A[3] - e->root[0]; dy = A[7] - e->root[1];
+            d = sqrtf(dx * dx + dy * dy);
+            if (d < bd) { bd = d; ei = i; }
+        }
+        if (ei < 0) {
+            double oldest = 1e30;
+            for (i = 0; i < BP_N; i++)
+                if (!bp_ent[i].used) { ei = i; break; }
+            if (ei < 0)
+                for (i = 0; i < BP_N; i++)
+                    if (bp_ent[i].t_last < oldest) { oldest = bp_ent[i].t_last; ei = i; }
+            memset(&bp_ent[ei], 0, sizeof bp_ent[ei]);
+            bp_ent[ei].used = 1;
+            same = 1;
+        }
+    }
+    e = &bp_ent[ei];
+    if (!same) {                                                /* the pass ended: publish it, start the next */
+        if (e->nsig > 0) {
+            e->seq++;
+            e->pub = e->cur;
+            e->proot[0] = e->root[0]; e->proot[1] = e->root[1]; e->proot[2] = e->root[2];
+            e->t_pub = e->t_last;
+            e->seq++;
+        }
+        memset(&e->cur, 0, sizeof e->cur);
+        e->nsig = 0;
+    }
+    e->root[0] = A[3]; e->root[1] = A[7]; e->root[2] = A[11];
+    e->t_last = now;
+    if (e->nsig < 12)
+        e->sig[e->nsig++] = hh;
+    for (v = 0; v < vin_n; v += 2) {
+        const float *p = pg->vin[(size_t)v * pg->nused + pg->slot[0]];
+        const float *bi = pg->vin[(size_t)v * pg->nused + pg->slot[4]];
+        const float *m;
+        float o0, o1, o2, zz;
+        int row = (int)(bi[0] + 96.5f), bin;
+        if (row < 0 || row > 53)
+            continue;
+        m = &c[0][0] + row * 4;
+        o0 = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
+        o1 = m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7];
+        o2 = m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11];
+        zz = o2 + 0.6f;
+        if (zz < 0.0f)
+            continue;
+        bin = (int)(zz * 10.0f);
+        if (bin >= BP_BINS)
+            continue;
+        e->cur.n[bin]++;
+        e->cur.sx[bin] += A[0] * o0 + A[1] * o1 + A[2] * o2;
+        e->cur.sy[bin] += A[4] * o0 + A[5] * o1 + A[6] * o2;
+    }
+}
+
+/* The visible body of the soldier whose root the game knows: out = lowest z, highest z (relative to that root), torso centre x, y
+ * (relative), the published root's distance, the vertex count. 0 when no fresh data. */
+int nv2a_body_query(float rx, float ry, float rz, float *out)
+{
+    int i, ei = -1, tries;
+    float bd = 1.5f;
+    BpAcc a;
+    float pr[3];
+    double now = gh_now();
+    for (i = 0; i < BP_N; i++) {
+        const BpEnt *e = &bp_ent[i];
+        float dx, dy, d;
+        if (!e->used || e->t_pub <= 0.0 || now - e->t_pub > 0.4 || fabsf(e->proot[2] - rz) > 2.0f)
+            continue;
+        dx = e->proot[0] - rx; dy = e->proot[1] - ry;
+        d = sqrtf(dx * dx + dy * dy);
+        if (d < bd) { bd = d; ei = i; }
+    }
+    if (ei < 0)
+        return 0;
+    for (tries = 0; tries < 3; tries++) {
+        unsigned s0 = bp_ent[ei].seq;
+        if (s0 & 1u)
+            continue;
+        a = bp_ent[ei].pub;
+        pr[0] = bp_ent[ei].proot[0]; pr[1] = bp_ent[ei].proot[1]; pr[2] = bp_ent[ei].proot[2];
+        if (bp_ent[ei].seq == s0)
+            break;
+    }
+    if (tries >= 3)
+        return 0;
+    {
+        int lo = -1, hi = -1, j;
+        unsigned tot = 0, nb = 0;
+        float sx = 0.0f, sy = 0.0f, zmin, zmax, h;
+        for (j = 0; j < BP_BINS; j++) {
+            tot += a.n[j];
+            if (a.n[j] >= 3) {
+                if (lo < 0) lo = j;
+                hi = j;
+            }
+        }
+        if (lo < 0 || tot < 60)
+            return 0;
+        zmin = (float)lo * 0.1f - 0.6f;
+        zmax = (float)(hi + 1) * 0.1f - 0.6f;
+        h = zmax - zmin;
+        for (j = 0; j < BP_BINS; j++) {
+            float zc = (float)j * 0.1f - 0.6f + 0.05f;
+            if (a.n[j] && zc >= zmin + 0.3f * h && zc <= zmin + 0.8f * h) {
+                sx += a.sx[j]; sy += a.sy[j]; nb += a.n[j];
+            }
+        }
+        if (!nb)
+            return 0;
+        out[0] = zmin; out[1] = zmax;
+        out[2] = sx / (float)nb; out[3] = sy / (float)nb;
+        out[4] = bd; out[5] = (float)tot;
+    }
+    return 1;
+}
+
+/* CORPSE GHOST (2026-12-04, "Keep corpses"). Keeping the game's own dead soldier alive broke everything that expects it gone after ~2 s (pools,
+ * AI, spawner, sound), so the game now deletes him as always and this renders a frozen copy instead.
+ *   Track    The game says which soldiers just died and where their root is (nv2a_cg_track, each frame). Every 4th frame, in the main pass
+ *            (the draw's view has the camera's eye: nv2a_cg_view), the skinned batches whose object matrix A sits at that root are copied into
+ *            the soldier's "current" snapshot (vertices, indices, program, state, ALL constants); at the next frame it becomes the "good" one.
+ *   Commit   The game's delete command for that soldier calls nv2a_cg_commit just before the delete: the good snapshot becomes a ghost.
+ *   Draw     At the 2nd main-pass draw of every frame the ghosts near the camera are drawn: the program reads K = SP * V * A (c[164..167]) with
+ *            SP learned from any live soldier batch (SP = K * A^-1 * V^-1, as for the first-person body), V the current view, A the body's own.
+ * Everything is cached in host memory; the game keeps no object, so pools, AI, spawner and sound stay vanilla. */
+typedef struct { volatile int on; volatile uint32_t frame; float eye[3]; } NvCg;
+static NvCg g_nv_cg;
+#define CG_TRK 48
+#define CG_GH 128
+#define CG_MAXB 8
+typedef struct {
+    int nb;
+    GhBatch b[CG_MAXB];
+    float cst[CG_MAXB][192][4];
+    float A[12];                                                /* object -> world, rows of c[168..170] */
+} CgSnap;
+typedef struct {
+    int used; uint32_t id; float root[3]; CgSnap *cur, *good; uint32_t cur_frame;
+    float near_d, near_a[3], eye_min;                           /* DIAG for the delete line: nearest skinned A to his root, best eye match seen near him */
+    unsigned skin_near, eye_near, matched, frames_gated;
+    int maxpass;
+} CgTrk;
+static CgTrk cg_trk[CG_TRK];
+static CgSnap *cg_gh[CG_GH];
+static int cg_ngh, cg_gh_max = 30, cg_ntrk;
+static float cg_sp[16];
+static int cg_sp_ok;
+static uint32_t cg_sp_frame = 0xFFFFFFFFu, cg_last_frame = 0xFFFFFFFFu, cg_drawn_frame = 0xFFFFFFFFu, cg_n_eye;
+static uint32_t cg_stat_cap, cg_stat_commit, cg_stat_nogood, cg_stat_draw, cg_stat_texbad;
+static float cg_dbg_eye = 1e30f, cg_dbg_near = 1e30f, cg_dbg_a[3], cg_dbg_r[3], cg_last_e2 = 1e30f;
+static unsigned cg_dbg_skin, cg_dbg_skin_eye, cg_dbg_views;
+/* SOLDIER MONITOR (RECOMP_SOLDIER_MON=1, game_patches.c cg_mon_*): frozen-pose alarm per body root, timings, which trigger drew the ghosts */
+static volatile int cg_mon, cg_skip;
+static volatile int cg_close_last;
+static uint32_t cg_skin_frame = 0xFFFFFFFFu, cg_prev_ngh_frame = 0xFFFFFFFFu;
+static unsigned cg_path_skin, cg_path_fallback, cg_path_none, cg_replays;
+static double cg_rep_sum, cg_rep_max, cg_cap_sum, cg_cap_max;
+static unsigned cg_cap_n;
+#define CG_FZ 48
+typedef struct { int used; float root[3]; uint64_t cur, last; double t_change, t_seen; uint32_t cur_frame; } CgFz;
+static CgFz cg_fz[CG_FZ];
+static CRITICAL_SECTION cg_cs;
+static volatile LONG cg_cs_state;
+
+static void cg_lock(void)
+{
+    if (InterlockedCompareExchange(&cg_cs_state, 1, 0) == 0) {
+        InitializeCriticalSection(&cg_cs);
+        InterlockedExchange(&cg_cs_state, 2);
+    } else
+        while (cg_cs_state != 2)
+            Sleep(0);
+    EnterCriticalSection(&cg_cs);
+}
+static void cg_unlock(void) { LeaveCriticalSection(&cg_cs); }
+
+static void cg_snap_clear(CgSnap *s)
+{
+    int i;
+    for (i = 0; i < s->nb; i++) {
+        free(s->b[i].vin);
+        free(s->b[i].gi);
+        s->b[i].vin = NULL;
+        s->b[i].gi = NULL;
+    }
+    s->nb = 0;
+}
+static void cg_snap_free(CgSnap *s)
+{
+    if (s) {
+        cg_snap_clear(s);
+        free(s);
+    }
+}
+static void cg_trk_drop(CgTrk *t)
+{
+    cg_snap_free(t->cur);
+    cg_snap_free(t->good);
+    memset(t, 0, sizeof *t);
+}
+
+void nv2a_cg_set_enabled(int on)
+{
+    g_nv_cg.on = on;
+}
+void nv2a_cg_view(const float *eye)
+{
+    memcpy(g_nv_cg.eye, eye, sizeof g_nv_cg.eye);
+    g_nv_cg.frame++;
+}
+void nv2a_cg_track(uint32_t id, const float *root)
+{
+    int i, fr = -1;
+    cg_lock();
+    for (i = 0; i < CG_TRK; i++) {
+        if (cg_trk[i].used && cg_trk[i].id == id) {
+            memcpy(cg_trk[i].root, root, sizeof cg_trk[i].root);
+            cg_unlock();
+            return;
+        }
+        if (!cg_trk[i].used && fr < 0)
+            fr = i;
+    }
+    if (fr >= 0) {
+        memset(&cg_trk[fr], 0, sizeof cg_trk[fr]);
+        cg_trk[fr].used = 1;
+        cg_trk[fr].near_d = 1e30f;
+        cg_trk[fr].eye_min = 1e30f;
+        cg_trk[fr].id = id;
+        memcpy(cg_trk[fr].root, root, sizeof cg_trk[fr].root);
+        cg_ntrk++;
+    }
+    cg_unlock();
+}
+void nv2a_cg_untrack(uint32_t id)
+{
+    int i;
+    cg_lock();
+    for (i = 0; i < CG_TRK; i++)
+        if (cg_trk[i].used && cg_trk[i].id == id) {
+            cg_trk_drop(&cg_trk[i]);
+            cg_ntrk--;
+            break;
+        }
+    cg_unlock();
+}
+/* The soldier is about to be deleted: his last good snapshot becomes a ghost. 1 = a ghost was made. */
+int nv2a_cg_commit(uint32_t id, char *info, int infosz)
+{
+    int i, r = 0;
+    cg_lock();
+    for (i = 0; i < CG_TRK; i++)
+        if (cg_trk[i].used && cg_trk[i].id == id) {
+            CgTrk *t = &cg_trk[i];
+            if (info && infosz > 0)
+                snprintf(info, (size_t)infosz, "nearest skinned A %.2f m (A %.1f %.1f %.1f, root %.1f %.1f %.1f) | skinned near %u, in main pass %u, best eye^2 %.3f | matched %u, largest pass %d, snapshots %s",
+                         (double)t->near_d, (double)t->near_a[0], (double)t->near_a[1], (double)t->near_a[2], (double)t->root[0], (double)t->root[1],
+                         (double)t->root[2], t->skin_near, t->eye_near, (double)t->eye_min, t->matched, t->maxpass, t->good ? "yes" : "none");
+            if (t->good && t->good->nb >= 1) {
+                if (cg_ngh >= cg_gh_max && cg_ngh > 0) {
+                    cg_snap_free(cg_gh[0]);
+                    memmove(cg_gh, cg_gh + 1, (size_t)(cg_ngh - 1) * sizeof cg_gh[0]);
+                    cg_ngh--;
+                }
+                if (cg_ngh < CG_GH) {
+                    cg_gh[cg_ngh++] = t->good;
+                    t->good = NULL;
+                    r = 1;
+                    cg_stat_commit++;
+                }
+            } else
+                cg_stat_nogood++;
+            cg_trk_drop(t);
+            cg_ntrk--;
+            break;
+        }
+    cg_unlock();
+    return r;
+}
+void nv2a_cg_clear(void)
+{
+    int i;
+    cg_lock();
+    for (i = 0; i < CG_TRK; i++)
+        if (cg_trk[i].used)
+            cg_trk_drop(&cg_trk[i]);
+    cg_ntrk = 0;
+    for (i = 0; i < cg_ngh; i++)
+        cg_snap_free(cg_gh[i]);
+    cg_ngh = 0;
+    cg_unlock();
+}
+void nv2a_cg_limit(int n)
+{
+    cg_lock();
+    cg_gh_max = n < 1 ? 1 : n > CG_GH ? CG_GH : n;
+    while (cg_ngh > cg_gh_max) {
+        cg_snap_free(cg_gh[0]);
+        memmove(cg_gh, cg_gh + 1, (size_t)(cg_ngh - 1) * sizeof cg_gh[0]);
+        cg_ngh--;
+    }
+    cg_unlock();
+}
+void nv2a_cg_stats(int *ghosts, int *tracked, unsigned *cap, unsigned *commit, unsigned *nogood, unsigned *draw, unsigned *texbad)
+{
+    *ghosts = cg_ngh; *tracked = cg_ntrk; *cap = cg_stat_cap; *commit = cg_stat_commit; *nogood = cg_stat_nogood; *draw = cg_stat_draw;
+    *texbad = cg_stat_texbad;
+}
+
+/* The main pass: a draw with a valid view in c[160..163] (unit rotation rows, bottom row 0 0 0 1) whose colour target is the biggest seen (the screen;
+ * shadow maps and the like are smaller). The camera eye fed by the game was NOT usable (it read as the world origin in the log). */
+static uint32_t cg_main_w, cg_main_h;
+static int cg_eye_match(const Nv2aGpuState *st, const float (*c)[4])
+{
+    int i;
+    if (c[163][0] != 0.0f || c[163][1] != 0.0f || c[163][2] != 0.0f || c[163][3] != 1.0f)
+        return 0;
+    for (i = 0; i < 3; i++) {
+        float l = c[160 + i][0] * c[160 + i][0] + c[160 + i][1] * c[160 + i][1] + c[160 + i][2] * c[160 + i][2];
+        if (!(l > 0.96f && l < 1.04f))
+            return 0;
+    }
+    if ((uint64_t)st->color.width * st->color.height > (uint64_t)cg_main_w * cg_main_h) {
+        cg_main_w = st->color.width;
+        cg_main_h = st->color.height;
+        fprintf(stderr, "[CGHOST] main colour target is now %ux%u\n", (unsigned)cg_main_w, (unsigned)cg_main_h);
+    }
+    cg_last_e2 = 0.0f;
+    return st->color.width == cg_main_w && st->color.height == cg_main_h;
+}
+
+/* DIAG for the log line: how close the draws' views came to the fed eye (squared metres), skinned batches seen, in the main pass, and the nearest
+ * tracked soldier to any skinned batch (xy metres) with both positions */
+void nv2a_cg_diag(float *eye2, unsigned *skin, unsigned *skin_eye, float *near_xy, float *a3, float *r3, unsigned *views)
+{
+    int i;
+    *eye2 = cg_dbg_eye; *skin = cg_dbg_skin; *skin_eye = cg_dbg_skin_eye; *near_xy = cg_dbg_near; *views = cg_dbg_views;
+    for (i = 0; i < 3; i++) { a3[i] = cg_dbg_a[i]; r3[i] = cg_dbg_r[i]; }
+    cg_dbg_eye = 1e30f; cg_dbg_skin = cg_dbg_skin_eye = 0; cg_dbg_near = 1e30f; cg_dbg_views = 0;
+}
+
+void nv2a_cg_mon_set(int on) { cg_mon = on; }
+void nv2a_cg_skip_set(int on) { cg_skip = on; }
+int nv2a_cg_close(void) { return cg_close_last; }
+/* out: x y z seconds-unchanged per body that was drawn in the last 0.3 s with the same pose for >= minsec seconds */
+int nv2a_cg_frozen(float *out, int max, double minsec)
+{
+    int i, n = 0;
+    double now = gh_now();
+    cg_lock();
+    for (i = 0; i < CG_FZ && n < max; i++) {
+        const CgFz *e = &cg_fz[i];
+        if (e->used && now - e->t_seen < 0.3 && now - e->t_change >= minsec) {
+            out[n * 4 + 0] = e->root[0]; out[n * 4 + 1] = e->root[1]; out[n * 4 + 2] = e->root[2];
+            out[n * 4 + 3] = (float)(now - e->t_change);
+            n++;
+        }
+    }
+    cg_unlock();
+    return n;
+}
+void nv2a_cg_timing(double *rep_avg, double *rep_max, double *cap_avg, double *cap_max, unsigned *path_skin, unsigned *path_fb, unsigned *path_none, unsigned *replays)
+{
+    *rep_avg = cg_replays ? cg_rep_sum / cg_replays * 1000.0 : 0.0;
+    *rep_max = cg_rep_max * 1000.0;
+    *cap_avg = cg_cap_n ? cg_cap_sum / cg_cap_n * 1000.0 : 0.0;
+    *cap_max = cg_cap_max * 1000.0;
+    *path_skin = cg_path_skin; *path_fb = cg_path_fallback; *path_none = cg_path_none; *replays = cg_replays;
+    cg_rep_max = cg_cap_max = 0.0;
+}
+/* a skinned body drawn in the main pass: remember whether its pose (the bone palette c[0..55], batches summed over the frame) changed */
+static void cg_fz_note(const float (*c)[4], uint32_t frame)
+{
+    int i, k, ei = -1;
+    float bd = 0.5f;
+    uint64_t h = 1469598103934665603ull;
+    double now = gh_now();
+    CgFz *e;
+    for (i = 0; i < 56; i++)
+        for (k = 0; k < 4; k++) {
+            uint32_t q = (uint32_t)(int32_t)(c[i][k] * 4096.0f);
+            h = (h ^ q) * 1099511628211ull;
+        }
+    cg_lock();
+    for (i = 0; i < CG_FZ; i++) {
+        float dx, dy;
+        e = &cg_fz[i];
+        if (!e->used || now - e->t_seen > 1.0)
+            continue;
+        dx = c[168][3] - e->root[0]; dy = c[169][3] - e->root[1];
+        if (sqrtf(dx * dx + dy * dy) < bd && fabsf(c[170][3] - e->root[2]) < 1.0f) {
+            bd = sqrtf(dx * dx + dy * dy);
+            ei = i;
+        }
+    }
+    if (ei < 0) {
+        for (i = 0; i < CG_FZ; i++)
+            if (!cg_fz[i].used || now - cg_fz[i].t_seen > 1.0) { ei = i; break; }
+        if (ei < 0) {
+            cg_unlock();
+            return;
+        }
+        memset(&cg_fz[ei], 0, sizeof cg_fz[ei]);
+        cg_fz[ei].used = 1;
+        cg_fz[ei].t_change = now;
+        cg_fz[ei].cur_frame = frame;
+    }
+    e = &cg_fz[ei];
+    if (e->cur_frame != frame) {                                /* a new frame for this body: was the last one different from the one before? */
+        if (e->cur != e->last)
+            e->t_change = now;
+        e->last = e->cur;
+        e->cur = 0;
+        e->cur_frame = frame;
+    }
+    e->cur += h;
+    e->t_seen = now;
+    e->root[0] = c[168][3]; e->root[1] = c[169][3]; e->root[2] = c[170][3];
+    cg_unlock();
+}
+
+static void cg_frame_begin(void)
+{
+    int i;
+    cg_n_eye = 0;
+    if (cg_ngh && cg_prev_ngh_frame != 0xFFFFFFFFu && cg_drawn_frame != cg_prev_ngh_frame)
+        cg_path_none++;                                         /* ghosts existed last frame and no trigger drew them */
+    cg_prev_ngh_frame = cg_ngh ? cg_last_frame : 0xFFFFFFFFu;
+    cg_lock();
+    for (i = 0; i < CG_TRK; i++) {
+        CgTrk *t = &cg_trk[i];
+        if (!t->used || !t->cur || !t->cur->nb)
+            continue;
+        if (t->cur->nb >= t->maxpass) {                         /* a pass with as many batches as the most ever seen is a complete body (some models draw only 2) */
+            CgSnap *tmp = t->good;
+            t->good = t->cur;
+            t->cur = tmp;
+            cg_stat_cap++;
+        }
+        if (t->cur)
+            cg_snap_clear(t->cur);
+    }
+    cg_unlock();
+}
+
+static void cg_add_batch(CgSnap *s, const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint32_t vin_n, const uint32_t *gi, uint32_t gi_n, uint64_t hh)
+{
+    GhBatch *b;
+    int i, k;
+    if (s->nb >= CG_MAXB || pg->nins > 40 || !st->prog || vin_n > 40000 || pg->nused > 16)
+        return;
+    for (i = 0; i < s->nb; i++)
+        if (s->b[i].hash == hh)
+            return;
+    for (k = 0; k < 4; k++)
+        if (st->tex[k].valid && st->tex[k].from_surface)
+            return;
+    b = &s->b[s->nb];
+    b->vin = (float *)malloc((size_t)vin_n * pg->nused * 16);
+    b->gi = (uint32_t *)malloc((size_t)gi_n * 4);
+    if (!b->vin || !b->gi) {
+        free(b->vin);
+        free(b->gi);
+        b->vin = NULL;
+        b->gi = NULL;
+        return;
+    }
+    memcpy(b->vin, pg->vin, (size_t)vin_n * pg->nused * 16);
+    memcpy(b->gi, gi, (size_t)gi_n * 4);
+    b->hash = hh;
+    b->vin_n = vin_n;
+    b->nused = pg->nused;
+    memcpy(b->slot, pg->slot, sizeof b->slot);
+    b->gi_n = gi_n;
+    b->nins = pg->nins;
+    b->prog_ver = pg->prog_version;
+    memcpy(b->prog, pg->prog, (size_t)pg->nins * 16);
+    b->st = *st;
+    b->rcp = *st->prog;
+    b->st.prog = &b->rcp;
+    memcpy(s->cst[s->nb], pg->consts, sizeof s->cst[0]);
+    s->nb++;
+}
+
+/* Draw every ghost near the camera. V = the main pass's view. */
+static void cg_replay(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, const float V[16])
+{
+    static uint32_t ver;
+    static float gc[192][4];
+    int n, drawn = 0, closen = 0;
+    double t0 = cg_mon ? gh_now() : 0.0;
+    cg_drawn_frame = s_gpu.flips;
+    cg_replays++;
+    if (cg_skip) {                                              /* the monitor takes a picture without the ghosts */
+        cg_close_last = 0;
+        return;
+    }
+    cg_lock();
+    for (n = cg_ngh - 1; n >= 0 && drawn < 32; n--) {
+        CgSnap *s = cg_gh[n];
+        float Ap[16], T[16], Cp[16], w;
+        int i2, k, bad = 0;
+        uint32_t r, b;
+        for (i2 = 0; i2 < s->nb && !bad; i2++)                  /* the textures of the copy must still be what they were */
+            for (k = 0; k < 4; k++) {
+                const Nv2aGpuTexture *g = &s->b[i2].st.tex[k];
+                if (g->valid && !g->from_surface) {
+                    const TexDec *td = &s_texdec_tab[g->slot];
+                    if (td->version != g->version || td->argb != g->argb)
+                        bad = 1;
+                }
+            }
+        if (bad) {                                              /* a texture slot was reused: this copy is useless */
+            cg_stat_texbad++;
+            cg_snap_free(s);
+            memmove(cg_gh + n, cg_gh + n + 1, (size_t)(cg_ngh - n - 1) * sizeof cg_gh[0]);
+            cg_ngh--;
+            continue;
+        }
+        memset(Ap, 0, sizeof Ap);
+        memcpy(Ap, s->A, sizeof s->A);
+        Ap[15] = 1.0f;
+        gh_m4mul(T, V, Ap);
+        gh_m4mul(Cp, cg_sp, T);                                 /* K' = SP * V * A */
+        w = Cp[14] * 0.9f + Cp[15];
+        if (w < -1.0f || w > 90.0f)                             /* behind the camera, or too far */
+            continue;
+        if (w > 2.0f && w < 20.0f)
+            closen++;
+        for (i2 = 0; i2 < s->nb; i2++)                          /* keep the decodes from being evicted */
+            for (k = 0; k < 4; k++) {
+                const Nv2aGpuTexture *g = &s->b[i2].st.tex[k];
+                if (g->valid && !g->from_surface)
+                    s_texdec_tab[g->slot].used = s_texdec_tick;
+            }
+        for (i2 = 0; i2 < s->nb; i2++) {
+            const GhBatch *gb = &s->b[i2];
+            Nv2aGpuState s2 = gb->st;
+            Nv2aGpuProgram g2 = *pg;
+            memcpy(gc, s->cst[i2], sizeof gc);
+            for (r = 0; r < 4; r++)
+                for (b = 0; b < 4; b++) {
+                    gc[160 + r][b] = V[r * 4 + b];
+                    gc[164 + r][b] = Cp[r * 4 + b];
+                }
+            s2.prog = &s->b[i2].rcp;
+            s2.color = st->color;
+            s2.zeta_va = st->zeta_va;
+            s2.zscale = st->zscale;
+            s2.clip_x = st->clip_x; s2.clip_y = st->clip_y; s2.clip_w = st->clip_w; s2.clip_h = st->clip_h;
+            s2.trace = 0;
+            g2.prog = (const uint32_t (*)[4])gb->prog;
+            g2.nins = gb->nins;
+            g2.prog_version = gb->prog_ver;
+            g2.vin = (const float (*)[4])gb->vin;
+            g2.nused = gb->nused;
+            memcpy(g2.slot, gb->slot, sizeof g2.slot);
+            g2.consts = (const float (*)[4])gc;
+            g2.const_version = 0xE0000000u + (++ver & 0x0FFFFFFFu);
+            nv2a_gpu_draw_program(&s2, &g2, gb->vin_n, gb->gi, gb->gi_n);
+        }
+        drawn++;
+        cg_stat_draw++;
+    }
+    cg_unlock();
+    cg_close_last = closen;
+    if (cg_mon) {
+        double dt = gh_now() - t0;
+        cg_rep_sum += dt;
+        if (dt > cg_rep_max)
+            cg_rep_max = dt;
+    }
+}
+
+static void cg_hook(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint32_t vin_n, const uint32_t *gi, uint32_t gi_n)
+{
+    const float (*c)[4] = pg->consts;
+    float C[16], A[16], K[16];
+    int em;
+    uint32_t r, b, frame = s_gpu.flips;                       /* the renderer's own frame (the game's counter can run ahead of what is drawn) */
+    if (!c)
+        return;
+    if (frame != cg_last_frame) {
+        cg_last_frame = frame;
+        cg_frame_begin();
+    }
+    cg_dbg_views++;
+    cg_last_e2 = 1e30f;
+    em = cg_eye_match(st, c);
+    if (pg->nins == 34 && s_u_used == 0x1Fu && gi_n && vin_n && cg_ntrk) {   /* DIAG: any skinned body, nearest tracked soldier */
+        int i;
+        cg_dbg_skin++;
+        cg_lock();
+        for (i = 0; i < CG_TRK; i++)
+            if (cg_trk[i].used) {
+                CgTrk *t = &cg_trk[i];
+                float dx = c[168][3] - t->root[0], dy = c[169][3] - t->root[1], d = sqrtf(dx * dx + dy * dy);
+                if (d < cg_dbg_near) {
+                    cg_dbg_near = d;
+                    cg_dbg_a[0] = c[168][3]; cg_dbg_a[1] = c[169][3]; cg_dbg_a[2] = c[170][3];
+                    cg_dbg_r[0] = t->root[0]; cg_dbg_r[1] = t->root[1]; cg_dbg_r[2] = t->root[2];
+                }
+                if (d < t->near_d) {
+                    t->near_d = d;
+                    t->near_a[0] = c[168][3]; t->near_a[1] = c[169][3]; t->near_a[2] = c[170][3];
+                }
+                if (d < 4.0f) {
+                    t->skin_near++;
+                    if (em)
+                        t->eye_near++;
+                    if (cg_last_e2 < t->eye_min)
+                        t->eye_min = cg_last_e2;
+                }
+            }
+        cg_unlock();
+    }
+    if (!em)
+        return;
+    cg_n_eye++;
+    if (pg->nins == 34 && s_u_used == 0x1Fu && gi_n && vin_n)
+        cg_dbg_skin_eye++;
+    if (pg->nins == 34 && s_u_used == 0x1Fu && gi_n && vin_n) {          /* a skinned body */
+        for (r = 0; r < 4; r++)
+            for (b = 0; b < 4; b++) {
+                C[r * 4 + b] = c[160 + r][b];
+                A[r * 4 + b] = c[168 + r][b];
+                K[r * 4 + b] = c[164 + r][b];
+            }
+        if (A[12] == 0.0f && A[13] == 0.0f && A[14] == 0.0f && A[15] == 1.0f) {
+            float l1 = A[0] * A[0] + A[1] * A[1] + A[2] * A[2];
+            if (l1 > 0.96f && l1 < 1.04f) {
+                if (cg_sp_frame != frame) {                     /* SP = K * A^-1 * V^-1, once a frame */
+                    float Ai[16], Ci[16], T[16];
+                    if (gh_m4inv(Ai, A) && gh_m4inv(Ci, C)) {
+                        gh_m4mul(T, K, Ai);
+                        gh_m4mul(T, T, Ci);
+                        memcpy(cg_sp, T, sizeof cg_sp);
+                        cg_sp_ok = 1;
+                        cg_sp_frame = frame;
+                    }
+                }
+                cg_skin_frame = frame;
+                if (cg_mon)
+                    cg_fz_note(c, frame);
+                if (cg_ngh && cg_sp_ok && cg_drawn_frame != frame) {   /* the ghosts go right after the first body of the main pass: the weapon pass, sky and shadows come elsewhere */
+                    cg_path_skin++;
+                    cg_replay(st, pg, C);
+                }
+                if (cg_ntrk && (frame & 3u) == 0u) {
+                    int i;
+                    CgTrk *bt = NULL;
+                    float bd = 1.2f;
+                    double tc0 = cg_mon ? gh_now() : 0.0;
+                    cg_lock();
+                    for (i = 0; i < CG_TRK; i++) {
+                        CgTrk *t = &cg_trk[i];
+                        float dx, dy;
+                        if (!t->used)
+                            continue;
+                        if (t->cur && t->cur->nb && t->cur_frame == frame) {   /* his pass is running: only his own batches (same object matrix) */
+                            if (fabsf(A[3] - t->cur->A[3]) < 1e-3f && fabsf(A[7] - t->cur->A[7]) < 1e-3f && fabsf(A[11] - t->cur->A[11]) < 1e-3f) {
+                                bt = t;
+                                break;
+                            }
+                            continue;
+                        }
+                        dx = A[3] - t->root[0]; dy = A[7] - t->root[1];
+                        if (sqrtf(dx * dx + dy * dy) < bd && fabsf(A[11] - t->root[2]) < 3.0f) {
+                            bd = sqrtf(dx * dx + dy * dy);
+                            bt = t;
+                        }
+                    }
+                    if (bt) {
+                        if (!bt->cur)
+                            bt->cur = (CgSnap *)calloc(1, sizeof(CgSnap));
+                        if (bt->cur) {
+                            if (!bt->cur->nb) {
+                                bt->cur_frame = frame;
+                                for (r = 0; r < 12; r++)
+                                    bt->cur->A[r] = A[r];
+                            }
+                            cg_add_batch(bt->cur, st, pg, vin_n, gi, gi_n, gh_hash(pg, vin_n, gi_n));
+                            bt->matched++;
+                            if (bt->cur->nb > bt->maxpass)
+                                bt->maxpass = bt->cur->nb;
+                        }
+                    }
+                    cg_unlock();
+                    if (cg_mon && bt) {
+                        double dt = gh_now() - tc0;
+                        cg_cap_sum += dt;
+                        cg_cap_n++;
+                        if (dt > cg_cap_max)
+                            cg_cap_max = dt;
+                    }
+                }
+            }
+        }
+    }
+    /* fallback: when the previous frame had no body in the main pass either, the ghosts are drawn at the 40th draw of the main pass */
+    if (cg_n_eye == 40 && cg_ngh && cg_sp_ok && cg_drawn_frame != frame && cg_skin_frame != frame && cg_skin_frame + 1u != frame) {
+        float V[16];
+        for (r = 0; r < 4; r++)
+            for (b = 0; b < 4; b++)
+                V[r * 4 + b] = c[160 + r][b];
+        cg_path_fallback++;
+        cg_replay(st, pg, V);
+    }
+}
+
+/* MULTIPLAYER BODY RECORDER (RECOMP_MPBODY_REC=<folder>): every skinned world body draw (34-op skin program, attribute mask 0x1F,
+ * unit object and view rotations: not the first-person hands, not the weapon pass) is written to <folder>\mpbody_rec.bin, so the
+ * multiplayer soldier (Body_MAinfantry and the rest, which the campaign levels do not load) can be drawn later from files as the co-op
+ * players' body. Chunks: [tag u32][size u32][payload]:
+ *   'MESH' once per batch hash: hash u64, vin_n, nused, slot[16], gi_n, nins, 0, tex hash[4] u64, prog[nins][4], c[0..191]
+ *   'DATA' right after it: hash u64, vin (vin_n * nused * 4 floats), gi (gi_n u32)
+ *   'STAT' once per batch hash: hash u64, sizeof state, sizeof combiner, raw Nv2aGpuState, raw Nv2aRcProg (pointers in it are junk)
+ *   'TEXR' once per texture hash: hash u64, w, h, level-0 ARGB
+ *   'GIDX' when a batch's index list differs from its last one (max 64 per hash): hash u64, gi_n, gi
+ *   'POSE' every draw: time f64, renderer frame u32, pad u32, hash u64, A[12] (object -> world), C[12] (view), K[16] (clip = SP * C * A), pal c[0..71] (18 bones: rows 0..52 and 60..68; 56..59 = viewport)
+ * The bone palette rows 0..55 are in object space (the ghost body re-roots them with A), so a pose is reusable anywhere.
+ * RECOMP_MPBODY_MAX = file cap in MB (default 600). Log lines [MPBODY]. */
+static FILE *s_mpb_f;
+static int s_mpb_state;                     /* 0 not tried, 1 recording, -1 off / done */
+static uint64_t s_mpb_bytes, s_mpb_cap;
+static struct { uint64_t hash; uint32_t gi_n, gi_sum, ngi; } s_mpb_h[256];
+static int s_mpb_hn;
+static uint64_t s_mpb_tex[64];
+static int s_mpb_texn;
+static uint32_t s_mpb_npose, s_mpb_nmesh;
+
+static void mpb_chunk(uint32_t tag, const void *a, uint32_t na, const void *b, uint32_t nb, const void *c, uint32_t nc, const void *d, uint32_t nd)
+{
+    uint32_t hd[2];
+    hd[0] = tag;
+    hd[1] = na + nb + nc + nd;
+    fwrite(hd, 4, 2, s_mpb_f);
+    if (na) fwrite(a, 1, na, s_mpb_f);
+    if (nb) fwrite(b, 1, nb, s_mpb_f);
+    if (nc) fwrite(c, 1, nc, s_mpb_f);
+    if (nd) fwrite(d, 1, nd, s_mpb_f);
+    s_mpb_bytes += 8 + (uint64_t)hd[1];
+}
+
+static void mpb_rec(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint32_t vin_n, const uint32_t *gi, uint32_t gi_n)
+{
+    static double t0, last_log;
+    const float (*c)[4] = pg->consts;
+    uint64_t hh, th[4];
+    uint32_t r, b, sum, k;
+    int i, hi = -1;
+    double now;
+    float AC[40];                         /* A rows 0..2, C rows 0..2, K rows 0..3 */
+    if (s_mpb_state < 0)
+        return;
+    if (s_mpb_state == 0) {
+        const char *dir = getenv("RECOMP_MPBODY_REC"), *mx = getenv("RECOMP_MPBODY_MAX");
+        char path[600];
+        s_mpb_state = -1;
+        if (!dir || !dir[0])
+            return;
+        CreateDirectoryA(dir, NULL);
+        snprintf(path, sizeof path, "%s\\mpbody_rec.bin", dir);
+        s_mpb_f = fopen(path, "wb");
+        if (!s_mpb_f) {
+            fprintf(stderr, "[MPBODY] cannot write %s\n", path);
+            return;
+        }
+        setvbuf(s_mpb_f, NULL, _IOFBF, 8u << 20);
+        s_mpb_cap = (uint64_t)(mx && atoi(mx) > 0 ? atoi(mx) : 600) << 20;
+        t0 = gh_now();
+        s_mpb_state = 1;
+        fprintf(stderr, "[MPBODY] recording skinned bodies to %s (cap %llu MB)\n", path, (unsigned long long)(s_mpb_cap >> 20));
+    }
+    if (pg->nins != 34 || s_u_used != 0x1Fu || !c || !gi_n || !vin_n || !pg->vin || pg->nused > 16 || g_nv_wpn_pass)
+        return;
+    if (c[171][0] != 0.0f || c[171][1] != 0.0f || c[171][2] != 0.0f || c[171][3] != 1.0f
+        || c[163][0] != 0.0f || c[163][1] != 0.0f || c[163][2] != 0.0f || c[163][3] != 1.0f)
+        return;
+    {
+        float l0 = c[160][0] * c[160][0] + c[160][1] * c[160][1] + c[160][2] * c[160][2];
+        float l1 = c[168][0] * c[168][0] + c[168][1] * c[168][1] + c[168][2] * c[168][2];
+        if (l0 < 0.96f || l0 > 1.04f || l1 < 0.96f || l1 > 1.04f)
+            return;
+    }
+    now = gh_now();
+    hh = gh_hash(pg, vin_n, gi_n);
+    for (i = 0; i < s_mpb_hn; i++)
+        if (s_mpb_h[i].hash == hh) {
+            hi = i;
+            break;
+        }
+    for (k = 0; k < 4; k++) {
+        th[k] = 0;
+        if (st->tex[k].valid && !st->tex[k].from_surface && st->tex[k].slot < TEXDEC_SLOTS) {
+            const TexDec *td = &s_texdec_tab[st->tex[k].slot];
+            th[k] = td->hash;
+            if (td->argb && td->nlv) {
+                int seen = 0;
+                for (i = 0; i < s_mpb_texn; i++)
+                    if (s_mpb_tex[i] == td->hash)
+                        seen = 1;
+                if (!seen && s_mpb_texn < 64) {
+                    uint32_t wh[2];
+                    s_mpb_tex[s_mpb_texn++] = td->hash;
+                    wh[0] = td->lv_w[0];
+                    wh[1] = td->lv_h[0];
+                    mpb_chunk(0x52584554u, &td->hash, 8, wh, 8, td->argb + td->lv_off[0], wh[0] * wh[1] * 4, NULL, 0);   /* 'TEXR' */
+                }
+            }
+        }
+    }
+    for (sum = 0, r = 0; r < gi_n; r++)
+        sum = sum * 31u + gi[r];
+    if (hi < 0 && s_mpb_hn < 256) {
+        uint32_t hd[21];
+        hi = s_mpb_hn++;
+        s_mpb_h[hi].hash = hh;
+        s_mpb_h[hi].gi_n = gi_n;
+        s_mpb_h[hi].gi_sum = sum;
+        s_mpb_h[hi].ngi = 0;
+        hd[0] = vin_n;
+        hd[1] = pg->nused;
+        memcpy(hd + 2, pg->slot, 64);
+        hd[18] = gi_n;
+        hd[19] = pg->nins;
+        hd[20] = 0;
+        {
+            uint8_t head[8 + 84 + 32];
+            memcpy(head, &hh, 8);
+            memcpy(head + 8, hd, 84);
+            memcpy(head + 92, th, 32);
+            mpb_chunk(0x4853454Du, head, sizeof head, pg->prog, pg->nins * 16, c, 192 * 16, NULL, 0);          /* 'MESH' head */
+            mpb_chunk(0x41544144u, &hh, 8, pg->vin, vin_n * pg->nused * 16, gi, gi_n * 4, NULL, 0);            /* 'DATA' vin + gi */
+        }
+        {
+            uint32_t sz[2] = { (uint32_t)sizeof(Nv2aGpuState), st->prog ? (uint32_t)sizeof(Nv2aRcProg) : 0u };
+            mpb_chunk(0x54415453u, &hh, 8, sz, 8, st, sz[0], st->prog, sz[1]);                                   /* 'STAT' */
+        }
+        s_mpb_nmesh++;
+        fprintf(stderr, "[MPBODY] new batch %016llX: %u verts, %u tris, tex %016llX %ux%u\n", (unsigned long long)hh, vin_n, gi_n / 3,
+                (unsigned long long)th[0], st->tex[0].valid ? st->tex[0].lv_w[0] : 0, st->tex[0].valid ? st->tex[0].lv_h[0] : 0);
+    } else if (hi >= 0 && (s_mpb_h[hi].gi_n != gi_n || s_mpb_h[hi].gi_sum != sum) && s_mpb_h[hi].ngi < 64) {
+        s_mpb_h[hi].gi_n = gi_n;
+        s_mpb_h[hi].gi_sum = sum;
+        s_mpb_h[hi].ngi++;
+        mpb_chunk(0x58444947u, &hh, 8, &gi_n, 4, gi, gi_n * 4, NULL, 0);                                          /* 'GIDX' */
+    }
+    {
+        struct { double t; uint32_t frame, pad; uint64_t hash; } ph;
+        ph.t = now - t0;
+        ph.frame = s_gpu.flips;
+        ph.pad = 0;
+        ph.hash = hh;
+        for (r = 0; r < 3; r++)
+            for (b = 0; b < 4; b++) {
+                AC[r * 4 + b] = c[168 + r][b];
+                AC[12 + r * 4 + b] = c[160 + r][b];
+            }
+        for (r = 0; r < 4; r++)
+            for (b = 0; b < 4; b++)
+                AC[24 + r * 4 + b] = c[164 + r][b];
+        mpb_chunk(0x45534F50u, &ph, sizeof ph, AC, sizeof AC, c, 72 * 16, NULL, 0);                               /* POSE: rows 0..71 (the multiplayer body uses 60..71, c[56..59] are the viewport) */
+        s_mpb_npose++;
+    }
+    if (now - last_log > 5.0) {
+        last_log = now;
+        fflush(s_mpb_f);                    /* the game is closed by the window: what is written stays */
+        fprintf(stderr, "[MPBODY] %u poses, %d batch kinds, %d textures, %.1f MB\n", s_mpb_npose, s_mpb_hn, s_mpb_texn, (double)s_mpb_bytes / 1048576.0);
+    }
+    if (s_mpb_bytes >= s_mpb_cap) {
+        fclose(s_mpb_f);
+        s_mpb_f = NULL;
+        s_mpb_state = -1;
+        fprintf(stderr, "[MPBODY] cap reached: recording stopped (%u poses, %d batch kinds)\n", s_mpb_npose, s_mpb_hn);
+    }
+}
+
+/* CO-OP PLAYER BODY. Each co-op player is drawn in the OTHER player's view with the multiplayer soldier, from mods\recomp\coopbody\body.bin
+ * (tools\mpbody\build_body.py, made from a RECOMP_MPBODY_REC recording): the batches (vertices, indices, the 34-op skin program), their
+ * textures (GPU slots CPB_SLOT0.., after the game's TEXDEC_SLOTS and the neck stump's) and a pose database (30 a second, features:
+ * forward / side speed in the body's frame, head top height, turn rate; bone palette rows 0..71 per batch, object space).
+ * The game side (coop.c) sends both players' feet (+0x90) and yaw (+0x110, model +Y = forward) every frame: nv2a_coopbody_player.
+ * Motion matching: playback runs on through the recorded stretch; every 0.1 s the sample whose features fit the player best is looked
+ * for and, when clearly better (or the stretch ends), the pose cross-fades to it in 0.2 s.
+ * Co-op, per half of the screen: see cpb_co below. Single player (his own body): the view's projection x view matrix PV = K * A^-1 of a draw of
+ * the main pass (K c[164..167], A c[168..171]; only a skinned draw writes them, every other one shows what the last skinned draw left: the arms or
+ * a soldier, in single player the same camera); its eye (where clip x = y = w = 0) tells whose view it is. The body is drawn there, K' = PV * A',
+ * with the render state and lighting constants of the last soldier batch of the main pass, the
+ * viewport rows c[56..59] and c[160..163] of the draw being looked at. Visual only. RECOMP_COOP_BODY=0 off. Log [CPB]. */
+#define CPB_SLOT0 1025u
+#define CPB_MAXB 4
+#define CPB_MAXT 4
+#define CPB_ROWS 72
+#define CPB_FADE 0.2
+typedef struct { uint64_t hash; uint32_t vin_n, nused, gi_n, slot[16], tex, nins; uint32_t prog[64][4]; float consts[192][4]; float *vin; uint32_t *gi; } CpbBatch;
+typedef struct { uint32_t *argb; uint32_t nlv, lv_off[16], lv_w[16], lv_h[16]; } CpbTex;
+static CpbBatch cpb_b[CPB_MAXB];
+static CpbTex cpb_t[CPB_MAXT];
+static int cpb_nb, cpb_nt, cpb_state;               /* state: 0 not loaded, 1 ready, -1 off */
+static float *cpb_feat, *cpb_pal, cpb_rate = 30.0f;
+static uint32_t cpb_ns;
+static SRWLOCK cpb_lock = SRWLOCK_INIT;
+static struct { int on; float pos[3], yaw; double t; } cpb_in[2];
+typedef struct {
+    int on;
+    float pos[3], yaw, ppos[3], pyaw, vel[2], yawr, eyeh;
+    double t_in, pt_in, eyeh_t, last;
+    double cur, from, fade, next_search;
+    int have_prev, started;
+    int idle;                                     /* 1 + stance while holding a still pose, 0 = moving */
+    int stance;                                   /* 0 standing, 1 crouched, 2 prone (from the eye height) */
+    int mclip, mfrom;                             /* MP clips: playing clip, clip faded from (-1 none) */
+    float mph, mfph, mfade, myaw;                 /* their phase (0..1), fade left (s), leg yaw now (rad) */
+    float pose[CPB_MAXB][CPB_ROWS][4];
+} CpbPl;
+static CpbPl cpb_pl[2];
+static float cpb_base_c[192][4];
+/* HI_ARMLIGHT: the arms' own constants (lights) of the weapon pass, kept each frame: his body is lit like his sleeves (his test 2026-12-16: the
+ * body's colour changed from place to place, yellow in one, purple in another, while the sleeves stayed olive; the soldiers' lighting is not the arms') */
+static float hib_arm_c[2][192][4];
+static uint32_t hib_arm_frame[2];
+static int hib_arm_ok[2], hib_armlight = 1;
+static unsigned hib_n_armlit;
+static int hib_fx = 1;                         /* RECOMP_HI_FX=0: the body without the hands' effects */
+static Nv2aGpuState cpb_base_st;
+static Nv2aRcProg cpb_base_rcp;
+static uint32_t cpb_base_frame, cpb_base_ver;
+static int cpb_base_ok, cpb_prog_same = -1;
+static const uint32_t (*cpb_base_prog)[4];
+static float cpb_vp[2][4][4], cpb_cand[16];   /* single player: his view's viewport rows c[56..59] (co-op: cpb_co_vp) */
+static int cpb_vp_ok[2];
+static uint32_t cpb_owner_frame[2];             /* renderer frame + 1 his view was drawn in */
+static uint32_t cpb_idle[3] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };   /* held still pose per stance (body.bin IDL1) */
+static uint32_t cpb_tva[2], cpb_th[2];           /* the colour target of cpb_vp (log) */
+static uint32_t cpb_n_othertgt;
+/* CO-OP: THE OTHER PLAYER'S BODY (his videos 2026-12-24: it vanished whenever no soldier was in the picture; a first repair failed in his game).
+ * The view used to be read from c[164..171] of every draw. Only the skinned soldiers' program loads those: in every other draw they hold what the
+ * last skinned draw left, and in a half without a soldier that is the arms of the OTHER player's weapon pass. Measured on 497 recorded world draws
+ * of a split screen (mesh_dump_mp): the right view in 28, another one in 369. What every world draw does carry is its own: c[0..3] = the
+ * world -> clip matrix it is drawn with (equal to the soldiers' to 1e-5), and c[58..59] = D3D's viewport, which names the half.
+ * So: a half's solid draws give its view (a soldier's c[164..171] too), and the body has ONE way into the picture, soldier or not: before the
+ * first blended draw that leaves the depth alone (smoke, glass, grass sprites), else before the main depth is cleared, else at the weapon marker,
+ * else when the other half begins or the HUD follows. Always while the world's depth is in the plane, always cut to the half's own rectangle. */
+typedef struct {
+    uint32_t frame;                              /* the renderer frame + 1 all of this is about */
+    int ok, cand_ok, sk;                         /* a view is known; one was seen once; a soldier's view was compared with it */
+    int n, nb, drawn, ndrawn;                    /* draws with a view since the last depth clear, and before it; the body is in since then; times it was put in */
+    unsigned seen, refused;                      /* solid draws of this half; views whose eye was not at this player */
+    float pv[16], cand[16], eyed;                /* the view, the last draw's, how far the refused eye was */
+    Nv2aGpuState st;                             /* colour, depth and their format of the half's world (only those are used) */
+} CpbCo;
+static CpbCo cpb_co[2];                          /* 0 = the top half (player 1 looks), 1 = the bottom one (player 2) */
+static uint32_t cpb_co_flip = 0xFFFFFFFFu;
+static int cpb_co_h = -1;                        /* the half that is being drawn */
+static float cpb_co_vp[2][4][4];                 /* c[56..59] of the half */
+static struct {
+    unsigned frames, where[5], out, miss, nview, nsold;   /* where: before the first blended draw, at the clear, at the marker, at the half's end, again after a clear */
+    float maxd, hdist;
+} cpb_co_lg[2];
+static unsigned cpb_co_nohalf;
+static int cpb_culled;                           /* the last cpb_draw_player: the body is outside the picture */
+static uint32_t cpb_frame = 0xFFFFFFFFu, cpb_main_w, cpb_main_h;
+static unsigned cpb_n_draw, cpb_n_pvskin, cpb_n_pvobj, cpb_n_noowner, cpb_n_cull, cpb_n_nobase, cpb_n_views;
+static double cpb_cost_sum, cpb_cost_max;
+/* FIRST-PERSON OWN BODY (single player, "Player body" On): player 1's own multiplayer soldier, drawn a little behind his eye without head, arms
+ * and hands (batch/bone cut made once from the bind pose, see cpb_fp_build), so looking down shows chest and legs that move with him. Fed by
+ * nv2a_fpbody_feed (recomp_manual.c fp_body). Not used while a second player is on (the split screen draws only the other player's body). */
+static uint32_t *cpb_fpgi[CPB_MAXB];
+static uint32_t cpb_fpgi_n[CPB_MAXB];
+static uint32_t *cpb_lowgi[CPB_MAXB];             /* crouched / prone: the legs only (the torso lies at his camera there and filled the view) */
+static uint32_t cpb_lowgi_n[CPB_MAXB];
+static uint32_t *cpb_neargi[CPB_MAXB];            /* per frame: the kept list minus the triangles too near the camera (cpb_near_filter) */
+static float *cpb_nearw[CPB_MAXB];
+static float cpb_fp_wmin = 0.28f;                 /* RECOMP_FP_WMIN: triangles with a vertex nearer than this to his camera (along the view) are not drawn */
+static float cpb_fp_crouchback = 0.10f;           /* RECOMP_FP_CROUCHBACK: the body goes this much further back while crouched */
+static unsigned cpb_near_in, cpb_near_out;
+static double cpb_srch_max;                       /* worst motion search of the last 5 s (log) */
+static float cpb_dbg_near;                       /* the view's near plane as the PV gives it: where clip z is 0 along the view axis */
+static int cpb_fp_low = 1;                       /* RECOMP_FP_LOWBODY=0: no body at all while crouched or prone */
+static int cpb_fp_ready;
+static volatile LONG cpb_once;
+static float cpb_fp_back = 0.2f;
+static float cpb_fp_scale = 0.91f;                /* RECOMP_FP_SCALE: his body drawn smaller about the feet so the game's eye height (1.48 m) sits at the model's (1.62 m) */
+static float cpb_fp_cutz = 0.90f;                 /* RECOMP_FP_CUTZ: bones whose mean height is above this fraction of the body are left out (0.90 = chest kept, only neck and head gone; 0.70 = pelvis and legs only) */
+static double cpb_fp_t = -1e9;
+static unsigned cpb_n_fpdraw;
+/* The own body is drawn either at the first object draw of the frame (cpb_fp_pos 0: very early, before the world; ghost bodies were only ever seen
+ * drawn beside a soldier, in the middle of the main pass) or at the weapon pass's BEGIN marker (1: the world is drawn, the weapon clear and the
+ * HUD are still to come; the target, depth and clip are the ones the executor has right then). Mode 1 = first person (cut, scaled), 2 = the
+ * third-person test (whole body, scaled, at his feet). The camera's eye comes from the game side: in third person the PV's eye is the pulled-back one. */
+static int cpb_fp_mode, cpb_fp_pos = 1, cpb_fp_yawk;
+static float cpb_fp_eyeh = 1.48f, cpb_fp_cam[3];
+static double cpb_fp_cam_t = -1e9;
+static int cpb_pend_ok, cpb_pend_mode, cpb_nomark;
+static uint32_t cpb_pend_frame, cpb_last_marks;
+static float cpb_pend_pv[16], cpb_pend_vp[4][4], cpb_pend_cc[192][4];
+static Nv2aGpuProgram cpb_pend_pg;
+static Nv2aGpuState cpb_pend_st;
+static unsigned cpb_n_late, cpb_n_early, cpb_n_lost, cpb_n_tpown;
+/* THIRD PERSON with no soldier on screen (his test 2026-12-18: the body still needed soldiers; object views never matched the pulled-back
+ * camera): the camera is our own matrix (g_tp_view), so the body's view is made from it: pv = P . V, with the projection P learned from any
+ * true view of his (P = pv . inv(V), the ring slot that fits a projection best = the render thread's lag) and scaled with the FOV */
+static float cpb_tp_P[16], cpb_tp_fov, cpb_tp_err = -1.0f, cpb_tp_cc[192][4];
+static int cpb_tp_lag = -1, cpb_tpsyn = 1;
+static uint32_t cpb_tp_sf = 0xFFFFFFFFu, cpb_tp_done = 0xFFFFFFFFu;
+static Nv2aGpuState cpb_tp_st;
+static Nv2aGpuProgram cpb_base_pg;
+static int cpb_base_pg_ok;
+static unsigned cpb_n_tpcal, cpb_n_tpsyn, cpb_n_tptrue;
+/* WHERE THE BODY IS DRAWN (his test 2026-12-18: the third-person body showed through everything). The weapon marker comes AFTER the game's
+ * depth clear (found by the limbs work, dcr_border): drawn there it met an empty depth. Now it goes where the limbs and gibs go: at the border
+ * between the solid world (20+ depth-writing draws) and the first blended draw, into the live depth; else just before the depth clear; the
+ * marker only as the last fallback. RECOMP_HI_BORDER=0 = the old place. */
+static int cpb_border_on = 1, cpb_in_flush;
+static uint32_t cpb_bd_flip = 0xFFFFFFFFu, cpb_bd_wd_flip = 0xFFFFFFFFu, cpb_bd_wd_n;
+static unsigned cpb_n_where[3];
+static float cpb_dbg[4][3];                       /* the own body's projection: feet, belt, chest, and the view's pitch (x/w, y/w, w) */
+static int cpb_wpnskip = 1;                      /* RECOMP_HI_WPNVIEW=1 lets the weapon pass give the own body its view again (old behaviour) */
+static unsigned cpb_n_wpnview, cpb_n_viewok, cpb_n_vfix[4];
+static float cpb_viewtol = 0.26f, cpb_dbg_vd;   /* rad: a view turned further than this from the game camera is not his (RECOMP_HI_VIEWTOL degrees) */
+static int cpb_base_src;                          /* the render state came from: 0 nothing yet, 1 a soldier of the main pass, 2 the arms of the weapon pass */
+
+void nv2a_coopbody_player(int i, int on, float x, float y, float z, float yaw)
+{
+    if (i < 0 || i > 1)
+        return;
+    AcquireSRWLockExclusive(&cpb_lock);
+    cpb_in[i].on = on;
+    cpb_in[i].pos[0] = x; cpb_in[i].pos[1] = y; cpb_in[i].pos[2] = z;
+    cpb_in[i].yaw = yaw;
+    cpb_in[i].t = gh_now();
+    ReleaseSRWLockExclusive(&cpb_lock);
+}
+
+static int cpb_read(FILE *f, void *p, size_t n)
+{
+    return fread(p, 1, n, f) == n;
+}
+
+/* First-person own body: which bones to leave out, from the bind pose (vertices in model space, z up, bone = palette row / 4):
+ * the head and helmet (a bone whose vertices sit above 88% of the body's height) and the arms and hands (a bone at least 0.17 m from the
+ * body's vertical axis and above 45% of its height). His own sleeves and hands are drawn by the game. Every triangle that has a vertex on
+ * such a bone is dropped from the index list (no stretched spikes). Log [CPB] FP bone ... */
+static void cpb_fp_build(void)
+{
+    float zmin = 1e30f, zmax = -1e30f, h, cx = 0.0f, cy = 0.0f;
+    const char *ev;
+    double bs[CPB_MAXB][CPB_ROWS / 4][4];
+    int cnt[CPB_MAXB][CPB_ROWS / 4], b, r, nl = 0, cut[CPB_MAXB][CPB_ROWS / 4], lowcut[CPB_MAXB][CPB_ROWS / 4];
+    uint32_t v, t;
+    memset(bs, 0, sizeof bs);
+    memset(cnt, 0, sizeof cnt);
+    memset(cut, 0, sizeof cut);
+    memset(lowcut, 0, sizeof lowcut);
+    ev = getenv("RECOMP_FP_LOWBODY");
+    if (ev && ev[0] == '0')
+        cpb_fp_low = 0;
+    ev = getenv("RECOMP_FP_SCALE");
+    if (ev && ev[0] && atof(ev) > 0.3 && atof(ev) < 2.0)
+        cpb_fp_scale = (float)atof(ev);
+    ev = getenv("RECOMP_FP_CUTZ");
+    if (ev && ev[0] && atof(ev) > 0.2 && atof(ev) < 1.5)
+        cpb_fp_cutz = (float)atof(ev);
+    ev = getenv("RECOMP_FP_WMIN");
+    if (ev && ev[0] && atof(ev) >= 0.0 && atof(ev) < 2.0)
+        cpb_fp_wmin = (float)atof(ev);
+    ev = getenv("RECOMP_FP_CROUCHBACK");
+    if (ev && ev[0] && atof(ev) > -1.0 && atof(ev) < 1.0)
+        cpb_fp_crouchback = (float)atof(ev);
+    fprintf(stderr, "[CPB] FP: triangles nearer than %.2f m to his camera are not drawn, crouched the body goes %.2f m further back, prone no body\n",
+            (double)cpb_fp_wmin, (double)cpb_fp_crouchback);
+    ev = getenv("RECOMP_FP_DRAWPOS");
+    if (ev && ev[0])
+        cpb_fp_pos = ev[0] != '0';
+    fprintf(stderr, "[CPB] FP body scale %.2f, bones above %.0f%% of the height left out, drawn at %s\n", (double)cpb_fp_scale,
+            100.0 * (double)cpb_fp_cutz, cpb_fp_pos ? "the weapon pass begin marker" : "the first object draw");
+    for (b = 0; b < cpb_nb; b++)
+        for (v = 0; v < cpb_b[b].vin_n; v++) {
+            const float *p = cpb_b[b].vin + ((size_t)v * cpb_b[b].nused + cpb_b[b].slot[0]) * 4;
+            if (p[2] < zmin) zmin = p[2];
+            if (p[2] > zmax) zmax = p[2];
+        }
+    h = zmax - zmin;
+    if (h < 1.0f)
+        return;
+    for (b = 0; b < cpb_nb; b++)
+        for (v = 0; v < cpb_b[b].vin_n; v++) {
+            const float *p = cpb_b[b].vin + ((size_t)v * cpb_b[b].nused + cpb_b[b].slot[0]) * 4;
+            if (p[2] - zmin >= 0.12f * h && p[2] - zmin <= 0.42f * h) {      /* the legs give the body's axis */
+                cx += p[0]; cy += p[1]; nl++;
+            }
+        }
+    if (nl < 10)
+        return;
+    cx /= (float)nl; cy /= (float)nl;
+    for (b = 0; b < cpb_nb; b++)
+        for (v = 0; v < cpb_b[b].vin_n; v++) {
+            const float *p = cpb_b[b].vin + ((size_t)v * cpb_b[b].nused + cpb_b[b].slot[0]) * 4;
+            const float *bi = cpb_b[b].vin + ((size_t)v * cpb_b[b].nused + cpb_b[b].slot[4]) * 4;
+            int row = (int)(bi[0] + 96.5f) >> 2;
+            if (row < 0 || row >= CPB_ROWS / 4)
+                continue;
+            bs[b][row][0] += p[0]; bs[b][row][1] += p[1]; bs[b][row][2] += p[2] - zmin;
+            cnt[b][row]++;
+        }
+    for (b = 0; b < cpb_nb; b++)
+        for (r = 0; r < CPB_ROWS / 4; r++) {
+            double n = cnt[b][r], mx, my, mz, rr;
+            if (n <= 0)
+                continue;
+            mx = bs[b][r][0] / n; my = bs[b][r][1] / n; mz = bs[b][r][2] / n;
+            rr = sqrt((mx - cx) * (mx - cx) + (my - cy) * (my - cy));
+            cut[b][r] = mz > (double)cpb_fp_cutz * h || (mz > 0.45 * h && rr > 0.17);
+            lowcut[b][r] = mz > 0.45 * h;                                  /* crouched / prone: legs only (thigh bones sit at 41-42%) */
+            fprintf(stderr, "[CPB] FP bone batch %d row %d: %d verts, mean %.2f %.2f z %.2f (%.0f%% of %.2f m), r %.2f -> %s\n", b, r * 4, cnt[b][r], mx, my,
+                    mz, 100.0 * mz / h, (double)h, rr, cut[b][r] ? "HIDE" : "keep");
+        }
+    for (b = 0; b < cpb_nb; b++) {
+        const CpbBatch *bt = &cpb_b[b];
+        uint32_t n = 0, nlo = 0;
+        cpb_fpgi[b] = (uint32_t *)malloc((size_t)bt->gi_n * 4);
+        cpb_lowgi[b] = (uint32_t *)malloc((size_t)bt->gi_n * 4);
+        cpb_neargi[b] = (uint32_t *)malloc((size_t)bt->gi_n * 4);
+        cpb_nearw[b] = (float *)malloc((size_t)bt->vin_n * 4);
+        if (!cpb_fpgi[b] || !cpb_lowgi[b] || !cpb_neargi[b] || !cpb_nearw[b])
+            return;
+        for (t = 0; t + 2 < bt->gi_n; t += 3) {
+            int hid = 0, lohid = 0, k;
+            for (k = 0; k < 3; k++) {
+                uint32_t vi = bt->gi[t + (uint32_t)k];
+                const float *bi;
+                int row;
+                if (vi >= bt->vin_n) { hid = lohid = 1; break; }
+                bi = bt->vin + ((size_t)vi * bt->nused + bt->slot[4]) * 4;
+                row = (int)(bi[0] + 96.5f) >> 2;
+                if (row < 0 || row >= CPB_ROWS / 4) {
+                    hid = lohid = 1;
+                    continue;
+                }
+                if (cut[b][row])
+                    hid = 1;
+                if (lowcut[b][row])
+                    lohid = 1;
+            }
+            if (!hid) {
+                cpb_fpgi[b][n++] = bt->gi[t]; cpb_fpgi[b][n++] = bt->gi[t + 1]; cpb_fpgi[b][n++] = bt->gi[t + 2];
+            }
+            if (!lohid) {
+                cpb_lowgi[b][nlo++] = bt->gi[t]; cpb_lowgi[b][nlo++] = bt->gi[t + 1]; cpb_lowgi[b][nlo++] = bt->gi[t + 2];
+            }
+        }
+        cpb_fpgi_n[b] = n;
+        cpb_lowgi_n[b] = nlo;
+        fprintf(stderr, "[CPB] FP batch %d: %u of %u indices kept standing, %u crouched / prone (legs)\n", b, (unsigned)n, (unsigned)bt->gi_n, (unsigned)nlo);
+    }
+    cpb_fp_ready = 1;
+}
+
+/* POSE CONTINUITY for the motion search. The search used to score only speed, stance and turning, so at the end of a stretch (or on a switch)
+ * it landed on any stretch with the right speed, at any phase of the stride: the legs jumped and a 0.2 s fade could not hide it ("the walk
+ * plays like a video that ends and restarts"). Per sample the legs' bones are posed here once: where the centroid of each bone's bind vertices
+ * (thigh, shin, foot of both legs) stands relative to the pelvis. A candidate is scored by how far these positions and their speeds are from the
+ * pose that plays now, so the search picks the same phase of the stride. */
+#define CPB_PFB 6
+static const int cpb_pf_rows[CPB_PFB] = { 36, 40, 44, 52, 60, 64 };
+static float *cpb_pf;                              /* cpb_ns x CPB_PFB x 3 */
+static unsigned char *cpb_leftn;
+static void cpb_pf_build(void)
+{
+    double sum[CPB_PFB + 1][3], n[CPB_PFB + 1];
+    float cen[CPB_PFB + 1][3];
+    uint32_t v, s;
+    int i, j, ok = 1;
+    const CpbBatch *bt = &cpb_b[0];
+    cpb_leftn = (unsigned char *)malloc(cpb_ns);        /* samples a stretch still has after each one (capped at 255), so a search does not walk them */
+    if (cpb_leftn) {
+        for (s = cpb_ns; s-- > 0; )
+            cpb_leftn[s] = s + 1 < cpb_ns && cpb_feat[(size_t)(s + 1) * 5 + 4] == 0.0f ? (unsigned char)(cpb_leftn[s + 1] < 255 ? cpb_leftn[s + 1] + 1 : 255) : 0;
+    }
+    memset(sum, 0, sizeof sum);
+    memset(n, 0, sizeof n);
+    for (v = 0; v < bt->vin_n; v++) {
+        const float *pp = bt->vin + ((size_t)v * bt->nused + bt->slot[0]) * 4;
+        const float *bi = bt->vin + ((size_t)v * bt->nused + bt->slot[4]) * 4;
+        int row = (int)(bi[0] + 96.5f);
+        for (i = 0; i <= CPB_PFB; i++)
+            if (row == (i == CPB_PFB ? 0 : cpb_pf_rows[i])) {
+                sum[i][0] += pp[0]; sum[i][1] += pp[1]; sum[i][2] += pp[2];
+                n[i] += 1.0;
+            }
+    }
+    for (i = 0; i <= CPB_PFB; i++) {
+        if (n[i] < 1.0)
+            ok = 0;
+        else
+            for (j = 0; j < 3; j++)
+                cen[i][j] = (float)(sum[i][j] / n[i]);
+    }
+    cpb_pf = ok ? (float *)malloc((size_t)cpb_ns * CPB_PFB * 12) : NULL;
+    if (!cpb_pf) {
+        fprintf(stderr, "[CPB] pose continuity: leg bones not found, the motion search stays without it\n");
+        return;
+    }
+    for (s = 0; s < cpb_ns; s++) {
+        const float *P = cpb_pal + ((size_t)s * (size_t)cpb_nb) * CPB_ROWS * 4;
+        float root[3];
+        for (i = CPB_PFB; i >= 0; i--) {
+            int row = i == CPB_PFB ? 0 : cpb_pf_rows[i];
+            float o[3];
+            for (j = 0; j < 3; j++) {
+                const float *m = P + (size_t)(row + j) * 4;
+                o[j] = m[0] * cen[i][0] + m[1] * cen[i][1] + m[2] * cen[i][2] + m[3];
+            }
+            if (i == CPB_PFB)
+                memcpy(root, o, sizeof root);
+            else
+                for (j = 0; j < 3; j++)
+                    cpb_pf[((size_t)s * CPB_PFB + (size_t)i) * 3 + (size_t)j] = o[j] - root[j];
+        }
+    }
+    fprintf(stderr, "[CPB] pose continuity: %d leg bones per sample for %u samples\n", CPB_PFB, (unsigned)cpb_ns);
+}
+
+static void hib_load(void);
+static void hib_log(void);
+static void mpa_load(void);
+static float g_hib_camyaw;                       /* own body: the camera's heading at the last draw (rad, model convention) */
+static double g_hib_camyaw_t = -10.0;
+static void cpb_load(void)
+{
+    const char *e = getenv("RECOMP_COOP_BODY");
+    FILE *f;
+    char magic[4];
+    uint32_t hd[5], i, k;
+    cpb_state = -1;
+    if (e && e[0] == '0')
+        return;
+    f = fopen("mods\\recomp\\coopbody\\body.bin", "rb");
+    if (!f) {
+        fprintf(stderr, "[CPB] no mods\\recomp\\coopbody\\body.bin: the co-op players have no body\n");
+        return;
+    }
+    if (!cpb_read(f, magic, 4) || memcmp(magic, "CPB1", 4) || !cpb_read(f, hd, 20)) goto bad;
+    memcpy(&cpb_rate, &hd[3], 4);
+    cpb_nb = (int)hd[0];
+    cpb_nt = (int)hd[1];
+    cpb_ns = hd[2];
+    if (cpb_nb < 1 || cpb_nb > CPB_MAXB || cpb_nt < 1 || cpb_nt > CPB_MAXT || cpb_ns < 2 || hd[4] != CPB_ROWS || cpb_rate <= 0.0f) goto bad;
+    for (i = 0; i < (uint32_t)cpb_nt; i++) {
+        CpbTex *t = &cpb_t[i];
+        uint64_t th;
+        uint32_t nz[2], total = 0, dims[16][2];
+        if (!cpb_read(f, &th, 8) || !cpb_read(f, nz, 8) || nz[0] < 1 || nz[0] > 16) goto bad;
+        t->nlv = nz[0];
+        if (!cpb_read(f, dims, 8 * t->nlv)) goto bad;
+        for (k = 0; k < t->nlv; k++) {
+            t->lv_off[k] = total;
+            t->lv_w[k] = dims[k][0];
+            t->lv_h[k] = dims[k][1];
+            total += dims[k][0] * dims[k][1];
+        }
+        t->argb = (uint32_t *)malloc((size_t)total * 4);
+        if (!t->argb || !cpb_read(f, t->argb, (size_t)total * 4)) goto bad;
+    }
+    for (i = 0; i < (uint32_t)cpb_nb; i++) {
+        CpbBatch *b = &cpb_b[i];
+        uint32_t w4[3], w2[2];
+        if (!cpb_read(f, &b->hash, 8) || !cpb_read(f, w4, 12) || !cpb_read(f, b->slot, 64) || !cpb_read(f, w2, 8)) goto bad;
+        b->vin_n = w4[0]; b->nused = w4[1]; b->gi_n = w4[2]; b->tex = w2[0]; b->nins = w2[1];
+        if (b->nused < 1 || b->nused > 16 || b->nins < 1 || b->nins > 64 || b->tex >= (uint32_t)cpb_nt || !b->vin_n || !b->gi_n) goto bad;
+        b->vin = (float *)malloc((size_t)b->vin_n * b->nused * 16);
+        b->gi = (uint32_t *)malloc((size_t)b->gi_n * 4);
+        if (!b->vin || !b->gi || !cpb_read(f, b->prog, (size_t)b->nins * 16) || !cpb_read(f, b->consts, sizeof b->consts)
+            || !cpb_read(f, b->vin, (size_t)b->vin_n * b->nused * 16) || !cpb_read(f, b->gi, (size_t)b->gi_n * 4)) goto bad;
+    }
+    cpb_feat = (float *)malloc((size_t)cpb_ns * 5 * 4);
+    cpb_pal = (float *)malloc((size_t)cpb_ns * cpb_nb * CPB_ROWS * 16);
+    if (!cpb_feat || !cpb_pal || !cpb_read(f, cpb_feat, (size_t)cpb_ns * 5 * 4) || !cpb_read(f, cpb_pal, (size_t)cpb_ns * cpb_nb * CPB_ROWS * 16)) goto bad;
+    {   /* optional: the poses a still player holds (stand, crouch, prone) */
+        char tg[4];
+        uint32_t id[3];
+        cpb_idle[0] = cpb_idle[1] = cpb_idle[2] = 0xFFFFFFFFu;
+        if (cpb_read(f, tg, 4) && !memcmp(tg, "IDL1", 4) && cpb_read(f, id, 12))
+            for (k = 0; k < 3; k++)
+                cpb_idle[k] = id[k] < cpb_ns ? id[k] : 0xFFFFFFFFu;
+    }
+    fclose(f);
+    cpb_fp_build();
+    cpb_pf_build();
+    hib_load();
+    mpa_load();
+    cpb_state = 1;
+    fprintf(stderr, "[CPB] co-op body loaded: %d batches, %d textures, %u poses (%.0f s at %.0f a second), held still poses %d %d %d\n", cpb_nb,
+            cpb_nt, cpb_ns, cpb_ns / (double)cpb_rate, (double)cpb_rate, (int)cpb_idle[0], (int)cpb_idle[1], (int)cpb_idle[2]);
+    return;
+bad:
+    fclose(f);
+    fprintf(stderr, "[CPB] mods\\recomp\\coopbody\\body.bin is damaged or of another version: the co-op players have no body\n");
+}
+
+/* the body file is read once, by whichever thread asks first (the game thread feeds, the render thread draws) */
+static void cpb_ensure(void)
+{
+    if (cpb_state == 0 && !InterlockedExchange(&cpb_once, 1))
+        cpb_load();
+}
+
+/* First-person own body, called by the game every frame of the gameplay camera with the player's feet, heading (+0x110) and the shift back
+ * from the eye. Returns 0 when this body cannot be used (no body file / RECOMP_COOP_BODY=0): the caller then keeps the old borrowed-soldier body. */
+int nv2a_fpbody_feed(float x, float y, float z, float yaw, float back, int mode, float eyeh, const float *cam)
+{
+    cpb_ensure();
+    if (cpb_state < 0)
+        return 0;
+    nv2a_coopbody_player(0, 1, x, y, z, yaw + (float)cpb_fp_yawk * 1.5707963f);
+    cpb_fp_back = back;
+    cpb_fp_mode = mode;
+    cpb_fp_eyeh = eyeh;
+    if (cam) {
+        cpb_fp_cam[0] = cam[0]; cpb_fp_cam[1] = cam[1]; cpb_fp_cam[2] = cam[2];
+        cpb_fp_cam_t = gh_now();
+    }
+    cpb_fp_t = gh_now();
+    return 1;
+}
+
+/* dev keys (Numpad 0: where the body is drawn, Numpad /: turn it by 90 degrees if the model's forward axis was guessed wrong) */
+int nv2a_fpbody_pos_toggle(void)
+{
+    cpb_fp_pos = !cpb_fp_pos;
+    fprintf(stderr, "[CPB] own body drawn at %s\n", cpb_fp_pos ? "the weapon pass begin marker (after the world)" : "the first object draw of the frame (early)");
+    return cpb_fp_pos;
+}
+
+void nv2a_fpbody_yawk_next(void)
+{
+    cpb_fp_yawk = (cpb_fp_yawk + 1) & 3;
+    fprintf(stderr, "[CPB] own body turned by %d x 90 degrees\n", cpb_fp_yawk);
+}
+
+static const float *cpb_smp(uint32_t s, int b)
+{
+    return cpb_pal + ((size_t)s * cpb_nb + b) * CPB_ROWS * 4;
+}
+
+static int cpb_segstart(uint32_t s)
+{
+    return cpb_feat[(size_t)s * 5 + 4] != 0.0f;
+}
+
+/* the pose of fractional sample x (between x and x+1 unless the next one starts another stretch) into out[b] */
+static void cpb_pose_at(double x, float out[CPB_MAXB][CPB_ROWS][4])
+{
+    uint32_t s = (uint32_t)x, s1;
+    float w;
+    int b, r;
+    if (s >= cpb_ns) s = cpb_ns - 1;
+    s1 = s + 1 < cpb_ns && !cpb_segstart(s + 1) ? s + 1 : s;
+    w = (float)(x - (double)s);
+    for (b = 0; b < cpb_nb; b++) {
+        const float *p0 = cpb_smp(s, b), *p1 = cpb_smp(s1, b);
+        for (r = 0; r < CPB_ROWS * 4; r++)
+            (&out[b][0][0])[r] = p0[r] + (p1[r] - p0[r]) * w;
+    }
+}
+
+static float cpb_cost(uint32_t s, const float q[4])
+{
+    const float *f = cpb_feat + (size_t)s * 5;
+    float a = f[0] - q[0], b = f[1] - q[1], c = f[2] - q[2], d = f[3] - q[3];
+    return a * a + b * b + 6.0f * c * c + 0.04f * d * d;
+}
+
+/* the legs' bone speeds at sample s (metres a second, relative to the pelvis; zero at a stretch's last sample) */
+static void cpb_pf_vel(uint32_t s, float v[CPB_PFB * 3])
+{
+    const float *a = cpb_pf + (size_t)s * CPB_PFB * 3;
+    int i;
+    if (s + 1 < cpb_ns && !cpb_segstart(s + 1)) {
+        const float *b = a + CPB_PFB * 3;
+        for (i = 0; i < CPB_PFB * 3; i++)
+            v[i] = (b[i] - a[i]) * cpb_rate;
+    } else
+        for (i = 0; i < CPB_PFB * 3; i++)
+            v[i] = 0.0f;
+}
+
+/* how far the legs of sample s are from the legs now (cp = their positions, cv = their speeds): a stride phase mismatch costs about as much as 1-2 m/s of speed */
+static float cpb_pcost(uint32_t s, const float cp[CPB_PFB * 3], const float cv[CPB_PFB * 3])
+{
+    const float *a = cpb_pf + (size_t)s * CPB_PFB * 3;
+    float v[CPB_PFB * 3], dp = 0.0f, dv = 0.0f;
+    int i;
+    cpb_pf_vel(s, v);
+    for (i = 0; i < CPB_PFB * 3; i++) {
+        float d = a[i] - cp[i], e = v[i] - cv[i];
+        dp += d * d;
+        dv += e * e;
+    }
+    return 100.0f * dp + 1.0f * dv;                 /* tuned offline on the recorded poses: a steady walk then loops at the same stride phase (leg jump ~1 mm) */
+}
+
+/* how many samples the stretch of s still has after it (capped) */
+static int cpb_left(uint32_t s, int cap)
+{
+    int n = 0;
+    while (n < cap && s + 1 < cpb_ns && !cpb_segstart(s + 1)) {
+        s++;
+        n++;
+    }
+    return n;
+}
+
+/* ---- the multiplayer avatar's own locomotion clips (mods\recomp\fpbody\mpanim.bin, tools\mpbody\export_mpanim.py), 2026-12-16 ----
+ * The recorded body.bin has few, short walks (his test: walk right slides, walk left crouches, the walk does not loop, crouch and
+ * prone slide). The MP soldier's own clips loop: stance x idle / forward / back (prone also left / right), playback speed from the
+ * player's speed; a sideways walk plays forward or back with the legs turned towards the move (as the MP avatar does).
+ * Each clip frame = the 19 bones' 3x4 rows (S * G * invBind, the same object space as body.bin). RECOMP_MP_ANIM=0 off. */
+#define MPA_MAXC 32
+#define MPA_NB 19
+static const unsigned char mpa_row[MPA_NB][2] = { {0,0},{0,4},{0,8},{0,12},{0,16},{0,20},{1,0},{0,24},{0,28},{0,32},{1,4},
+    {0,36},{0,40},{0,44},{0,48},{0,52},{0,60},{0,64},{0,68} };
+static int mpa_n, mpa_on, mpa_upper = 1;
+static float mpa_upyaw = 0.0f, mpa_maxyaw = 1.4f;
+static struct { uint32_t stance, dir, n; float speed, rate; float *f; } mpa_c[MPA_MAXC];
+
+static int mpa_face = 1, mpa_idleface = 1;
+
+/* turn bone row m (3x4, row-major) by a radians about the vertical through (cx, cy) */
+static void mpa_rot(float *m, float a, float cx, float cy)
+{
+    float cs = cosf(a), sn = sinf(a);
+    int j;
+    for (j = 0; j < 4; j++) {
+        float x = m[j], y = m[4 + j];
+        if (j == 3) { x -= cx; y -= cy; }
+        m[j] = cs * x - sn * y + (j == 3 ? cx : 0.0f);
+        m[4 + j] = sn * x + cs * y + (j == 3 ? cy : 0.0f);
+    }
+}
+
+/* The MP clips carry the rifle stance in the hips: the pelvis is turned right (walk -23, jog -38, stand idle -70, kneel -45 deg),
+ * so a right walk (legs turned a further -80) twisted the hips past -100 and into the camera, a left walk only to +57 (his test
+ * 2026-12-16), and the jog (sprint) showed the hips sideways. Bake it out at load: the pelvis and the legs each turned back by their
+ * own mean heading, so they point where he walks; the chest is the recorded rifle hold and is not touched. */
+static void mpa_face_clip(int c)
+{
+    int n = (int)mpa_c[c].n, i, k;
+    double sp = 0.0, sl = 0.0;
+    float ap, al;
+    static const unsigned char legs[] = { 11, 12, 13, 14, 15, 16, 17, 18 };
+    for (i = 0; i < n; i++) {
+        const float *f = mpa_c[c].f + (size_t)i * MPA_NB * 12;
+        sp += atan2f(f[4], f[0]);
+        sl += 0.5 * (atan2f(f[11 * 12 + 4], f[11 * 12]) + atan2f(f[15 * 12 + 4], f[15 * 12]));
+    }
+    ap = -(float)(sp / n);
+    al = -(float)(sl / n);
+    for (i = 0; i < n; i++) {
+        float *f = mpa_c[c].f + (size_t)i * MPA_NB * 12;
+        float cx = f[2] * 0.96f + f[3], cy = f[6] * 0.96f + f[7];
+        mpa_rot(f, ap, cx, cy);
+        for (k = 0; k < (int)sizeof legs; k++)
+            mpa_rot(f + legs[k] * 12, al, cx, cy);
+    }
+    fprintf(stderr, "[MPA] clip %d (stance %u dir %u): pelvis turned %+.1f deg, legs %+.1f deg to face the walk\n", c, mpa_c[c].stance, mpa_c[c].dir,
+            (double)ap * 57.29578, (double)al * 57.29578);
+}
+
+static void mpa_load(void)
+{
+    const char *e = getenv("RECOMP_MP_ANIM");
+    FILE *f;
+    char magic[4];
+    uint32_t hd[2], i;
+    mpa_on = 0;
+    if (e && e[0] == '0')
+        return;
+    if ((e = getenv("RECOMP_MP_UPPER")) && e[0] == '0') mpa_upper = 0;
+    if ((e = getenv("RECOMP_MP_FACE")) && e[0] == '0') mpa_face = 0;
+    if ((e = getenv("RECOMP_MP_IDLEFACE")) && e[0] == '0') mpa_idleface = 0;
+    if ((e = getenv("RECOMP_MP_UPYAW")) && e[0] && atof(e) >= 0.0 && atof(e) <= 1.0) mpa_upyaw = (float)atof(e);
+    if ((e = getenv("RECOMP_MP_MAXYAW")) && e[0] && atof(e) >= 0.0 && atof(e) <= 120.0) mpa_maxyaw = (float)(atof(e) * 3.14159265 / 180.0);
+    f = fopen("mods\\recomp\\fpbody\\mpanim.bin", "rb");
+    if (!f)
+        return;
+    if (!cpb_read(f, magic, 4) || memcmp(magic, "MPA1", 4) || !cpb_read(f, hd, 8) || hd[0] > MPA_MAXC || hd[1] != MPA_NB) goto bad;
+    for (i = 0; i < hd[0]; i++) {
+        uint32_t h[5];
+        if (!cpb_read(f, h, 20) || h[3] == 0 || h[3] > 4096) goto bad;
+        mpa_c[i].stance = h[0]; mpa_c[i].dir = h[1]; memcpy(&mpa_c[i].speed, &h[2], 4); mpa_c[i].n = h[3]; memcpy(&mpa_c[i].rate, &h[4], 4);
+        mpa_c[i].f = (float *)malloc((size_t)h[3] * MPA_NB * 12 * 4);
+        if (!mpa_c[i].f || !cpb_read(f, mpa_c[i].f, h[3] * MPA_NB * 12 * 4)) goto bad;
+        mpa_n = (int)i + 1;
+        if (mpa_c[i].dir == 0 ? mpa_idleface : mpa_face)
+            mpa_face_clip((int)i);
+    }
+    fclose(f);
+    mpa_on = mpa_n > 0;
+    fprintf(stderr, "[MPA] multiplayer clips loaded: %d (own body walks, crouch-walks and crawls by them)\n", mpa_n);
+    return;
+bad:
+    fclose(f);
+    mpa_n = 0;
+    fprintf(stderr, "[MPA] mods\\recomp\\fpbody\\mpanim.bin is damaged: the recorded poses are used\n");
+}
+
+/* the clip for stance st, direction dir (1 fwd 2 back 3 right 4 left, 0 idle) nearest in speed to v; -1 none */
+static int mpa_pick(int st, int dir, float v)
+{
+    int i, best = -1;
+    float bd = 1e30f;
+    for (i = 0; i < mpa_n; i++) {
+        float d;
+        if ((int)mpa_c[i].stance != st || (int)mpa_c[i].dir != dir)
+            continue;
+        d = fabsf(logf((v > 0.05f ? v : 0.05f) / (mpa_c[i].speed > 0.05f ? mpa_c[i].speed : 0.05f)));
+        if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
+/* clip c at phase ph (0..1, loops), w = weight: add into the 19 bones' rows o (MPA_NB x 12) */
+static void mpa_sample(int c, float ph, float w, float *o)
+{
+    float x = ph * (float)mpa_c[c].n, u;
+    int a, b, k;
+    a = (int)x;
+    u = x - (float)a;
+    a %= (int)mpa_c[c].n;
+    if (a < 0) a += (int)mpa_c[c].n;
+    b = (a + 1) % (int)mpa_c[c].n;
+    {
+        const float *p0 = mpa_c[c].f + (size_t)a * MPA_NB * 12, *p1 = mpa_c[c].f + (size_t)b * MPA_NB * 12;
+        for (k = 0; k < MPA_NB * 12; k++)
+            o[k] += w * (p0[k] + (p1[k] - p0[k]) * u);
+    }
+}
+
+/* ---- THIRD PERSON, the weapon hold (2026-12-18): bones 1..10 and the weapon socket from the multiplayer soldier's own holds (mods\recomp\fpbody\
+ * holds.bin, tools\mpbody\export_holds.py): type 0 rifle / SMG, 1 side magazine (Sten, MP28), 2 bazooka, 3 pistol (one hand); relaxed and on the sights.
+ * The barrel is +y in every one; the upper body is then turned about the lower spine so the barrel looks where the camera looks. The game side says
+ * which type, if he aims and the camera's pitch. RECOMP_THIRD_HOLD=0 = the old recorded rifle hold (no weapon in the hand). */
+volatile int g_tp_wtype, g_tp_aimpose;
+volatile float g_tp_pitch;
+static struct { uint32_t type, st, aim, n; float rate; float *f; } tph_c[32];
+static int tph_n = -1;
+#include "tp_hold.h"
+volatile float g_tp_hold[TPH_NV];                    /* his own hold of this weapon (recomp_manual.c, holds_edit.txt of the hold editor), and whether there is one */
+volatile int g_tp_hold_on;
+static float tph_joint[30 * 12];
+static int tph_fingers;
+typedef struct {
+    int type, aim, edited;
+    float hold[TPH_NV], adj[6];
+} CoopHold;
+static CoopHold coop_hold_in[2], coop_hold[2];
+static float coop_pitch[2];
+static int coop_pose;
+void nv2a_coop_hold(int slot, int type, int aim, const float *hold, const float *adj)
+{
+    CoopHold *h = &coop_hold_in[slot == 1];
+    AcquireSRWLockExclusive(&cpb_lock);
+    h->type = type;
+    h->aim = aim;
+    h->edited = hold != NULL;
+    if (hold) memcpy(h->hold, hold, sizeof h->hold);
+    memcpy(h->adj, adj, sizeof h->adj);
+    ReleaseSRWLockExclusive(&cpb_lock);
+}
+/* Render thread selects the actor before updating or drawing his pose. */
+static struct {
+    int have;
+    float cur[144], sock[12], fr[360];
+    double t, sock_t, fr_t;
+} tp_pose[2];
+#define tph_have tp_pose[tp_slot].have
+#define tph_cur tp_pose[tp_slot].cur
+#define tph_sock tp_pose[tp_slot].sock
+#define tph_fr tp_pose[tp_slot].fr
+#define tph_t tp_pose[tp_slot].t
+#define tph_sock_t tp_pose[tp_slot].sock_t
+#define tph_fr_t tp_pose[tp_slot].fr_t
+#define TP_TYPE (coop_pose ? coop_hold[tp_slot].type : g_tp_wtype)
+#define TP_AIM (coop_pose ? coop_hold[tp_slot].aim : g_tp_aimpose)
+#define TP_EDITED (coop_pose ? coop_hold[tp_slot].edited : g_tp_hold_on)
+#include "tp_action.h"
+
+static void tph_load(void)
+{
+    const char *e = getenv("RECOMP_THIRD_HOLD");
+    char magic[4];
+    uint32_t n, i;
+    FILE *f;
+    tph_n = 0;
+    if (e && e[0] == '0')
+        return;
+    f = fopen("mods\\recomp\\fpbody\\holds.bin", "rb");
+    if (!f) {
+        fprintf(stderr, "[TPGUN] mods\\recomp\\fpbody\\holds.bin not found: the old hold, no weapon in the hand\n");
+        return;
+    }
+    if (cpb_read(f, magic, 4) && !memcmp(magic, "MPH1", 4) && cpb_read(f, &n, 4) && n <= 32)
+        for (i = 0; i < n; i++) {
+            uint32_t h[4];
+            float rate;
+            if (!cpb_read(f, h, 16) || !cpb_read(f, &rate, 4) || !h[3] || h[3] > 4096 || !(tph_c[i].f = (float *)malloc((size_t)h[3] * 576)))
+                break;
+            if (!cpb_read(f, tph_c[i].f, h[3] * 576))
+                break;
+            tph_c[i].type = h[0]; tph_c[i].st = h[1]; tph_c[i].aim = h[2]; tph_c[i].n = h[3]; tph_c[i].rate = rate;
+            tph_n = (int)i + 1;
+        }
+    fclose(f);
+    fprintf(stderr, "[TPGUN] %d multiplayer weapon holds loaded\n", tph_n);
+}
+
+static int tph_on(void)
+{
+    if (tph_n < 0)
+        tph_load();
+    return tph_n > 0 && (coop_pose || (cpb_fp_mode == 2 && gh_now() - cpb_fp_t < 1.0));
+}
+
+/* put the hold on rows (19 bones x 12, the pelvis and the legs are there already) */
+static void tph_apply(float *rows, int stance)
+{
+    static const float th[3] = { 0.0f, -0.02591f, 1.15477f };
+    double now = gh_now();
+    float dt = (float)(now - tph_t), k, pel[3], tgt[12 * 12], piv[3], b[3], d[3], v[3], c, R[9], p;
+    int i, j, a, best = -1, bs = 1 << 30, type = TP_TYPE, aim = TP_AIM != 0;
+    for (i = 0; i < tph_n; i++) {
+        int s = ((int)tph_c[i].st != stance) * 100 + ((int)tph_c[i].type != type) * 10 + ((int)tph_c[i].aim != aim);
+        if (s < bs) { bs = s; best = i; }
+    }
+    if (best < 0)
+        return;
+    {
+        double x = now * tph_c[best].rate;
+        uint32_t n = tph_c[best].n, i0 = (uint32_t)fmod(x, (double)n), i1 = (i0 + 1) % n;
+        float u = (float)(x - floor(x));
+        const float *f0 = tph_c[best].f + (size_t)i0 * 144, *f1 = tph_c[best].f + (size_t)i1 * 144;
+        for (i = 0; i < 144; i++)
+            tgt[i] = f0[i] + (f1[i] - f0[i]) * u;
+    }
+    for (a = 0; a < 3; a++)
+        pel[a] = tgt[a * 4 + 2] * 0.96f + tgt[a * 4 + 3];
+    for (i = 1; i < 12; i++)
+        for (a = 0; a < 3; a++)
+            tgt[i * 12 + a * 4 + 3] -= pel[a];
+    k = !tph_have || dt > 0.5f ? 1.0f : 1.0f - expf(-dt / 0.07f);
+    for (i = 12; i < 144; i++)
+        tph_cur[i] = k >= 1.0f ? tgt[i] : tph_cur[i] + (tgt[i] - tph_cur[i]) * k;
+    tph_have = 1;
+    tph_t = now;
+    memcpy(tgt + 12, tph_cur + 12, 132 * 4);
+    for (a = 0; a < 3; a++) {
+        b[a] = tgt[11 * 12 + a * 4 + 1];                 /* the hold's barrel: the turn below stays the same while an action moves the gun */
+        pel[a] = rows[a * 4 + 2] * 0.96f + rows[a * 4 + 3];
+    }
+    tpa_upper(tgt, now);                                 /* fire, reload, melee ... over the hold */
+    for (i = 1; i < 12; i++)
+        for (a = 0; a < 3; a++)
+            tgt[i * 12 + a * 4 + 3] += pel[a];
+    /* the turn barrel -> look direction, about the spine joint */
+    p = coop_pose ? coop_pitch[tp_slot] : g_tp_pitch;
+    if (p > (stance == 2 ? 0.35f : 0.95f)) p = stance == 2 ? 0.35f : 0.95f;
+    if (p < (stance == 2 ? -0.20f : -0.95f)) p = stance == 2 ? -0.20f : -0.95f;
+    for (a = 0; a < 3; a++) {
+        piv[a] = tgt[12 + a * 4] * th[0] + tgt[12 + a * 4 + 1] * th[1] + tgt[12 + a * 4 + 2] * th[2] + tgt[12 + a * 4 + 3];
+    }
+    c = sqrtf(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+    if (!(c > 0.1f))
+        return;
+    b[0] /= c; b[1] /= c; b[2] /= c;
+    d[0] = 0.0f; d[1] = cosf(p); d[2] = sinf(p);
+    v[0] = b[1] * d[2] - b[2] * d[1]; v[1] = b[2] * d[0] - b[0] * d[2]; v[2] = b[0] * d[1] - b[1] * d[0];
+    c = b[0] * d[0] + b[1] * d[1] + b[2] * d[2];
+    if (c > -0.5f) {
+        float q = 1.0f / (1.0f + c);
+        R[0] = c + q * v[0] * v[0];    R[1] = q * v[0] * v[1] - v[2]; R[2] = q * v[0] * v[2] + v[1];
+        R[3] = q * v[0] * v[1] + v[2]; R[4] = c + q * v[1] * v[1];    R[5] = q * v[1] * v[2] - v[0];
+        R[6] = q * v[0] * v[2] - v[1]; R[7] = q * v[1] * v[2] + v[0]; R[8] = c + q * v[2] * v[2];
+        for (i = 1; i < 12; i++) {
+            float m[12];
+            memcpy(m, tgt + i * 12, 48);
+            for (a = 0; a < 3; a++)
+                m[a * 4 + 3] -= piv[a];
+            for (a = 0; a < 3; a++)
+                for (j = 0; j < 4; j++)
+                    tgt[i * 12 + a * 4 + j] = R[a * 3] * m[j] + R[a * 3 + 1] * m[4 + j] + R[a * 3 + 2] * m[8 + j] + (j == 3 ? piv[a] : 0.0f);
+        }
+    }
+    if (TP_EDITED || tpa_low > 0.0f) {                /* hands, elbows, fingers and the gun as he set them for this weapon */
+        float hv[TPH_NV];
+        for (i = 0; i < TPH_NV; i++)
+            hv[i] = TP_EDITED ? (coop_pose ? coop_hold[tp_slot].hold[i] : g_tp_hold[i]) : 0.0f;
+        hv[1] -= 6.0f * tpa_low;                         /* changing the weapon: the old one goes down, the new one comes up */
+        hv[2] -= 12.0f * tpa_low;
+        hv[4] -= 50.0f * tpa_low;
+        tp_hold_apply(tgt, hv, tph_fingers && TP_EDITED ? tph_joint : NULL, tph_fr);
+        if (tph_fingers && TP_EDITED)
+            tph_fr_t = now;
+    }
+    memcpy(rows + 12, tgt + 12, 10 * 48);
+    memcpy(tph_sock, tgt + 11 * 12, 48);
+    tph_sock_t = now;
+}
+
+/* the pose of p by the MP clips; q = forward / right speed in the body's frame */
+static void mpa_update(CpbPl *p, const float q[4], double dt, int stance)
+{
+    float v = sqrtf(q[0] * q[0] + q[1] * q[1]), yaw_t = 0.0f, rows[MPA_NB * 12], rate;
+    float chest = atan2f(p->pose[0][5][0], p->pose[0][4][0]);       /* the held rifle pose turns the chest right (stand -69, crouch -57 deg) */
+    int dir = 0, c, k, b, tp = tph_on();        /* third person: the weapon's own hold */
+    if (tp && tph_have)
+        chest = atan2f(tph_cur[12 + 4], tph_cur[12]);
+    if (v >= 0.35f) {
+        float a = atan2f(q[1], q[0]);                       /* 0 forward, +pi/2 right */
+        if (stance == 2) {
+            dir = fabsf(a) <= 0.785f ? 1 : fabsf(a) >= 2.356f ? 2 : a > 0.0f ? 3 : 4;
+        } else if (a <= 1.75f && a >= (p->mclip >= 0 && p->mclip < mpa_n && mpa_c[p->mclip].dir == 2 ? -1.03f : -1.31f)) {
+            /* forward clip, the legs turned to the move. To the LEFT only up to ~67 deg (+-8 against flicker): the chest is turned right, so legs
+             * turned 80 left twisted the waist by 149 deg (his video 2026-12-18). A left walk = the backward clip with the legs turned right. */
+            dir = 1;
+            yaw_t = -a;
+        } else {                                             /* backward clip, the legs turned the other way */
+            dir = 2;
+            yaw_t = -(a > 0.0f ? a - 3.14159265f : a + 3.14159265f);
+        }
+    }
+    c = mpa_pick(stance, dir, v);
+    if (c < 0) c = mpa_pick(stance, 0, 0.0f);
+    if (c < 0) return;
+    if (p->mclip < 0 || p->mclip >= mpa_n) { p->mclip = c; p->mph = 0.0f; p->mfrom = -1; p->mfade = 0.0f; }
+    if (c != p->mclip) {                                     /* cross-fade 0.2 s; the stride phase carries over */
+        p->mfrom = p->mclip;
+        p->mfph = p->mph;
+        p->mfade = 0.2f;
+        p->mclip = c;
+    }
+    if (tp)
+        tpa_tick(gh_now(), stance, v);
+    /* the leg turn follows the move direction smoothly (~4 rad/s) */
+    if (tp && dir == 0 && tpa_n > 0)
+        tpa_turn(coop_pose ? p->yaw : g_hib_camyaw, &p->myaw, 1, stance, (float)dt);     /* standing: the feet stay, then step round */
+    else {
+        float d, mx = (float)dt * 4.0f;
+        if (yaw_t > mpa_maxyaw) yaw_t = mpa_maxyaw;
+        if (yaw_t < -mpa_maxyaw) yaw_t = -mpa_maxyaw;
+        d = yaw_t - p->myaw;
+        p->myaw += d > mx ? mx : d < -mx ? -mx : d;
+        if (tp)
+            tpa_turn(coop_pose ? p->yaw : g_hib_camyaw, &p->myaw, 0, stance, (float)dt);
+    }
+    rate = 1.0f;
+    if (mpa_c[c].dir != 0 && mpa_c[c].speed > 0.05f) {
+        rate = v / mpa_c[c].speed;
+        if (rate < 0.5f) rate = 0.5f;
+        if (rate > 2.0f) rate = 2.0f;
+    }
+    p->mph += (float)dt * rate * mpa_c[c].rate / (float)mpa_c[c].n;
+    p->mph -= floorf(p->mph);
+    memset(rows, 0, sizeof rows);
+    if (p->mfade > 0.0f && p->mfrom >= 0) {
+        float w = p->mfade / 0.2f;
+        p->mfph += (float)dt * rate * mpa_c[p->mfrom].rate / (float)mpa_c[p->mfrom].n;
+        p->mfph -= floorf(p->mfph);
+        mpa_sample(p->mfrom, p->mfph, w, rows);
+        mpa_sample(c, p->mph, 1.0f - w, rows);
+        p->mfade -= (float)dt;
+    } else
+        mpa_sample(c, p->mph, 1.0f, rows);
+    if (tp)
+        tpa_legs(rows, gh_now());                        /* jump, stance change, turning step, melee */
+    /* legs + pelvis turned about the vertical through the pelvis. The pelvis stays within ~70 deg of the chest; what is left of the turn is
+     * taken by each leg at its own hip joint, so the twist is shared by the waist and the hips. */
+    if (fabsf(p->myaw) > 1e-3f) {
+        static const float hipx[2] = { -0.0998f, 0.0998f };  /* hip joints in bind space (MP skeleton JO_hip_L / _R): y 0.0458, z 0.9099 */
+        float cx = rows[2] * 0.96f + rows[3], cy = rows[6] * 0.96f + rows[7], yp = p->myaw, rest;   /* pelvis joint: bind (0, 0, 0.96) */
+        if (mpa_upper && stance != 2) {
+            if (yp > chest + 1.22f) yp = chest + 1.22f;
+            if (yp < chest - 1.22f) yp = chest - 1.22f;
+        }
+        rest = p->myaw - yp;
+        mpa_rot(rows, yp, cx, cy);
+        for (k = 11; k < MPA_NB; k++)
+            mpa_rot(rows + k * 12, yp, cx, cy);
+        if (fabsf(rest) > 1e-3f)
+            for (b = 0; b < 2; b++) {
+                const float *t = rows + (11 + b * 4) * 12;
+                float hx = t[0] * hipx[b] + t[1] * 0.0458f + t[2] * 0.9099f + t[3], hy = t[4] * hipx[b] + t[5] * 0.0458f + t[6] * 0.9099f + t[7];
+                for (k = 0; k < 4; k++)
+                    mpa_rot(rows + (11 + b * 4 + k) * 12, rest, hx, hy);
+            }
+    }
+    /* upper body (spine, head, arms, hands: bones 1..10) = the game's own recorded rifle hold of this stance (p->pose holds it
+     * here, from cpb_pose_at), carried along by the clip's pelvis position: the MP clips' arms belong to other weapons (his test:
+     * "upper body broken"). RECOMP_MP_UPPER=0: the clips' own upper body. */
+    if (mpa_upper && tp) {
+        tph_apply(rows, stance);
+    } else if (mpa_upper) {
+        const float *ip = p->pose[0][0];
+        float dx = (rows[2] * 0.96f + rows[3]) - (ip[2] * 0.96f + ip[3]);
+        float dy = (rows[6] * 0.96f + rows[7]) - (ip[6] * 0.96f + ip[7]);
+        float dz = (rows[10] * 0.96f + rows[11]) - (ip[10] * 0.96f + ip[11]);
+        for (b = 1; b <= 10; b++) {
+            const float *src = p->pose[mpa_row[b][0] < cpb_nb ? mpa_row[b][0] : 0][mpa_row[b][1]];
+            float *m = rows + b * 12;
+            memcpy(m, src, 48);
+            m[3] += dx; m[7] += dy; m[11] += dz;
+        }
+        /* a sideways walk: the chest turns half as far as the legs (his test: the full twist at the waist looked broken) */
+        if (fabsf(p->myaw) > 1e-3f) {
+            float cx = rows[2] * 0.96f + rows[3], cy = rows[6] * 0.96f + rows[7];
+            float a = p->myaw * mpa_upyaw, cs = cosf(a), sn = sinf(a);
+            for (b = 1; b <= 10; b++) {
+                float *m = rows + b * 12;
+                int j;
+                for (j = 0; j < 4; j++) {
+                    float x = m[j], y = m[4 + j];
+                    if (j == 3) { x -= cx; y -= cy; }
+                    m[j] = cs * x - sn * y + (j == 3 ? cx : 0.0f);
+                    m[4 + j] = sn * x + cs * y + (j == 3 ? cy : 0.0f);
+                }
+            }
+        }
+    }
+    for (b = 0; b < MPA_NB; b++) {
+        int bt = mpa_row[b][0], r = mpa_row[b][1];
+        if (bt < cpb_nb)
+            memcpy(p->pose[bt][r], rows + b * 12, 48);
+        if (b == 2 && cpb_nb > 2)                            /* the head batch carries the head bone in its row 0 */
+            memcpy(p->pose[2][0], rows + b * 12, 48);
+    }
+}
+
+static void cpb_player_update(CpbPl *p, double now)
+{
+    float q[4], fx, fy, rx, ry, cur_c;
+    double dt = p->last > 0.0 ? now - p->last : 0.0;
+    uint32_t s, best = 0, bestp = 0;
+    float bc = 1e30f, bplain = 1e30f;
+    int force = 0, stance, ending = 0, fresh = 0;
+    if (dt > 0.1) dt = 0.1;
+    p->last = now;
+    /* features of the player now */
+    {
+        float yw = !coop_pose && p == &cpb_pl[0] && now - g_hib_camyaw_t < 0.5 ? g_hib_camyaw : p->yaw;   /* his own body: the camera's heading (sprint turns the game's body yaw) */
+        fx = -sinf(yw); fy = cosf(yw);
+        rx = cosf(yw); ry = sinf(yw);
+    }
+    q[0] = p->vel[0] * fx + p->vel[1] * fy;
+    q[1] = p->vel[0] * rx + p->vel[1] * ry;
+    {
+        /* campaign eye above the feet (his 2nd test 2026-12-07): standing 1.48, crouched ~0.73, prone ~0.31 */
+        float eh = now - p->eyeh_t < 1.0 ? p->eyeh : 1.6f;
+        stance = eh > 1.15f ? 0 : eh > 0.52f ? 1 : 2;
+        p->stance = stance;
+        q[2] = stance == 0 ? 1.66f : stance == 1 ? 1.15f : 0.5f;
+    }
+    q[3] = p->yawr;
+    if (mpa_on) {                                   /* the MP clips: the other rows (unused by the skin) from the held pose */
+        if (!p->started) { p->started = 1; p->mclip = -1; p->myaw = 0.0f; }
+        cpb_pose_at(cpb_idle[stance] != 0xFFFFFFFFu ? cpb_idle[stance] : 0, p->pose);
+        mpa_update(p, q, dt, stance);
+        return;
+    }
+    /* a still player HOLDS his stance's pose (the recorded still stretches carry P2's aim sweeps, scope and reloads) */
+    if (p->started && q[0] * q[0] + q[1] * q[1] < 0.35f * 0.35f && fabsf(q[3]) < 0.8f && cpb_idle[stance] != 0xFFFFFFFFu) {
+        if (p->idle != 1 + stance) {
+            p->from = p->cur < cpb_ns ? p->cur : cpb_ns - 1;
+            p->fade = CPB_FADE;
+            p->cur = cpb_idle[stance];
+            p->idle = 1 + stance;
+        } else if (p->fade > 0.0) {
+            p->fade -= dt;
+            p->from += dt * cpb_rate;
+        }
+        goto pose;
+    }
+    if (p->idle) {                      /* moving again: a fresh search, faded from the held pose */
+        p->idle = 0;
+        p->from = p->cur;
+        p->fade = CPB_FADE;
+        p->next_search = 0.0;
+    }
+    if (!p->started) {
+        p->started = 1;
+        force = 1;
+        fresh = 1;
+    } else {
+        p->cur += dt * cpb_rate;
+        if (p->fade > 0.0) {
+            p->fade -= dt;
+            p->from += dt * cpb_rate;
+        }
+        s = (uint32_t)p->cur;
+        if (s + 1 >= cpb_ns || cpb_segstart(s + 1))
+            force = 1;
+        else if (cpb_pf && cpb_left(s, 6) < 6)         /* the stretch is about to end: leave it for the same stride phase of another one, while it still plays */
+            ending = 1;
+    }
+    if (force || ending || now >= p->next_search) {
+        float cp[CPB_PFB * 3], cv[CPB_PFB * 3];
+        int need = cpb_pf ? 16 : 8;
+        double ts = gh_now();
+        p->next_search = now + 0.1;
+        if (cpb_pf) {
+            uint32_t sc = p->cur < (double)cpb_ns ? (uint32_t)p->cur : cpb_ns - 1;
+            memcpy(cp, cpb_pf + (size_t)sc * CPB_PFB * 3, sizeof cp);
+            cpb_pf_vel(sc, cv);
+        }
+        for (s = 0; s < cpb_ns; s += 1) {
+            float c;
+            if (cpb_leftn ? cpb_leftn[s] < need : cpb_left(s, need) < need)
+                continue;
+            c = cpb_cost(s, q);
+            if (c < bplain) {
+                bplain = c;
+                bestp = s;
+            }
+            if (cpb_pf && !fresh)
+                c += cpb_pcost(s, cp, cv);
+            if (c < bc) {
+                bc = c;
+                best = s;
+            }
+        }
+        ts = gh_now() - ts;
+        if (ts > cpb_srch_max)
+            cpb_srch_max = ts;
+        cur_c = force || ending ? 1e30f : cpb_cost((uint32_t)p->cur, q);
+        if (cpb_pf && !fresh && !(bc < cur_c - 0.15f) && cur_c > 3.0f && bplain < cur_c - 0.15f) {   /* the playing stretch is far off (another direction) and no candidate is near its stride phase: go anyway, the fade covers it */
+            bc = bplain;
+            best = bestp;
+        }
+        if (bc < 1e29f && (force || ending || (bc < cur_c - 0.15f && fabs((double)best - p->cur) > 10.0))) {
+            if (p->started && !force) {
+                p->from = p->cur;
+                p->fade = CPB_FADE;
+            } else if (force && dt > 0.0) {             /* the stretch ended: fade from its last pose */
+                p->from = p->cur < cpb_ns ? p->cur : cpb_ns - 1;
+                p->fade = CPB_FADE;
+            }
+            p->cur = best;
+        }
+    }
+pose:
+    if (p->cur >= cpb_ns) p->cur = cpb_ns - 1;
+    cpb_pose_at(p->cur, p->pose);
+    if (p->fade > 0.0) {
+        static float fp[CPB_MAXB][CPB_ROWS][4];
+        float w = (float)(p->fade / CPB_FADE);
+        int b, r;
+        if (p->from >= cpb_ns) p->from = cpb_ns - 1;
+        cpb_pose_at(p->from, fp);
+        for (b = 0; b < cpb_nb; b++)
+            for (r = 0; r < CPB_ROWS * 4; r++)
+                (&p->pose[b][0][0])[r] += ((&fp[b][0][0])[r] - (&p->pose[b][0][0])[r]) * w;
+    }
+}
+
+static void cpb_frame_begin(void)
+{
+    static double last_log;
+    double now = gh_now();
+    int i;
+    for (i = 0; i < 2; i++) {
+        CpbPl *p = &cpb_pl[i];
+        int on;
+        float pos[3], yaw;
+        double t;
+        AcquireSRWLockShared(&cpb_lock);
+        /* the feed comes from player 1's look update, which can pause while nobody touches anything (his test: a still
+         * soldier vanished after a while and came back on the first move): 3 s grace, then off */
+        on = cpb_in[i].on && now - cpb_in[i].t < 3.0;
+        coop_pose = cpb_in[1].on && now - cpb_in[1].t < 3.0;
+        coop_hold[i] = coop_hold_in[i];
+        memcpy(pos, cpb_in[i].pos, sizeof pos);
+        yaw = cpb_in[i].yaw;
+        t = cpb_in[i].t;
+        ReleaseSRWLockShared(&cpb_lock);
+        if (on != p->on) {
+            static unsigned nlog;
+            if (nlog < 40) {
+                nlog++;
+                fprintf(stderr, "[CPB] player %d body %s (last feed %.2f s ago)\n", i + 1, on ? "on" : "OFF", now - t);
+            }
+        }
+        p->on = on;
+        if (!on) {
+            p->have_prev = 0;
+            continue;
+        }
+        if (t != p->t_in) {                          /* a new game frame: velocity and turn rate */
+            if (p->have_prev && t - p->t_in > 1e-4) {
+                double dtn = t - p->t_in;
+                float vx = (pos[0] - p->pos[0]) / (float)dtn, vy = (pos[1] - p->pos[1]) / (float)dtn;
+                float dy = yaw - p->yaw, k = (float)(dtn / 0.15);
+                while (dy > 3.14159265f) dy -= 6.2831853f;
+                while (dy < -3.14159265f) dy += 6.2831853f;
+                if (k > 1.0f) k = 1.0f;
+                if (vx * vx + vy * vy > 100.0f)       /* a teleport */
+                    vx = vy = 0.0f;
+                p->vel[0] += (vx - p->vel[0]) * k;
+                p->vel[1] += (vy - p->vel[1]) * k;
+                p->yawr += (dy / (float)dtn - p->yawr) * k;
+            } else {
+                p->vel[0] = p->vel[1] = p->yawr = 0.0f;
+            }
+            p->have_prev = 1;
+            p->t_in = t;
+            memcpy(p->pos, pos, sizeof pos);
+            p->yaw = yaw;
+        }
+        if (i == 0 && cpb_fp_mode && now - cpb_fp_t < 1.0)   /* his own body turns with the camera as a whole: no turning steps for a mouse swing */
+            p->yawr = 0.0f;
+        tp_slot = i;
+        cpb_player_update(p, now);
+    }
+    if (now - last_log > 5.0 && (cpb_pl[0].on || cpb_pl[1].on)) {
+        last_log = now;
+        fprintf(stderr, "[CPB] drawn %u | views %u, PV from a body %u / from objects %u, no owner %u, culled %u, no soldier state yet %u | same program as the game's soldiers %d | "
+                "p1 pose %.0f eye h %.2f | p2 pose %.0f eye h %.2f speed %.2f | "
+                "eye in another target %u | own body draws %u | p1 held pose %d p2 %d | CPU %.3f ms avg %.3f worst\n",
+                cpb_n_draw, cpb_n_views, cpb_n_pvskin, cpb_n_pvobj, cpb_n_noowner, cpb_n_cull, cpb_n_nobase, cpb_prog_same,
+                cpb_pl[0].cur, (double)cpb_pl[0].eyeh, cpb_pl[1].cur, (double)cpb_pl[1].eyeh,
+                (double)sqrtf(cpb_pl[1].vel[0] * cpb_pl[1].vel[0] + cpb_pl[1].vel[1] * cpb_pl[1].vel[1]),
+                cpb_n_othertgt, cpb_n_fpdraw, cpb_pl[0].idle - 1, cpb_pl[1].idle - 1,
+                cpb_n_draw ? cpb_cost_sum * 1000.0 / cpb_n_draw : 0.0, cpb_cost_max * 1000.0);
+        if (cpb_fp_mode && now - cpb_fp_t < 1.0)
+            fprintf(stderr, "[CPB] OWN BODY mode %s, drawn %s | at the weapon marker %u, at the first object %u, lost (no marker) %u, markers so far %u | render state from %s | "
+                    "eye h %.2f | projection x/w y/w w: feet %.2f %.2f %.2f, belt %.2f %.2f %.2f, chest %.2f %.2f %.2f | view pitch %.0f deg down\n",
+                    cpb_fp_mode == 2 ? "THIRD-PERSON TEST (whole body)" : "first person (no head, arms, chest)", cpb_fp_pos ? "late" : "early", cpb_n_late, cpb_n_early,
+                    cpb_n_lost, (unsigned)g_wpn_marks, cpb_base_src == 1 ? "a soldier" : cpb_base_src == 2 ? "the arms" : "NOTHING YET",
+                    (double)cpb_fp_eyeh, (double)cpb_dbg[0][0], (double)cpb_dbg[0][1], (double)cpb_dbg[0][2], (double)cpb_dbg[1][0], (double)cpb_dbg[1][1],
+                    (double)cpb_dbg[1][2], (double)cpb_dbg[2][0], (double)cpb_dbg[2][1], (double)cpb_dbg[2][2], (double)cpb_dbg[3][0]);
+        if (cpb_fp_mode == 1 && now - cpb_fp_t < 1.0)
+            fprintf(stderr, "[CPB] FP near filter: %u of %u triangles drawn over 5 s (wmin %.2f), view near plane about %.3f m, stance %d\n", cpb_near_out, cpb_near_in,
+                    (double)cpb_fp_wmin, (double)cpb_dbg_near, cpb_pl[0].stance);
+        fprintf(stderr, "[CPB] motion search worst %.3f ms (5 s)\n", cpb_srch_max * 1000.0);
+        hib_log();
+        cpb_srch_max = 0.0;
+        cpb_near_in = cpb_near_out = 0;
+        cpb_n_late = cpb_n_early = cpb_n_lost = 0;
+        cpb_n_draw = cpb_n_pvskin = cpb_n_pvobj = cpb_n_noowner = cpb_n_cull = cpb_n_nobase = cpb_n_views = 0;
+        cpb_n_othertgt = cpb_n_fpdraw = 0;
+        cpb_cost_sum = cpb_cost_max = 0.0;
+    }
+}
+
+/* the eye of a projection x view matrix: the point where clip x, y and w are 0 */
+static float cpb_det3(const float m[9])
+{
+    return m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+}
+
+static int cpb_eye(const float pv[16], float e[3])
+{
+    static const int rows[3] = { 0, 1, 3 };
+    float m[9], r[3], det;
+    int i, j, k;
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++)
+            m[i * 3 + j] = pv[rows[i] * 4 + j];
+        r[i] = -pv[rows[i] * 4 + 3];
+    }
+    det = cpb_det3(m);
+    if (fabsf(det) < 1e-9f)
+        return 0;
+    for (k = 0; k < 3; k++) {                                       /* Cramer: column k replaced by r */
+        float mk[9];
+        memcpy(mk, m, sizeof mk);
+        for (i = 0; i < 3; i++)
+            mk[i * 3 + k] = r[i];
+        e[k] = cpb_det3(mk) / det;
+    }
+    return 1;
+}
+
+/* His own body in first person: the triangles with a vertex nearer to the camera than cpb_fp_wmin (clip w = distance along the view) are dropped,
+ * so the chest or belt that lies at the eye never reaches the near plane (stretched spikes, a huge polygon). The skinning is rigid (one bone's
+ * 3 rows per vertex), so the vertex is posed here as the vertex program does it. Returns the kept index count (into cpb_neargi[b]). */
+static uint32_t cpb_near_filter(int b, const float pose[CPB_ROWS][4], const float K[16], const uint32_t *gi, uint32_t gi_n)
+{
+    const CpbBatch *bt = &cpb_b[b];
+    uint32_t v, t, n = 0;
+    if (!cpb_neargi[b] || !cpb_nearw[b] || gi_n > bt->gi_n)
+        return 0;
+    for (v = 0; v < bt->vin_n; v++) {
+        const float *pp = bt->vin + ((size_t)v * bt->nused + bt->slot[0]) * 4;
+        const float *bi = bt->vin + ((size_t)v * bt->nused + bt->slot[4]) * 4;
+        int row = (int)(bi[0] + 96.5f);
+        float mx, my, mz;
+        if (row < 0 || row + 2 >= CPB_ROWS) {
+            cpb_nearw[b][v] = -1.0f;
+            continue;
+        }
+        mx = pose[row][0] * pp[0] + pose[row][1] * pp[1] + pose[row][2] * pp[2] + pose[row][3];
+        my = pose[row + 1][0] * pp[0] + pose[row + 1][1] * pp[1] + pose[row + 1][2] * pp[2] + pose[row + 1][3];
+        mz = pose[row + 2][0] * pp[0] + pose[row + 2][1] * pp[1] + pose[row + 2][2] * pp[2] + pose[row + 2][3];
+        cpb_nearw[b][v] = K[12] * mx + K[13] * my + K[14] * mz + K[15];
+    }
+    for (t = 0; t + 2 < gi_n; t += 3) {
+        uint32_t a = gi[t], b1 = gi[t + 1], c1 = gi[t + 2];
+        if (a >= bt->vin_n || b1 >= bt->vin_n || c1 >= bt->vin_n)
+            continue;
+        if (cpb_nearw[b][a] < cpb_fp_wmin || cpb_nearw[b][b1] < cpb_fp_wmin || cpb_nearw[b][c1] < cpb_fp_wmin)
+            continue;
+        cpb_neargi[b][n++] = a; cpb_neargi[b][n++] = b1; cpb_neargi[b][n++] = c1;
+    }
+    cpb_near_in += gi_n / 3;
+    cpb_near_out += n / 3;
+    return n;
+}
+
+/* HIGH-POLY OWN BODY (first person / the third-person test): mods\recomp\fpbody\soldier.hib (tools\mpbody\export_hib.py, from his Blender
+ * file: the high-detail soldier bound to the American's 19 bones). Played by the SAME pose as the multiplayer body (p->pose: each bone is a
+ * (body.bin batch, palette row) of it), skinned here on the CPU with up to 3 bones per vertex into object space, then drawn through batch 0's
+ * recorded vertex program with bone row 0 set to the identity (so the program adds nothing). In first person the head/helmet and the arms
+ * (the game draws its own) are left out, the body is placed so its eyes stay HIB_BACK behind the camera (the recorded aim pose leans the
+ * head 0.3 m ahead of the pelvis: anchored at the feet the camera sat inside the chest), and triangles facing away from the camera are dropped
+ * here (the renderer culls nothing: the inside of the shirt and the neck hole showed). RECOMP_HI_BODY=0: the multiplayer body as before.
+ * RECOMP_HI_BACK (0.10), RECOMP_HI_ARMS=1 keeps the arms, RECOMP_HI_CULL=0 no back-face drop, RECOMP_HI_WMIN (0.12). Log [HIB]. */
+#define HIB_SLOT0 1034u
+#define HIB_MAXT 8
+#define HIB_MAXBONE 24
+static int hib_state;                               /* 0 not loaded, 1 ready, -1 none */
+static uint32_t hib_nv, hib_ni, hib_nt, hib_nbone, hib_eyebone;
+static float hib_eye[3];
+static uint32_t hib_bone[HIB_MAXBONE][2];
+static CpbTex hib_t[HIB_MAXT];
+static uint32_t hib_grp[HIB_MAXT][4];               /* first index, index count, first vertex, vertex count (indices relative to it) */
+static float hib_dbg_eyez, hib_dbg_feetz;
+static float *hib_v;                                /* nv x 11: pos 3, nrm 3, uv 2, w 3 */
+static unsigned char *hib_vb, *hib_part;            /* nv x 4 bones, ni/3 parts */
+static signed char *hib_wind;                       /* per triangle: +1 / -1 so that the cross product points out of the body */
+static uint32_t *hib_gi, *hib_out;
+static float *hib_vin, *hib_pw;                     /* the posed vertices in batch 0's layout (5 slots), their clip w */
+static float hib_back = 0.10f, hib_wmin = 0.12f;
+static int hib_arms, hib_cull = 1, hib_center = 1;
+static float hib_side = 0.0f, hib_up = 0.0f, hib_tint[3] = { 0.68f, 0.72f, 0.70f };
+static int hib_camyaw = 1;
+static float hib_pitchskip = 3.0f;                  /* degrees of view pitch change between two draws above which the body is not drawn (0 = never skip) */
+static unsigned hib_n_pskip;
+static int hib_anchor = 1;                          /* 1: sideways under the camera eye (not the feet) */
+static float hib_dbg_lat;
+static float hib_back0 = 0.10f, hib_side0, hib_up0;   /* the launcher's values: Ctrl+End goes back to them */
+/* F1 "Body forward / sideways / height" rows (recomp_settings.c, shown while Player body is on): centimetres, live; saved in the ini */
+int hib_off_get(int axis)
+{
+    float v = axis == 0 ? hib_back : axis == 1 ? hib_side : hib_up;
+    return (int)floorf(v * 100.0f + 0.5f);
+}
+void hib_off_set(int axis, int cm)
+{
+    float v = (float)cm * 0.01f;
+    if (axis == 0) { if (cm < -50) cm = -50; if (cm > 50) cm = 50; hib_back = hib_back0 = (float)cm * 0.01f; }
+    else if (axis == 1) { if (cm < -30) cm = -30; if (cm > 30) cm = 30; hib_side = hib_side0 = (float)cm * 0.01f; }
+    else { if (cm < -30) cm = -30; if (cm > 30) cm = 30; hib_up = hib_up0 = (float)cm * 0.01f; }
+    (void)v;
+}
+static float hib_dbg_yawd;                          /* largest |body yaw - camera yaw| since the last log (rad) */
+extern void recomp_osd_show(const char *msg);
+
+/* Keypad keys: move the own body against the first-person camera live (his request 2026-12-16: find the place,
+ * then it becomes the default). 9/7 = forward/back (HI_BACK), 3/1 = side (HI_SIDE), +/- = height (HI_UP), 5 = reset. */
+static void hib_keys(void)
+{
+#ifdef RECOMP_DEV_BUILD                             /* the settings rows Body back / sideways / height do this for the player */
+    static double next;
+    double now = gh_now();
+    int k = 0;
+    char msg[160];
+    if (now < next)
+        return;
+    if (GetAsyncKeyState(VK_NUMPAD9) & 0x8000) { hib_back -= 0.01f; k = 1; }          /* keypad (NumLock on): 9 forward, 7 back, 3 right, 1 left, + up, - down, 5 reset */
+    else if (GetAsyncKeyState(VK_NUMPAD7) & 0x8000) { hib_back += 0.01f; k = 1; }
+    else if (GetAsyncKeyState(VK_NUMPAD3) & 0x8000) { hib_side += 0.01f; k = 1; }
+    else if (GetAsyncKeyState(VK_NUMPAD1) & 0x8000) { hib_side -= 0.01f; k = 1; }
+    else if (GetAsyncKeyState(VK_ADD) & 0x8000) { hib_up += 0.01f; k = 1; }
+    else if (GetAsyncKeyState(VK_SUBTRACT) & 0x8000) { hib_up -= 0.01f; k = 1; }
+    else if (GetAsyncKeyState(VK_NUMPAD5) & 0x8000) { hib_back = hib_back0; hib_side = hib_side0; hib_up = hib_up0; k = 1; }
+    if (!k)
+        return;
+    next = now + 0.08;
+    snprintf(msg, sizeof msg, "FP body: back %.2f  side %+.2f  height %+.2f m   (keypad 9/7 fwd/back, 3/1 side, +/- height, 5 reset)",
+             (double)hib_back, (double)hib_side, (double)hib_up);
+    recomp_osd_show(msg);
+    fprintf(stderr, "[HIB] %s -> launcher: RECOMP_HI_BACK=%.2f RECOMP_HI_SIDE=%.2f RECOMP_HI_UP=%.2f\n", msg, (double)hib_back, (double)hib_side, (double)hib_up);
+#endif
+}
+static unsigned hib_n_tri_in, hib_n_tri_out, hib_n_draw;
+static double hib_cost_sum, hib_cost_max;
+
+static void hib_load_fingers(void);
+static void hib_load(void)
+{
+    const char *e = getenv("RECOMP_HI_BODY");
+    FILE *f;
+    char magic[4];
+    uint32_t hd[4], i, k, t;
+    hib_state = -1;
+    if (e && e[0] == '0')
+        return;
+    if ((e = getenv("RECOMP_HI_BACK")) && e[0] && atof(e) > -1.0 && atof(e) < 1.0) hib_back = (float)atof(e);
+    if ((e = getenv("RECOMP_HI_WMIN")) && e[0] && atof(e) >= 0.0 && atof(e) < 2.0) hib_wmin = (float)atof(e);
+    if ((e = getenv("RECOMP_HI_ARMS")) && e[0] == '1') hib_arms = 1;
+    if ((e = getenv("RECOMP_HI_CULL")) && e[0] == '0') hib_cull = 0;
+    if ((e = getenv("RECOMP_HI_CENTER")) && e[0] == '0') hib_center = 0;
+    if ((e = getenv("RECOMP_HI_SIDE")) && e[0] && fabs(atof(e)) < 0.5) hib_side = (float)atof(e);
+    if ((e = getenv("RECOMP_HI_UP")) && e[0] && fabs(atof(e)) < 0.5) hib_up = (float)atof(e);
+    if ((e = getenv("RECOMP_HI_CAMYAW")) && e[0] == '0') hib_camyaw = 0;
+    if ((e = getenv("RECOMP_HI_ANCHOR")) && e[0] == '0') hib_anchor = 0;
+    if ((e = getenv("RECOMP_HI_WPNVIEW")) && e[0] == '1') cpb_wpnskip = 0;
+    if ((e = getenv("RECOMP_HI_ARMLIGHT")) && e[0] == '0') hib_armlight = 0;
+    if ((e = getenv("RECOMP_HI_FX")) && e[0] == '0') hib_fx = 0;
+    if ((e = getenv("RECOMP_HI_TPSYN")) && e[0] == '0') cpb_tpsyn = 0;
+    if ((e = getenv("RECOMP_HI_BORDER")) && e[0] == '0') cpb_border_on = 0;
+    if ((e = getenv("RECOMP_HI_VIEWTOL")) && e[0] && atof(e) > 1.0 && atof(e) < 180.0) cpb_viewtol = (float)(atof(e) * 3.14159265 / 180.0);
+    if ((e = getenv("RECOMP_HI_PITCHSKIP")) && e[0] && atof(e) >= 0.0 && atof(e) < 90.0) hib_pitchskip = (float)atof(e);
+    hib_back0 = hib_back; hib_side0 = hib_side; hib_up0 = hib_up;
+    if ((e = getenv("RECOMP_HI_TINT")) && e[0]) {
+        float t[3];
+        if (sscanf(e, "%f,%f,%f", &t[0], &t[1], &t[2]) == 3 && t[0] >= 0.0f && t[1] >= 0.0f && t[2] >= 0.0f && t[0] < 4.0f && t[1] < 4.0f && t[2] < 4.0f)
+            memcpy(hib_tint, t, sizeof t);
+    }
+    f = fopen("mods\\recomp\\fpbody\\soldier.hib", "rb");
+    if (!f) {
+        fprintf(stderr, "[HIB] no mods\\recomp\\fpbody\\soldier.hib: the own body is the multiplayer soldier\n");
+        return;
+    }
+    if (!cpb_read(f, magic, 4) || memcmp(magic, "HIB2", 4) || !cpb_read(f, hd, 16) || !cpb_read(f, hib_eye, 12) || !cpb_read(f, &hib_eyebone, 4)) goto bad;
+    hib_nv = hd[0]; hib_ni = hd[1]; hib_nt = hd[2]; hib_nbone = hd[3];
+    if (!hib_nv || hib_nv > 200000 || !hib_ni || hib_ni % 3 || hib_ni > 1500000 || !hib_nt || hib_nt > HIB_MAXT || !hib_nbone || hib_nbone > HIB_MAXBONE
+        || hib_eyebone >= hib_nbone) goto bad;
+    for (i = 0; i < hib_nbone; i++)
+        if (!cpb_read(f, hib_bone[i], 8) || (int)hib_bone[i][0] >= cpb_nb || hib_bone[i][1] + 2 >= CPB_ROWS) goto bad;
+    for (i = 0; i < hib_nt; i++) {
+        CpbTex *tx = &hib_t[i];
+        uint32_t total = 0, dims[16][2];
+        if (!cpb_read(f, &tx->nlv, 4) || tx->nlv < 1 || tx->nlv > 16 || !cpb_read(f, dims, 8 * tx->nlv)) goto bad;
+        for (k = 0; k < tx->nlv; k++) {
+            if (dims[k][0] < 1 || dims[k][0] > 4096 || dims[k][1] < 1 || dims[k][1] > 4096) goto bad;
+            tx->lv_off[k] = total; tx->lv_w[k] = dims[k][0]; tx->lv_h[k] = dims[k][1];
+            total += dims[k][0] * dims[k][1];
+        }
+        tx->argb = (uint32_t *)malloc((size_t)total * 4);
+        if (!tx->argb || !cpb_read(f, tx->argb, (size_t)total * 4)) goto bad;
+        {   /* cloth tint (his test: the uniform came out bright yellow next to the game's own sleeve): olive / green textures only,
+             * told by their average colour (green near red, blue below): skin, face and mouth stay as they are. RECOMP_HI_TINT=r,g,b */
+            double sr = 0, sg = 0, sb = 0;
+            uint32_t q, n0 = tx->lv_w[0] * tx->lv_h[0];
+            for (q = 0; q < n0; q += 7) { uint32_t c = tx->argb[q]; sb += c & 255; sg += (c >> 8) & 255; sr += (c >> 16) & 255; }
+            if (sr > 0 && sg / sr > 0.85 && sb < sg && (hib_tint[0] != 1.0f || hib_tint[1] != 1.0f || hib_tint[2] != 1.0f)) {
+                for (q = 0; q < total; q++) {
+                    uint32_t c = tx->argb[q];
+                    int bb = (int)((c & 255) * hib_tint[2] + 0.5f), gg = (int)(((c >> 8) & 255) * hib_tint[1] + 0.5f), rr = (int)(((c >> 16) & 255) * hib_tint[0] + 0.5f);
+                    if (bb > 255) bb = 255;
+                    if (gg > 255) gg = 255;
+                    if (rr > 255) rr = 255;
+                    tx->argb[q] = (c & 0xFF000000u) | ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | (uint32_t)bb;
+                }
+                fprintf(stderr, "[HIB] texture %u tinted %.2f %.2f %.2f (cloth)\n", i, hib_tint[0], hib_tint[1], hib_tint[2]);
+            }
+        }
+    }
+    hib_v = (float *)malloc((size_t)hib_nv * 44);
+    hib_vb = (unsigned char *)malloc((size_t)hib_nv * 4);
+    hib_part = (unsigned char *)malloc(hib_ni / 3);
+    hib_wind = (signed char *)malloc(hib_ni / 3);
+    hib_gi = (uint32_t *)malloc((size_t)hib_ni * 4);
+    hib_out = (uint32_t *)malloc((size_t)hib_ni * 4);
+    hib_vin = (float *)malloc((size_t)hib_nv * 5 * 16);
+    hib_pw = (float *)malloc((size_t)hib_nv * 4);
+    if (!hib_v || !hib_vb || !hib_part || !hib_wind || !hib_gi || !hib_out || !hib_vin || !hib_pw) goto bad;
+    for (i = 0; i < hib_nv; i++) {
+        unsigned char rec[48];
+        if (!cpb_read(f, rec, 48)) goto bad;
+        memcpy(hib_v + (size_t)i * 11, rec, 44);
+        memcpy(hib_vb + (size_t)i * 4, rec + 44, 4);
+        for (k = 0; k < 3; k++)
+            if (hib_vb[i * 4 + k] >= hib_nbone) goto bad;
+    }
+    for (i = 0; i < hib_nt; i++)
+        if (!cpb_read(f, hib_grp[i], 16) || hib_grp[i][0] + hib_grp[i][1] > hib_ni || hib_grp[i][0] % 3 || hib_grp[i][1] % 3
+            || hib_grp[i][2] + hib_grp[i][3] > hib_nv) goto bad;
+    if (!cpb_read(f, hib_part, hib_ni / 3) || !cpb_read(f, hib_gi, (size_t)hib_ni * 4)) goto bad;
+    fclose(f);
+    for (i = 0; i < hib_nt; i++)                    /* indices are relative to their group's first vertex */
+        for (t = hib_grp[i][0]; t < hib_grp[i][0] + hib_grp[i][1]; t++)
+            if (hib_gi[t] >= hib_grp[i][3]) { hib_state = -1; fprintf(stderr, "[HIB] bad index\n"); return; }
+    for (i = 0; i < hib_nt; i++)
+    for (t = hib_grp[i][0] / 3; t < (hib_grp[i][0] + hib_grp[i][1]) / 3; t++) {   /* which way the triangle's corner order winds, against its vertex normals (bind pose) */
+        const float *a, *b, *c;
+        float u[3], v[3], n[3], s;
+        uint32_t vf = hib_grp[i][2];
+        a = hib_v + (size_t)(vf + hib_gi[t * 3]) * 11; b = hib_v + (size_t)(vf + hib_gi[t * 3 + 1]) * 11; c = hib_v + (size_t)(vf + hib_gi[t * 3 + 2]) * 11;
+        for (k = 0; k < 3; k++) { u[k] = b[k] - a[k]; v[k] = c[k] - a[k]; }
+        n[0] = u[1] * v[2] - u[2] * v[1]; n[1] = u[2] * v[0] - u[0] * v[2]; n[2] = u[0] * v[1] - u[1] * v[0];
+        s = n[0] * (a[3] + b[3] + c[3]) + n[1] * (a[4] + b[4] + c[4]) + n[2] * (a[5] + b[5] + c[5]);
+        hib_wind[t] = s >= 0.0f ? 1 : -1;
+    }
+    for (i = 0; i < hib_nv; i++) {                  /* the constant slots of batch 0's layout: uv, colour, bone index -96 = row 0 */
+        float *o = hib_vin + (size_t)i * 20;
+        const float *s = hib_v + (size_t)i * 11;
+        o[3] = 1.0f;
+        o[4] = s[6]; o[5] = s[7]; o[6] = 0.0f; o[7] = 1.0f;
+        o[8] = o[9] = o[10] = 0.498f; o[11] = 1.0f;
+        o[15] = 1.0f;
+        o[16] = -96.0f; o[17] = 0.0f; o[18] = 0.0f; o[19] = 1.0f;
+    }
+    hib_load_fingers();
+    hib_state = 1;
+    fprintf(stderr, "[HIB] high-poly own body loaded: %u vertices, %u triangles, %u textures, %u bones; eyes kept %.2f m behind the camera, arms %s, back faces %s, near %.2f m\n",
+            hib_nv, hib_ni / 3, hib_nt, hib_nbone, (double)hib_back, hib_arms ? "kept" : "left out", hib_cull ? "dropped" : "drawn", (double)hib_wmin);
+    return;
+bad:
+    fclose(f);
+    hib_state = -1;
+    fprintf(stderr, "[HIB] mods\\recomp\\fpbody\\soldier.hib is damaged or of another version: the own body is the multiplayer soldier\n");
+}
+
+/* fingers.bin (tools\mpbody\hold_editor\build.py): new weights for soldier.hib's vertices with 30 finger bones (19..48), and the finger joints */
+static void hib_load_fingers(void)
+{
+    FILE *f = fopen("mods\\recomp\\fpbody\\fingers.bin", "rb");
+    char magic[4];
+    uint32_t n, i, k;
+    unsigned char *r;
+    tph_fingers = 0;
+    if (!f) {
+        fprintf(stderr, "[HIB] no mods\\recomp\\fpbody\\fingers.bin: the fingers stay still\n");
+        return;
+    }
+    if (hib_nbone == 19 && cpb_read(f, magic, 4) && !memcmp(magic, "FNG1", 4) && cpb_read(f, &n, 4) && n == hib_nv && (r = (unsigned char *)malloc((size_t)n * 16)) != NULL) {
+        int ok = cpb_read(f, r, (size_t)n * 16) && cpb_read(f, tph_joint, sizeof tph_joint);
+        for (i = 0; ok && i < n; i++)
+            for (k = 0; k < 3; k++)
+                if (r[i * 16 + k] >= 49)
+                    ok = 0;
+        for (i = 0; ok && i < n; i++) {
+            memcpy(hib_vb + (size_t)i * 4, r + (size_t)i * 16, 4);
+            memcpy(hib_v + (size_t)i * 11 + 8, r + (size_t)i * 16 + 4, 12);
+        }
+        free(r);
+        tph_fingers = ok;
+    }
+    fclose(f);
+    fprintf(stderr, tph_fingers ? "[HIB] finger bones loaded\n" : "[HIB] mods\\recomp\\fpbody\\fingers.bin does not fit soldier.hib: the fingers stay still\n");
+}
+
+/* bone i's 3x4 rows in the pose p (object space, bind -> pose) */
+static const float (*hib_rows(const CpbPl *p, uint32_t i))[4]
+{
+    return (const float (*)[4])p->pose[hib_bone[i][0]][hib_bone[i][1]];
+}
+
+/* where the body's eyes are in object space in this pose */
+static void hib_eye_posed(const CpbPl *p, float e[3])
+{
+    const float (*m)[4] = hib_rows(p, hib_eyebone);
+    int k;
+    for (k = 0; k < 3; k++)
+        e[k] = m[k][0] * hib_eye[0] + m[k][1] * hib_eye[1] + m[k][2] * hib_eye[2] + m[k][3];
+}
+
+/* skin all vertices into hib_vin (pos slot 0, normal slot 3) and their clip w (K row 3) */
+static void hib_skin(const CpbPl *p, const float K[16])
+{
+    uint32_t i;
+    const float (*bone[49])[4];
+    int fing = tph_fingers && tph_fr_t > 0.0 && gh_now() - tph_fr_t < 0.2;     /* no hold for this weapon, or first person: a finger follows its hand */
+    for (i = 0; i < 49; i++)
+        bone[i] = i < 19 ? hib_rows(p, i < hib_nbone ? i : 0) : fing ? (const float (*)[4])(tph_fr + (i - 19) * 12) : hib_rows(p, i < 34 ? 6 : 10);
+    for (i = 0; i < hib_nv; i++) {
+        const float *s = hib_v + (size_t)i * 11;
+        const unsigned char *bb = hib_vb + (size_t)i * 4;
+        float *o = hib_vin + (size_t)i * 20;
+        float x = 0.0f, y = 0.0f, z = 0.0f, nx = 0.0f, ny = 0.0f, nz = 0.0f, l;
+        int j;
+        for (j = 0; j < 3; j++) {
+            float w = s[8 + j];
+            const float (*m)[4];
+            if (w <= 0.0f)
+                continue;
+            m = bone[bb[j]];
+            x += w * (m[0][0] * s[0] + m[0][1] * s[1] + m[0][2] * s[2] + m[0][3]);
+            y += w * (m[1][0] * s[0] + m[1][1] * s[1] + m[1][2] * s[2] + m[1][3]);
+            z += w * (m[2][0] * s[0] + m[2][1] * s[1] + m[2][2] * s[2] + m[2][3]);
+            nx += w * (m[0][0] * s[3] + m[0][1] * s[4] + m[0][2] * s[5]);
+            ny += w * (m[1][0] * s[3] + m[1][1] * s[4] + m[1][2] * s[5]);
+            nz += w * (m[2][0] * s[3] + m[2][1] * s[4] + m[2][2] * s[5]);
+        }
+        l = sqrtf(nx * nx + ny * ny + nz * nz);
+        if (l > 1e-8f) { nx /= l; ny /= l; nz /= l; }
+        o[0] = x; o[1] = y; o[2] = z;
+        o[12] = nx; o[13] = ny; o[14] = nz;
+        hib_pw[i] = K[12] * x + K[13] * y + K[14] * z + K[15];
+    }
+}
+
+/* draw the skinned body: per texture, the triangles kept (part, near, facing the camera) */
+static void hib_draw(const float K[16], float gc[192][4], const Nv2aGpuState *st, const Nv2aGpuProgram *pg, const CpbPl *p, int fp)
+{
+    static uint32_t ver;
+    const CpbBatch *bt = &cpb_b[0];
+    float eye[3];
+    int have_eye = hib_cull && fp == 1 && cpb_eye(K, eye);     /* Keep both faces for complete bodies, including the partner's open shoulder seam. */
+    uint32_t g, t;
+    double t0 = gh_now(), dt;
+    hib_skin(p, K);
+    memcpy(gc[0], p->pose[0][0], 56 * 16);
+    memcpy(gc[60], p->pose[0][60], 12 * 16);
+    gc[0][0] = 1.0f; gc[0][1] = 0.0f; gc[0][2] = 0.0f; gc[0][3] = 0.0f;   /* bone row 0 = identity: the vertices are posed already */
+    gc[1][0] = 0.0f; gc[1][1] = 1.0f; gc[1][2] = 0.0f; gc[1][3] = 0.0f;
+    gc[2][0] = 0.0f; gc[2][1] = 0.0f; gc[2][2] = 1.0f; gc[2][3] = 0.0f;
+    for (g = 0; g < hib_nt; g++) {
+        Nv2aGpuState s2 = cpb_base_st;
+        Nv2aGpuProgram g2 = *pg;
+        uint32_t n = 0, vf = hib_grp[g][2];
+        int k;
+        /* Complete bodies use the original local indices without rebuilding them. */
+        if (fp != 1) {
+            n = hib_grp[g][1];
+            hib_n_tri_in += n / 3;
+        } else for (t = hib_grp[g][0] / 3; t < (hib_grp[g][0] + hib_grp[g][1]) / 3; t++) {
+            uint32_t a = vf + hib_gi[t * 3], b = vf + hib_gi[t * 3 + 1], c = vf + hib_gi[t * 3 + 2];
+            unsigned pt = hib_part[t];
+            hib_n_tri_in++;
+            if (fp == 1 && (pt == 1 || (pt == 2 && !hib_arms)))
+                continue;
+            if (fp == 1 && (hib_pw[a] < hib_wmin || hib_pw[b] < hib_wmin || hib_pw[c] < hib_wmin))
+                continue;
+            if (have_eye) {
+                const float *A = hib_vin + (size_t)a * 20, *B = hib_vin + (size_t)b * 20, *C = hib_vin + (size_t)c * 20;
+                float u0 = B[0] - A[0], u1 = B[1] - A[1], u2 = B[2] - A[2], v0 = C[0] - A[0], v1 = C[1] - A[1], v2 = C[2] - A[2];
+                float n0 = u1 * v2 - u2 * v1, n1 = u2 * v0 - u0 * v2, n2 = u0 * v1 - u1 * v0;
+                if ((n0 * (eye[0] - A[0]) + n1 * (eye[1] - A[1]) + n2 * (eye[2] - A[2])) * (float)hib_wind[t] <= 0.0f)
+                    continue;
+            }
+            hib_out[n++] = a - vf; hib_out[n++] = b - vf; hib_out[n++] = c - vf;
+        }
+        hib_n_tri_out += n / 3;
+        if (!n)
+            continue;
+        s2.prog = &cpb_base_rcp;
+        s2.color = st->color;
+        s2.zeta_va = st->zeta_va;
+        s2.zscale = st->zscale;
+        s2.clip_x = st->clip_x; s2.clip_y = st->clip_y; s2.clip_w = st->clip_w; s2.clip_h = st->clip_h;
+        s2.trace = 0;
+        s2.zpass = 0;
+        s2.tex[0].valid = 1;
+        s2.tex[0].from_surface = 0;
+        s2.tex[0].slot = HIB_SLOT0 + g;
+        s2.tex[0].version = 1;
+        s2.tex[0].argb = hib_t[g].argb;
+        s2.tex[0].levels = hib_t[g].nlv;
+        s2.tex[0].lv_off = hib_t[g].lv_off;
+        s2.tex[0].lv_w = hib_t[g].lv_w;
+        s2.tex[0].lv_h = hib_t[g].lv_h;
+        for (k = 1; k < 4; k++) {
+            Nv2aGpuTexture *gt = &s2.tex[k];
+            if (gt->valid && !gt->from_surface && (gt->slot >= TEXDEC_SLOTS || s_texdec_tab[gt->slot].version != gt->version
+                                                   || s_texdec_tab[gt->slot].argb != gt->argb))
+                gt->valid = 0;
+        }
+        g2.prog = (const uint32_t (*)[4])bt->prog;
+        g2.prog_version = 0x7F00C0B0u;              /* the same program as batch 0 */
+        g2.nins = bt->nins;
+        g2.vin = (const float (*)[4])(hib_vin + (size_t)vf * 20);
+        g2.nused = 5;
+        memset(g2.slot, 0, sizeof g2.slot);
+        for (k = 0; k < 5; k++)
+            g2.slot[k] = (uint32_t)k;
+        g2.consts = (const float (*)[4])gc;
+        g2.const_version = 0xD8000000u + (++ver & 0x07FFFFFFu);
+        g2.hud_k = 0.0f; g2.hud_ys = 0.0f; g2.hud_yo = 0.0f;
+        g2.hand = 0; g2.weapon = 0; g2.chrain = 0; g2.parallax = 0;
+        if (fp >= 1 && hib_fx) {                    /* his body takes what his hands take: rain wetness, blood, dust, snow and frost (the hands' own amounts) */
+            g2.weapon = 1;
+            g2.hand = 1;
+        }
+        nv2a_gpu_draw_program(&s2, &g2, hib_grp[g][3], fp == 1 ? hib_out : hib_gi + hib_grp[g][0], n);
+    }
+    hib_n_draw++;
+    dt = gh_now() - t0;
+    hib_cost_sum += dt;
+    if (dt > hib_cost_max) hib_cost_max = dt;
+}
+
+static void hib_log(void)
+{
+    if (hib_state == 1 && hib_n_draw)
+        fprintf(stderr, "[HIB] high-poly body drawn %u times in 5 s, %u of %u triangles kept (head/arms/near/back faces dropped), CPU %.3f ms avg %.3f worst | "
+                "body eyes at z %.2f (feet %.2f, body eye height %.2f m) vs game camera eye height %.2f m, stance %d\n",
+                hib_n_draw, hib_n_tri_out, hib_n_tri_in, hib_cost_sum * 1000.0 / hib_n_draw, hib_cost_max * 1000.0,
+                (double)hib_dbg_eyez, (double)hib_dbg_feetz, (double)(hib_dbg_eyez - hib_dbg_feetz), (double)cpb_fp_eyeh, cpb_pl[0].stance);
+    if (hib_state == 1 && (hib_n_draw || cpb_n_wpnview))
+        fprintf(stderr, "[HIB] facing the camera %s: worst game body yaw vs camera %.1f deg (5 s) | offsets back %.2f side %+.2f up %+.2f | fast-look frames skipped %u | camera sideways from the feet up to %.2f m (anchor %s) | turned views ignored %u (worst %.1f deg), kept %u, turned back %u/%u/%u/%u | lit like the arms %u\n",
+                hib_camyaw ? "on" : "off", (double)hib_dbg_yawd * 57.29578, (double)hib_back, (double)hib_side, (double)hib_up, hib_n_pskip, (double)hib_dbg_lat, hib_anchor ? "camera" : "feet", cpb_n_wpnview, (double)cpb_dbg_vd * 57.29578, cpb_n_viewok, cpb_n_vfix[0], cpb_n_vfix[1], cpb_n_vfix[2], cpb_n_vfix[3], hib_n_armlit);
+    if (hib_state == 1 && cpb_fp_mode == 2)
+        fprintf(stderr, "[HIB] third person: true views %u, made from the camera %u | projection learned %u times (fit %.4f, lag %d, fov %.1f, game fov now %.1f)\n",
+                cpb_n_tptrue, cpb_n_tpsyn, cpb_n_tpcal, (double)cpb_tp_err, cpb_tp_lag, (double)cpb_tp_fov, (double)g_tp_view[g_tp_seq & 3][16]);
+    if (hib_state == 1 && (hib_n_draw || cpb_n_where[2]))
+        fprintf(stderr, "[HIB] drawn at the border of the solid world %u, at the depth clear %u, at the weapon marker %u (after the clear = over walls)\n",
+                cpb_n_where[0], cpb_n_where[1], cpb_n_where[2]);
+    memset(cpb_n_where, 0, sizeof cpb_n_where);
+    cpb_n_tptrue = cpb_n_tpsyn = cpb_n_tpcal = 0;
+    memset(cpb_n_vfix, 0, sizeof cpb_n_vfix);
+    cpb_n_wpnview = cpb_n_viewok = 0;
+    hib_n_armlit = 0;
+    cpb_dbg_vd = 0.0f;
+    hib_dbg_yawd = 0.0f;
+    hib_dbg_lat = 0.0f;
+    hib_n_pskip = 0;
+    hib_n_draw = hib_n_tri_in = hib_n_tri_out = 0;
+    hib_cost_sum = hib_cost_max = 0.0;
+}
+
+/* ---- THIRD PERSON, the weapon in his hand (2026-12-18): the very weapon he holds. The weapon pass still issues the first-person gun (pushed 1000 m behind
+ * the camera, so nothing of it shows); its skinned batches that are not hands or sleeves are kept here each frame, and the next frame's body draws them again
+ * at the hold's weapon socket. The bone with the most vertices carries the gun's body: undoing its matrix brings every batch to the gun's own space (grip at
+ * the origin, barrel +y, up z) whatever the first-person animation does, and the moving parts (bolt, magazine) keep moving against it. */
+#define TPG_MAX 16
+typedef struct {
+    Nv2aGpuState st;
+    Nv2aRcProg rcp;
+    float c[192][4], *vin;
+    uint32_t *gi, vin_cap, gi_cap, vin_n, nused, gi_n, nins, slot[16], prog[64][4], prog_hash;
+    uint64_t hash;
+} TpgBatch;
+typedef struct {
+    TpgBatch b[TPG_MAX];
+    int n, over, hands;
+    uint32_t frame, signature;
+    float muzzle[3];
+} TpgWeapon;
+static TpgWeapon tp_guns[2];
+#define tpg_b tp_guns[tp_slot].b
+#define tpg_n tp_guns[tp_slot].n
+#define tpg_over tp_guns[tp_slot].over
+#define tpg_hands tp_guns[tp_slot].hands
+#define tpg_frame tp_guns[tp_slot].frame
+static unsigned tpg_drawn[2], tpg_frames[2];
+volatile float g_tp_muzzle[3];                   /* the muzzle in the body's axes (x right, y forward, z up from the feet, metres) */
+volatile unsigned long long g_tp_muzzle_t;       /* GetTickCount64 of the last time it was worked out */
+volatile float g_tp_fpw[3];                      /* the first-person gun's muzzle in the world, as the weapon pass drew it, and that pass's number (the marker's bits 5..7) */
+volatile int g_tp_fpw_seq = -1;
+volatile long g_tp_fpw_ver;
+static int g_nv_wpn_seq, tpg_seq;
+volatile float g_coop_muzzle[2][3];              /* CO-OP: the muzzle of the gun in each player's hand, same axes as g_tp_muzzle (read by game_coop_streak) */
+volatile unsigned long long g_coop_muzzle_t[2];  /* 0 = never drawn yet */
+volatile float g_tp_barrel[3];                   /* the barrel's direction, same axes */
+volatile float g_tp_hadj[6];                     /* his own correction for the weapon in hand (recomp_manual.c, gun_hold.txt): right, forward, up (m), yaw right, muzzle up, roll clockwise (rad) */
+
+#include "nv2a_mp28.inc"
+static void tpg_capture(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint32_t vin_n, const uint32_t *gi, uint32_t gi_n)
+{
+    TpgBatch *t;
+    uint64_t h;
+    uint32_t i, ph = 2166136261u;
+    size_t need;
+    if (!g_nv_wpn_pass || (!coop_pose && (cpb_fp_mode != 2 || gh_now() - cpb_fp_t > 1.0))
+        || tph_n <= 0 || !pg->consts || pg->nins != 34 || s_u_used != 0x1Fu || !vin_n || !gi_n || !st->prog
+        || !st->rs.depth_write || !st->rs.depth_test_enable || pg->hud_k > 0.0f || st->color.width < 600)
+        return;
+    tp_slot = coop_pose ? (g_nv_wpn_seq & 1) : 0;
+    if (tpg_frame != s_gpu.flips) {
+        tpg_frame = s_gpu.flips;
+        tpg_n = tpg_hands = 0;
+        tpg_seq = g_nv_wpn_seq;
+    }
+    h = st->tex[0].valid && st->tex[0].slot < TEXDEC_SLOTS ? s_texdec_tab[st->tex[0].slot].hash : 0;
+    if (wpn_is_hand(h)) {
+        tpg_hands++;
+        return;
+    }
+    if (tpg_n >= TPG_MAX) {
+        tpg_over++;
+        return;
+    }
+    t = &tpg_b[tpg_n];
+    need = (size_t)vin_n * pg->nused;
+    if (need > t->vin_cap) {
+        free(t->vin);
+        t->vin = (float *)malloc(need * 16 * 2);
+        t->vin_cap = t->vin ? (uint32_t)need * 2 : 0;
+    }
+    if (gi_n > t->gi_cap) {
+        free(t->gi);
+        t->gi = (uint32_t *)malloc((size_t)gi_n * 8);
+        t->gi_cap = t->gi ? gi_n * 2 : 0;
+    }
+    if (!t->vin || !t->gi)
+        return;
+    t->st = *st;
+    t->rcp = *st->prog;
+    memcpy(t->c, pg->consts, sizeof t->c);
+    memcpy(t->vin, pg->vin, need * 16);
+    memcpy(t->gi, gi, (size_t)gi_n * 4);
+    memcpy(t->slot, pg->slot, sizeof t->slot);
+    memcpy(t->prog, pg->prog, (size_t)pg->nins * 16);
+    for (i = 0; i < pg->nins * 4u; i++)
+        ph = (ph ^ ((const uint32_t *)t->prog)[i]) * 16777619u;
+    t->prog_hash = ph;
+    t->vin_n = vin_n; t->nused = pg->nused; t->gi_n = gi_n; t->nins = pg->nins; t->hash = h;
+    tpg_n++;
+}
+
+static int tpg_row(const TpgBatch *t, uint32_t j)
+{
+    int r = (int)(t->vin[((size_t)j * t->nused + t->slot[4]) * 4] + 96.5f);
+    return r >= 0 && !(r & 3) && r + 2 < 160 && !(r >= 56 && r < 60) ? r : -1;
+}
+
+/* K = the body's clip matrix (scaled), Ap = its world matrix, bc = the body's constants of this draw (viewport, c160..163) */
+static void tpg_draw(const float K[16], const float Ap[16], float bc[192][4], const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
+{
+    static float gc[192][4];
+    static uint32_t ver;
+    float *mz = tp_guns[tp_slot].muzzle;
+    static double last[2];
+    uint32_t bestn = 0, sg = 0, j;
+    int i, k, r, bb = -1, br = 0;
+    float H[16], KH[16], AH[16], S[16], W[16], Wi[16], M[16], A[16], T[16];
+    if (tph_n <= 0 || !tpg_n || s_gpu.flips - tpg_frame > 3u || gh_now() - tph_sock_t > 0.2)
+        return;
+    for (i = 0; i < tpg_n; i++) {                        /* the gun's main bone: the one with the most vertices */
+        uint32_t n[160 / 4];
+        memset(n, 0, sizeof n);
+        for (j = 0; j < tpg_b[i].vin_n; j++)
+            if ((r = tpg_row(&tpg_b[i], j)) >= 0)
+                n[r >> 2]++;
+        for (k = 0; k < 160 / 4; k++)
+            if (n[k] > bestn) { bestn = n[k]; bb = i; br = k * 4; }
+        sg = sg * 31u + tpg_b[i].vin_n * 7u + (uint32_t)(tpg_b[i].hash >> 20);
+    }
+    if (bb < 0)
+        return;
+    memset(A, 0, sizeof A); memset(M, 0, sizeof M);
+    for (k = 0; k < 3; k++)
+        for (j = 0; j < 4; j++) {
+            A[k * 4 + j] = tpg_b[bb].c[168 + k][j];
+            M[k * 4 + j] = tpg_b[bb].c[br + k][j];
+        }
+    A[15] = M[15] = 1.0f;
+    gh_m4mul(W, A, M);
+    if (!gh_m4inv(Wi, W))
+        return;
+    memset(H, 0, sizeof H);
+    memcpy(H, tph_sock, 48);
+    H[15] = 1.0f;
+    {                                                    /* his correction for this weapon, in the gun's own axes about its grip */
+        const volatile float *adj = coop_pose ? coop_hold[tp_slot].adj : g_tp_hadj;
+        float y = -adj[3], p = adj[4], q = adj[5], cy = cosf(y), sy = sinf(y), cp = cosf(p), sp = sinf(p), cq = cosf(q), sq = sinf(q);
+        float O[16] = { cy * cq - sy * sp * sq, -sy * cp, cy * sq + sy * sp * cq, adj[0] / cpb_fp_scale,
+                        sy * cq + cy * sp * sq,  cy * cp, sy * sq - cy * sp * cq, adj[1] / cpb_fp_scale,
+                        -cp * sq, sp, cp * cq, adj[2] / cpb_fp_scale, 0, 0, 0, 1 }, H0[16];      /* Rz(yaw) Rx(pitch) Ry(roll) */
+        memcpy(H0, H, sizeof H0);
+        gh_m4mul(H, H0, O);
+    }
+    gh_m4mul(KH, K, H);
+    memcpy(S, Ap, sizeof S);
+    for (k = 0; k < 3; k++)
+        for (j = 0; j < 3; j++)
+            S[k * 4 + j] *= cpb_fp_scale;
+    gh_m4mul(AH, S, H);
+    if (sg != tp_guns[tp_slot].signature) {                                     /* another weapon: its muzzle = the far end of the main bone's vertices, and a line for the log */
+        const TpgBatch *t = &tpg_b[bb];
+        float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f }, sx = 0, sz = 0;
+        unsigned ns = 0;
+        int pass;
+        static int lines;
+        tp_guns[tp_slot].signature = sg;
+        for (pass = 0; pass < 2; pass++)
+            for (j = 0; j < t->vin_n; j++) {
+                const float *v = t->vin + ((size_t)j * t->nused + t->slot[0]) * 4;
+                if (tpg_row(t, j) != br)
+                    continue;
+                if (!pass) {
+                    for (k = 0; k < 3; k++) {
+                        if (v[k] < lo[k]) lo[k] = v[k];
+                        if (v[k] > hi[k]) hi[k] = v[k];
+                    }
+                } else if (v[1] > hi[1] - 0.02f) { sx += v[0]; sz += v[2]; ns++; }
+            }
+        mz[0] = ns ? sx / ns : 0.0f; mz[1] = hi[1]; mz[2] = ns ? sz / ns : 0.05f;
+        {                                                /* the barrel may hang on another bone or batch (Thompson): the far end of all the parts */
+            float top = -1e9f;
+            ns = 0; sx = sz = 0.0f;
+            for (pass = 0; pass < 2; pass++)
+                for (i = 0; i < tpg_n; i++) {
+                    const TpgBatch *u = &tpg_b[i];
+                    for (k = 0; k < 3; k++)
+                        for (j = 0; j < 4; j++)
+                            A[k * 4 + j] = u->c[168 + k][j];
+                    gh_m4mul(T, Wi, A);
+                    for (j = 0; j < u->vin_n; j++) {
+                        const float *v = u->vin + ((size_t)j * u->nused + u->slot[0]) * 4, *m;
+                        float q[3], w[3];
+                        if ((r = tpg_row(u, j)) < 0)
+                            continue;
+                        for (k = 0; k < 3; k++) {
+                            m = u->c[r + k];
+                            q[k] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3];
+                        }
+                        for (k = 0; k < 3; k++)
+                            w[k] = T[k * 4] * q[0] + T[k * 4 + 1] * q[1] + T[k * 4 + 2] * q[2] + T[k * 4 + 3];
+                        if (fabsf(w[0]) > 0.12f || w[2] < -0.10f || w[2] > 0.30f || w[1] > 1.6f)
+                            continue;                    /* an arm, a magazine: not the barrel */
+                        if (!pass) {
+                            if (w[1] > top) top = w[1];
+                        } else if (w[1] > top - 0.02f) { sx += w[0]; sz += w[2]; ns++; }
+                    }
+                }
+            if (ns && top > mz[1]) {
+                mz[0] = sx / ns; mz[1] = top; mz[2] = sz / ns;
+            }
+        }
+        if (lines++ < 60) {
+            fprintf(stderr, "[TPGUN] weapon: %d batches (%d hand batches left out, %d over), main bone row %d with %u vertices, box x %.2f..%.2f y %.2f..%.2f z %.2f..%.2f, muzzle %.2f %.2f %.2f, type %d\n",
+                    tpg_n, tpg_hands, tpg_over, br, bestn, (double)lo[0], (double)hi[0], (double)lo[1], (double)hi[1], (double)lo[2], (double)hi[2],
+                    (double)mz[0], (double)mz[1], (double)mz[2], TP_TYPE);
+            for (i = 0; i < tpg_n; i++)
+                fprintf(stderr, "[TPGUN]   batch %d: texture %016llx, %u vertices, %u triangles, blend %d, soldiers' program %d\n", i, (unsigned long long)tpg_b[i].hash, tpg_b[i].vin_n,
+                        tpg_b[i].gi_n / 3, st->rs.blend_enable, tpg_b[i].nins == cpb_b[0].nins && !memcmp(tpg_b[i].prog, cpb_b[0].prog, (size_t)tpg_b[i].nins * 16));
+        }
+    }
+    if (!coop_pose) {
+        for (k = 0; k < 3; k++)                              /* the muzzle for the bullets and the flash (the body's yaw and feet are added by the game side) */
+            g_tp_muzzle[k] = cpb_fp_scale * (H[k * 4] * mz[0] + H[k * 4 + 1] * mz[1] + H[k * 4 + 2] * mz[2] + H[k * 4 + 3]);
+        for (k = 0; k < 3; k++)
+            g_tp_barrel[k] = H[k * 4 + 1];
+        for (k = 0; k < 3; k++)
+            g_tp_fpw[k] = W[k * 4] * mz[0] + W[k * 4 + 1] * mz[1] + W[k * 4 + 2] * mz[2] + W[k * 4 + 3];
+        g_tp_fpw_seq = tpg_seq;
+        g_tp_fpw_ver++;
+        g_tp_muzzle_t = GetTickCount64();
+    } else {
+        for (k = 0; k < 3; k++)
+            g_coop_muzzle[tp_slot][k] = cpb_fp_scale * (H[k * 4] * mz[0] + H[k * 4 + 1] * mz[1] + H[k * 4 + 2] * mz[2] + H[k * 4 + 3]);
+        g_coop_muzzle_t[tp_slot] = GetTickCount64();
+    }
+    for (i = 0; i < tpg_n; i++) {
+        TpgBatch *t = &tpg_b[i];
+        Nv2aGpuState s2 = t->st;
+        Nv2aGpuProgram g2 = *pg;
+        unsigned char done[160 / 4];
+        int arm = 0;
+        memset(done, 0, sizeof done);
+        memcpy(gc, t->c, sizeof gc);
+        for (k = 0; k < 3; k++)
+            for (j = 0; j < 4; j++)
+                A[k * 4 + j] = t->c[168 + k][j];
+        gh_m4mul(T, Wi, A);                              /* this batch's object space -> the gun's own */
+        for (j = 0; j < t->vin_n; j++) {
+            const float *v;
+            float m2[16];
+            if ((r = tpg_row(t, j)) < 0)
+                continue;
+            if (!done[r >> 2]) {
+                done[r >> 2] = 1;
+                memset(M, 0, sizeof M);
+                memcpy(M, t->c[r], 48);
+                M[15] = 1.0f;
+                gh_m4mul(m2, T, M);
+                memcpy(gc[r], m2, 48);
+            }
+            v = t->vin + ((size_t)j * t->nused + t->slot[0]) * 4;
+            if (fabsf(gc[r][0] * v[0] + gc[r][1] * v[1] + gc[r][2] * v[2] + gc[r][3]) > 0.6f) {
+                arm = 1;                                 /* far beside the gun: an arm under another texture, not a part of it */
+                break;
+            }
+        }
+        if (arm)
+            continue;
+        memcpy(gc[56], bc[56], 4 * 16);
+        memcpy(gc[160], bc[160], 4 * 16);
+        memcpy(gc[164], KH, 4 * 16);
+        memcpy(gc[168], AH, 3 * 16);
+        gc[171][0] = gc[171][1] = gc[171][2] = 0.0f; gc[171][3] = 1.0f;
+        s2.prog = &t->rcp;
+        s2.color = st->color;
+        s2.zeta_va = st->zeta_va;
+        s2.zscale = st->zscale;
+        s2.clip_x = st->clip_x; s2.clip_y = st->clip_y; s2.clip_w = st->clip_w; s2.clip_h = st->clip_h;
+        s2.trace = 0;
+        s2.zpass = 0;
+        for (k = 0; k < 4; k++) {
+            Nv2aGpuTexture *g = &s2.tex[k];
+            if (g->valid && !g->from_surface && (g->slot >= TEXDEC_SLOTS || s_texdec_tab[g->slot].version != g->version
+                                                 || s_texdec_tab[g->slot].argb != g->argb))
+                g->valid = 0;
+        }
+        if (t->st.tex[0].valid && !s2.tex[0].valid)
+            continue;                                    /* its picture is gone from the cache: the next weapon pass brings it back */
+        if (t->nins == cpb_b[0].nins && !memcmp(t->prog, cpb_b[0].prog, (size_t)t->nins * 16)) {
+            g2.prog = (const uint32_t (*)[4])cpb_b[0].prog;
+            g2.prog_version = 0x7F00C0B0u;
+        } else {
+            g2.prog = (const uint32_t (*)[4])t->prog;
+            g2.prog_version = 0x7E000000u | (t->prog_hash & 0x00FFFFFFu);
+        }
+        g2.nins = t->nins;
+        g2.vin = (const float (*)[4])t->vin;
+        g2.nused = t->nused;
+        memcpy(g2.slot, t->slot, sizeof g2.slot);
+        g2.consts = (const float (*)[4])gc;
+        g2.const_version = 0xE6000000u + (++ver & 0x00FFFFFFu);
+        g2.hud_k = 0.0f; g2.hud_ys = 0.0f; g2.hud_yo = 0.0f;
+        g2.chrain = 0; g2.parallax = 0;
+        g2.weapon = g2.hand = hib_fx != 0;               /* blood, dust, rain and snow as on his hands; the first-person gun reflections need its own view */
+        if (!mp28_draw(&s2, &g2, t->vin_n))
+            nv2a_gpu_draw_program(&s2, &g2, t->vin_n, t->gi, t->gi_n);
+        tpg_drawn[tp_slot]++;
+    }
+    tpg_frames[tp_slot]++;
+    if (gh_now() - last[tp_slot] > 5.0) {
+        last[tp_slot] = gh_now();
+        fprintf(stderr, "[TPGUN] P%d 5 s: weapon drawn in his hand in %u frames (%u batches), type %d aim %d pitch %.0f deg\n", tp_slot + 1, tpg_frames[tp_slot], tpg_drawn[tp_slot],
+                TP_TYPE, TP_AIM, (double)((coop_pose ? coop_pitch[tp_slot] : g_tp_pitch) * 57.29578f));
+        tpg_frames[tp_slot] = tpg_drawn[tp_slot] = 0;
+    }
+}
+
+volatile int g_coop_names = 1;
+static struct { uint32_t flip; float x,y; int valid; } coop_tag[2];
+
+int nv2a_coop_tag(int id, float *x, float *y)
+{
+    if (!g_coop_names || !coop_tag[id].valid || coop_tag[id].flip != s_gpu.flips) return 0;
+    *x = coop_tag[id].x;
+    *y = coop_tag[id].y;
+    return 1;
+}
+
+static void coop_head_tag(const float *K, const CpbPl *p, int id)
+{
+    float eye[3], clip[4];
+    hib_eye_posed(p,eye);
+    eye[2] += 0.22f / cpb_fp_scale;
+    for (int i=0;i<4;i++)
+        clip[i]=K[4*i]*eye[0]+K[4*i+1]*eye[1]+K[4*i+2]*eye[2]+K[4*i+3];
+    if (!(clip[3]>0.3f && fabsf(clip[0])<clip[3] && fabsf(clip[1])<clip[3])) return;
+    coop_tag[id].x = 0.5f + 0.5f*clip[0]/clip[3];
+    coop_tag[id].y = 0.5f - 0.5f*clip[1]/clip[3];
+    coop_tag[id].flip = s_gpu.flips + 1u; /* incremented just before present */
+    coop_tag[id].valid = 1;
+}
+
+static void cpb_draw_player(const float pvm[16], const float vp[4][4], const CpbPl *p, const Nv2aGpuState *st, const Nv2aGpuProgram *pg, int fp)
+{
+    static uint32_t ver;
+    static float gc[192][4];
+    float Ap[16], K[16], cs = cosf(p->yaw), sn = sinf(p->yaw), w, x, y;
+    float pos[3];
+    const float (*c)[4] = pg->consts;
+    int b, k;
+    double t0 = gh_now(), dt;
+    tp_slot = p == &cpb_pl[1];
+    memcpy(pos, p->pos, sizeof pos);
+    if (fp == 1) {                              /* his own body (first person): a little behind his eye (model +Y = forward = (-sin, cos)); prone: no body at all (as he wants it) */
+        float bk = cpb_fp_back + (p->stance == 1 ? cpb_fp_crouchback : 0.0f);
+        if (p->stance >= 2 || (p->stance == 1 && !cpb_fp_low))
+            return;
+        if (hib_state == 1) {                   /* high-poly body: its posed eyes HIB_BACK behind the camera (standing, and crouched when FP_LOW allows; prone: none) */
+            float e[3];
+            hib_keys();
+            if (hib_pitchskip > 0.0f) {         /* a fast look down/up: one frame drew the body far in front (his test 2026-12-16): skip such frames */
+                static float lastp = 1000.0f;
+                static double lastt;
+                float fl = sqrtf(pvm[12] * pvm[12] + pvm[13] * pvm[13] + pvm[14] * pvm[14]);
+                float pt = fl > 0.0f ? asinf(pvm[14] / fl) * 57.29578f : 0.0f;
+                double nw = gh_now();
+                int fast = lastp < 999.0f && nw - lastt < 0.1 && fabsf(pt - lastp) > hib_pitchskip;
+                lastp = pt; lastt = nw;
+                if (fast) {
+                    hib_n_pskip++;
+                    return;
+                }
+            }
+            if (hib_camyaw) {                   /* face where the CAMERA looks (his test: sprinting, the body swung left with the gun: the game's body yaw turns then) */
+                /* the heading from the view's RIGHT axis (clip x row): the forward row flattens and flips looking at the floor (the log showed 170-179 deg
+                 * jumps while looking down = the body in front for a moment, his test 2026-12-16). model right = (cos y, sin y) */
+                float rx = pvm[0], ry = pvm[1], l = sqrtf(rx * rx + ry * ry);
+                if (l > 1e-6f) {
+                    float yc = atan2f(ry, rx), d = yc - p->yaw;
+                    while (d > 3.14159265f) d -= 6.2831853f;
+                    while (d < -3.14159265f) d += 6.2831853f;
+                    if (fabsf(d) > hib_dbg_yawd) hib_dbg_yawd = fabsf(d);
+                    cs = cosf(yc); sn = sinf(yc);
+                    g_hib_camyaw = yc; g_hib_camyaw_t = gh_now();
+                }
+            }
+            if (hib_anchor && gh_now() - cpb_fp_cam_t < 0.25) {   /* sideways the body sits under the CAMERA, not the feet: the camera sways sideways when sprinting */
+                float dx = cpb_fp_cam[0] - pos[0], dy = cpb_fp_cam[1] - pos[1], lat = dx * cs + dy * sn;
+                if (fabsf(lat) < 1.0f) {
+                    pos[0] += lat * cs;
+                    pos[1] += lat * sn;
+                    if (fabsf(lat) > hib_dbg_lat) hib_dbg_lat = fabsf(lat);
+                }
+            }
+            hib_eye_posed(p, e);
+            if (hib_center) {                   /* sideways: the pelvis under the camera, not the eyes (the clips tilt the head right: the body sat a little left) */
+                const float *pr = p->pose[0][0];
+                e[0] = pr[2] * 0.96f + pr[3] - hib_side;
+            }
+            bk = hib_back;
+            hib_dbg_eyez = pos[2] + cpb_fp_scale * e[2];
+            hib_dbg_feetz = pos[2];
+            pos[2] += hib_up;
+            pos[0] -= cpb_fp_scale * (cs * e[0] - sn * e[1]);
+            pos[1] -= cpb_fp_scale * (sn * e[0] + cs * e[1]);
+        }
+        pos[0] += bk * sn;
+        pos[1] -= bk * cs;
+    }
+    /* cull: the chest behind the camera, too far, or well outside the picture (his own body: only when chest and feet are both behind it) */
+    w = pvm[12] * pos[0] + pvm[13] * pos[1] + pvm[14] * (pos[2] + 1.0f) + pvm[15];
+    x = pvm[0] * pos[0] + pvm[1] * pos[1] + pvm[2] * (pos[2] + 1.0f) + pvm[3];
+    y = pvm[4] * pos[0] + pvm[5] * pos[1] + pvm[6] * (pos[2] + 1.0f) + pvm[7];
+    cpb_culled = 0;
+    if (fp == 1) {
+        float wf = pvm[12] * pos[0] + pvm[13] * pos[1] + pvm[14] * pos[2] + pvm[15];
+        if (w < 0.05f && wf < 0.05f) {
+            cpb_n_cull++;
+            return;
+        }
+    } else if (fp == 0) {
+        /* the partner: 1.3 m round his middle against the picture's four sides. The chest alone was not enough in a half: the picture is only 16 deg
+         * high each way there, and with him near and the camera down his legs were still in it when the test above gave up */
+        float mz = pos[2] + 0.9f, m[4], wmax = -1e9f, g;
+        for (k = 0; k < 4; k++)
+            m[k] = pvm[k * 4] * pos[0] + pvm[k * 4 + 1] * pos[1] + pvm[k * 4 + 2] * mz + pvm[k * 4 + 3];
+        for (g = -0.8f; g < 1.0f; g += 0.8f)                        /* feet, middle, head: one of them in front of the camera */
+            wmax = fmaxf(wmax, m[3] + pvm[14] * g);
+        if (wmax < 0.15f || m[3] > 600.0f)
+            cpb_culled = 1;
+        for (k = 0; k < 4 && !cpb_culled; k++) {
+            const float *r = pvm + (k >> 1) * 4;
+            float sg = (k & 1) ? -1.0f : 1.0f, a = pvm[12] + sg * r[0], b2 = pvm[13] + sg * r[1], c2 = pvm[14] + sg * r[2];
+            if (m[3] + sg * m[k >> 1] < -1.3f * sqrtf(a * a + b2 * b2 + c2 * c2))
+                cpb_culled = 1;
+        }
+        if (cpb_culled) {
+            cpb_n_cull++;
+            return;
+        }
+    } else if (w < 0.3f || w > 150.0f || fabsf(x) > w * 1.6f + 1.5f || fabsf(y) > w * 1.6f + 1.5f) {
+        cpb_n_cull++;
+        return;
+    }
+    memset(Ap, 0, sizeof Ap);
+    Ap[0] = cs; Ap[1] = -sn; Ap[4] = sn; Ap[5] = cs; Ap[10] = 1.0f; Ap[15] = 1.0f;
+    Ap[3] = pos[0]; Ap[7] = pos[1]; Ap[11] = pos[2];
+    gh_m4mul(K, pvm, Ap);
+    if (fp || hib_state == 1)                   /* Same high-poly scale in both views. */
+        for (k = 0; k < 4; k++) {
+            K[k * 4] *= cpb_fp_scale; K[k * 4 + 1] *= cpb_fp_scale; K[k * 4 + 2] *= cpb_fp_scale;
+        }
+    if (fp) {                                   /* where his feet, belt and chest land on the screen (x/w, y/w, w), and how far down the view looks: the log's answer to "is it in the picture" */
+        static const float mz[3] = { 0.0f, 0.9f, 1.3f };
+        float fl = sqrtf(pvm[12] * pvm[12] + pvm[13] * pvm[13] + pvm[14] * pvm[14]);
+        for (k = 0; k < 3; k++) {
+            float cx = K[3] + K[2] * mz[k], cy = K[7] + K[6] * mz[k], cw = K[15] + K[14] * mz[k];
+            cpb_dbg[k][0] = cw != 0.0f ? cx / cw : 0.0f;
+            cpb_dbg[k][1] = cw != 0.0f ? cy / cw : 0.0f;
+            cpb_dbg[k][2] = cw;
+        }
+        cpb_dbg[3][0] = fl > 0.0f ? -asinf(pvm[14] / fl) * 57.29578f : 0.0f;
+        if (fl > 0.0f) {                        /* clip z = 0 along the view axis: w there is the near plane */
+            float w0 = pvm[12] * p->pos[0] + pvm[13] * p->pos[1] + pvm[14] * p->pos[2] + pvm[15];
+            float z0 = pvm[8] * p->pos[0] + pvm[9] * p->pos[1] + pvm[10] * p->pos[2] + pvm[11];
+            float zd = (pvm[8] * pvm[12] + pvm[9] * pvm[13] + pvm[10] * pvm[14]) / fl;
+            if (fabsf(zd) > 1e-6f)
+                cpb_dbg_near = w0 - fl * z0 / zd;
+        }
+    }
+    if ((fp || coop_pose) && hib_state == 1 && hib_armlight && hib_arm_ok[tp_slot] && s_gpu.flips - hib_arm_frame[tp_slot] < 30u) {
+        memcpy(gc, hib_arm_c[tp_slot], sizeof gc);                        /* lit like his arms (last frame's weapon pass) */
+        hib_n_armlit++;
+    } else
+        memcpy(gc, cpb_base_c, sizeof gc);
+    memcpy(gc[56], vp, 4 * 16);                                  /* this view's viewport, as its soldiers have it */
+    if (c[163][0] == 0.0f && c[163][1] == 0.0f && c[163][2] == 0.0f && c[163][3] == 1.0f)
+        memcpy(gc[160], c[160], 4 * 16);
+    for (k = 0; k < 4; k++)
+        memcpy(gc[164 + k], K + k * 4, 16);
+    for (k = 0; k < 3; k++)
+        memcpy(gc[168 + k], Ap + k * 4, 16);
+    gc[171][0] = gc[171][1] = gc[171][2] = 0.0f; gc[171][3] = 1.0f;
+    if (hib_state == 1) {
+        hib_draw(K, gc, st, pg, p, fp);
+        if (!fp && coop_pose && g_coop_names) coop_head_tag(K,p,p == &cpb_pl[1]);
+        if (fp == 2 || (!fp && coop_pose))
+            tpg_draw(K, Ap, gc, st, pg);        /* the weapon he holds, in his hand */
+        if (fp) cpb_n_fpdraw++;
+        cpb_n_draw++;
+        return;
+    }
+    for (b = 0; b < cpb_nb; b++) {
+        const CpbBatch *bt = &cpb_b[b];
+        const CpbTex *tx = &cpb_t[bt->tex];
+        Nv2aGpuState s2 = cpb_base_st;
+        Nv2aGpuProgram g2 = *pg;
+        memcpy(gc[0], p->pose[b][0], 56 * 16);
+        memcpy(gc[60], p->pose[b][60], 12 * 16);
+        s2.prog = &cpb_base_rcp;
+        s2.color = st->color;
+        s2.zeta_va = st->zeta_va;
+        s2.zscale = st->zscale;
+        s2.clip_x = st->clip_x; s2.clip_y = st->clip_y; s2.clip_w = st->clip_w; s2.clip_h = st->clip_h;
+        s2.trace = 0;
+        s2.zpass = 0;
+        s2.tex[0].valid = 1;
+        s2.tex[0].from_surface = 0;
+        s2.tex[0].slot = CPB_SLOT0 + bt->tex;
+        s2.tex[0].version = 1;
+        s2.tex[0].argb = tx->argb;
+        s2.tex[0].levels = tx->nlv;
+        s2.tex[0].lv_off = tx->lv_off;
+        s2.tex[0].lv_w = tx->lv_w;
+        s2.tex[0].lv_h = tx->lv_h;
+        for (k = 1; k < 4; k++) {                                  /* the soldier's other stages: only while their decodes still stand */
+            Nv2aGpuTexture *g = &s2.tex[k];
+            if (g->valid && !g->from_surface && (g->slot >= TEXDEC_SLOTS || s_texdec_tab[g->slot].version != g->version
+                                                 || s_texdec_tab[g->slot].argb != g->argb))
+                g->valid = 0;
+        }
+        g2.prog = (const uint32_t (*)[4])bt->prog;                  /* the recorded program (the GPU loads it by pointer + version) */
+        g2.prog_version = 0x7F00C0B0u + (uint32_t)b;
+        g2.nins = bt->nins;
+        g2.vin = (const float (*)[4])bt->vin;
+        g2.nused = bt->nused;
+        memcpy(g2.slot, bt->slot, sizeof g2.slot);
+        g2.consts = (const float (*)[4])gc;
+        g2.const_version = 0xD0000000u + (++ver & 0x0FFFFFFFu);
+        g2.hud_k = 0.0f; g2.hud_ys = 0.0f; g2.hud_yo = 0.0f;
+        g2.hand = 0; g2.weapon = 0; g2.chrain = 0; g2.parallax = 0;
+        if (fp == 1) {                                              /* standing and crouched: the same head-and-arms-less list, minus what lies too near his camera (prone: nothing) */
+            if (cpb_fpgi[b] && cpb_fpgi_n[b]) {
+                uint32_t nn = cpb_near_filter(b, p->pose[b], K, cpb_fpgi[b], cpb_fpgi_n[b]);
+                if (nn)
+                    nv2a_gpu_draw_program(&s2, &g2, bt->vin_n, cpb_neargi[b], nn);
+            }
+        } else
+            nv2a_gpu_draw_program(&s2, &g2, bt->vin_n, bt->gi, bt->gi_n);
+    }
+    if (fp)
+        cpb_n_fpdraw++;
+    cpb_n_draw++;
+    dt = gh_now() - t0;
+    cpb_cost_sum += dt;
+    if (dt > cpb_cost_max) cpb_cost_max = dt;
+}
+
+static float cpb_yawd(const float *pv)          /* the view's heading (right axis) minus the game camera's, -pi..pi */
+{
+    float d = atan2f(pv[1], pv[0]) - cpb_in[0].yaw;
+    while (d > 3.14159265f) d -= 6.2831853f;
+    while (d < -3.14159265f) d += 6.2831853f;
+    return d;
+}
+
+static void gpu_batch_flush(void);
+
+/* the camera matrix the game side published 'lag' slots ago, as a column-form view (row i = [M0i M1i M2i ti]); 0 when there is none */
+static int cpb_tp_V(int lag, float Vc[16], float *fov)
+{
+    long s = g_tp_seq;
+    const volatile float *m;
+    int i;
+    if (s < 4)
+        return 0;
+    m = g_tp_view[(s - lag) & 3];
+    for (i = 0; i < 3; i++) {
+        Vc[i * 4 + 0] = m[i];
+        Vc[i * 4 + 1] = m[4 + i];
+        Vc[i * 4 + 2] = m[8 + i];
+        Vc[i * 4 + 3] = m[12 + i];
+    }
+    Vc[12] = Vc[13] = Vc[14] = 0.0f;
+    Vc[15] = 1.0f;
+    *fov = m[16];
+    return 1;
+}
+
+/* a true view of his: learn the projection (the slot whose P = pv . inv(V) has the zeros of a projection; a view the run pose turned fits none) */
+static void cpb_tp_cal(const float pv[16])
+{
+    static const int z[9] = { 1, 3, 4, 7, 8, 9, 12, 13, 15 };
+    float Vc[16], Vi[16], P[16], bP[16], fov, bf = 0.0f, be = 1e9f;
+    int L, k, bl = -1;
+    for (L = 0; L < 4; L++) {
+        float e = 0.0f, d;
+        if (!cpb_tp_V(L, Vc, &fov) || !gh_m4inv(Vi, Vc))
+            continue;
+        gh_m4mul(P, pv, Vi);
+        d = fabsf(P[0]) + fabsf(P[5]);
+        if (d < 1e-6f)
+            continue;
+        for (k = 0; k < 9; k++)
+            e += fabsf(P[z[k]]);
+        e /= d;
+        if (e < be) {
+            be = e;
+            bl = L;
+            bf = fov;
+            memcpy(bP, P, sizeof P);
+        }
+    }
+    if (bl < 0)
+        return;
+    cpb_tp_err = be;
+    if (be > 0.01f)
+        return;
+    memcpy(cpb_tp_P, bP, sizeof bP);
+    cpb_tp_fov = bf;
+    cpb_tp_lag = bl;
+    cpb_n_tpcal++;
+}
+
+/* at the weapon marker, third person, no true view of his this frame: draw the body with the view made from the camera matrix */
+static void cpb_tp_synth(void)
+{
+    float Vc[16], P[16], pv[16], fov;
+    uint32_t f = s_gpu.flips;
+    if (!cpb_tpsyn || cpb_fp_mode != 2 || cpb_tp_done == f || cpb_tp_sf != f || cpb_tp_lag < 0 || cpb_state != 1 || !cpb_pl[0].on
+        || cpb_pl[1].on || !cpb_base_ok || !cpb_base_pg_ok || !cpb_fp_ready || gh_now() - cpb_fp_t > 1.0)
+        return;
+    if (!cpb_tp_V(cpb_tp_lag, Vc, &fov))
+        return;
+    memcpy(P, cpb_tp_P, sizeof P);
+    if (fov > 1.0f && fov < 170.0f && cpb_tp_fov > 1.0f && cpb_tp_fov < 170.0f && fabsf(fov - cpb_tp_fov) > 0.01f) {
+        float k = tanf(cpb_tp_fov * 0.00872665f) / tanf(fov * 0.00872665f);    /* the FOV changed since P was learned (aiming): x and y scale */
+        P[0] *= k;
+        P[5] *= k;
+    }
+    gh_m4mul(pv, P, Vc);
+    {
+        Nv2aGpuState s2 = cpb_base_st;
+        Nv2aGpuProgram g2 = cpb_base_pg;
+        s2.color = cpb_tp_st.color;
+        s2.zeta_va = cpb_tp_st.zeta_va;
+        s2.zscale = cpb_tp_st.zscale;
+        s2.clip_x = cpb_tp_st.clip_x; s2.clip_y = cpb_tp_st.clip_y; s2.clip_w = cpb_tp_st.clip_w; s2.clip_h = cpb_tp_st.clip_h;
+        memcpy(cpb_tp_cc[160], cpb_base_c[160], 4 * 16);
+        g2.consts = (const float (*)[4])cpb_tp_cc;
+        if (s_gpu_on > 0 && !cpb_in_flush)
+            gpu_batch_flush();
+        cpb_tp_done = f;
+        cpb_n_tpsyn++;
+        cpb_draw_player(pv, cpb_vp_ok[0] ? (const float (*)[4])cpb_vp[0] : (const float (*)[4])(cpb_base_c + 56), &cpb_pl[0], &s2, &g2, 2);
+    }
+}
+
+static void cpb_hook(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint32_t vin_n, uint32_t gi_n)
+{
+    const float (*c)[4] = pg->consts;
+    uint32_t frame = s_gpu.flips;
+    float A[16], Ai[16], K[16], pv[16], eye[3], l;
+    int i, skin, r, owner, fp_on;
+    cpb_ensure();
+    if (cpb_state != 1 || !c)
+        return;
+    if (frame != cpb_frame) {
+        cpb_frame = frame;
+        cpb_frame_begin();
+    }
+    if (!cpb_pl[0].on && !cpb_pl[1].on)
+        return;
+    /* NO SOLDIER NEEDED: his own arms are skinned with the soldiers' program in the weapon pass, every frame he holds a weapon. While no soldier of the
+     * main pass has been seen, their render state and lighting stand in for it (only when the vertex program is byte for byte the recorded one: the
+     * constants then have the same layout). A soldier's state replaces it as soon as one is drawn. */
+    if (g_nv_wpn_pass && cpb_base_src != 1 && cpb_base_frame != frame && pg->nins == 34 && s_u_used == 0x1Fu && gi_n && vin_n && st->prog
+        && pg->nins == cpb_b[0].nins && !memcmp(pg->prog, cpb_b[0].prog, (size_t)pg->nins * 16)) {
+        int k;
+        cpb_base_frame = frame;
+        memcpy(cpb_base_c, c, sizeof cpb_base_c);
+        cpb_base_st = *st;
+        cpb_base_rcp = *st->prog;
+        cpb_base_st.prog = &cpb_base_rcp;
+        cpb_base_pg = *pg;
+        cpb_base_pg_ok = 1;
+        cpb_base_ver = pg->prog_version;
+        cpb_base_ok = 1;
+        if (cpb_base_src != 2) {
+            fprintf(stderr, "[CPB] render state taken from the ARMS of the weapon pass (same vertex program as the recorded soldier); stages valid");
+            for (k = 0; k < 4; k++)
+                fprintf(stderr, " %d", st->tex[k].valid);
+            fprintf(stderr, ", use_rc %d textured %d depth test %d write %d cull %d blend %d\n", st->use_rc, st->textured, st->rs.depth_test_enable,
+                    st->rs.depth_write, st->rs.cull_enable, st->rs.blend_enable);
+        }
+        cpb_base_src = 2;
+    }
+    int light_slot = coop_pose ? (g_nv_wpn_seq & 1) : 0;
+    if (hib_armlight && g_nv_wpn_pass && hib_arm_frame[light_slot] != frame && pg->nins == 34 && s_u_used == 0x1Fu && gi_n && vin_n && st->prog
+        && st->rs.depth_write && pg->nins == cpb_b[0].nins && !memcmp(pg->prog, cpb_b[0].prog, (size_t)pg->nins * 16)) {
+        memcpy(hib_arm_c[light_slot], c, sizeof hib_arm_c[light_slot]);
+        hib_arm_frame[light_slot] = frame;
+        hib_arm_ok[light_slot] = 1;
+    }
+    /* the main pass, or a split half of its own (his 2nd test 2026-12-07: player 1's view is drawn into a 640x239 target and
+     * player 2's into the bottom of the 640x480 one, so a smaller target is not always a side pass) */
+    if (g_nv_wpn_pass || st->color.width < cpb_main_w || st->color.height * 20u < cpb_main_h * 9u)
+        return;
+    if (c[171][0] != 0.0f || c[171][1] != 0.0f || c[171][2] != 0.0f || c[171][3] != 1.0f)
+        return;
+    for (r = 0; r < 3; r++) {
+        l = c[168 + r][0] * c[168 + r][0] + c[168 + r][1] * c[168 + r][1] + c[168 + r][2] * c[168 + r][2];
+        if (l < 0.96f || l > 1.04f)
+            return;
+    }
+    if (st->color.width * st->color.height > cpb_main_w * cpb_main_h) {
+        cpb_main_w = st->color.width;
+        cpb_main_h = st->color.height;
+        fprintf(stderr, "[CPB] main colour target %ux%u\n", (unsigned)cpb_main_w, (unsigned)cpb_main_h);
+    }
+    skin = pg->nins == 34 && s_u_used == 0x1Fu && gi_n && vin_n;
+    if (skin && st->prog && (cpb_base_frame != frame || cpb_base_src != 1)) {             /* the soldiers' render state and lighting, once a frame (a soldier's state replaces the arms' at once) */
+        int same = pg->nins == cpb_b[0].nins && !memcmp(pg->prog, cpb_b[0].prog, (size_t)pg->nins * 16);
+        if (cpb_prog_same < 0) {
+            cpb_prog_same = same;
+            fprintf(stderr, "[CPB] the game's soldier program %s the recorded one\n", same ? "is the same as" : "DIFFERS from");
+        }
+        if (same || cpb_prog_same == 0) {                           /* with the same program known: only a batch that runs it */
+            cpb_base_frame = frame;
+            memcpy(cpb_base_c, c, sizeof cpb_base_c);
+            cpb_base_st = *st;
+            cpb_base_rcp = *st->prog;
+            cpb_base_st.prog = &cpb_base_rcp;
+            cpb_base_pg = *pg;
+            cpb_base_pg_ok = 1;
+            cpb_base_prog = same ? (const uint32_t (*)[4])cpb_b[0].prog : NULL;
+            cpb_base_ver = pg->prog_version;
+            cpb_base_ok = 1;
+            if (cpb_base_src != 1) {
+                int k;
+                fprintf(stderr, "[CPB] render state taken from a SOLDIER of the main pass; stages valid");
+                for (k = 0; k < 4; k++)
+                    fprintf(stderr, " %d", st->tex[k].valid);
+                fprintf(stderr, ", use_rc %d textured %d depth test %d write %d cull %d blend %d\n", st->use_rc, st->textured, st->rs.depth_test_enable,
+                        st->rs.depth_write, st->rs.cull_enable, st->rs.blend_enable);
+            }
+            cpb_base_src = 1;
+        }
+    }
+    if (cpb_pl[0].on && cpb_pl[1].on)       /* co-op: the views come from cpb_co_border, for every draw of a half */
+        return;
+    /* his own body in first person: single player only (player 2 off), fed within the last second */
+    fp_on = cpb_pl[0].on && !cpb_pl[1].on && cpb_fp_ready && gh_now() - cpb_fp_t < 1.0;
+    if (fp_on && cpb_fp_mode == 2 && !g_nv_wpn_pass && cpb_main_w && st->color.width == cpb_main_w && st->color.height == cpb_main_h) {
+        cpb_tp_sf = frame;                  /* third person: the main picture of this frame (the target the view made from the camera draws into) */
+        cpb_tp_st.color = st->color;
+        cpb_tp_st.zeta_va = st->zeta_va;
+        cpb_tp_st.zscale = st->zscale;
+        cpb_tp_st.clip_x = st->clip_x; cpb_tp_st.clip_y = st->clip_y; cpb_tp_st.clip_w = st->clip_w; cpb_tp_st.clip_h = st->clip_h;
+    }
+    /* his own body never takes its view from the WEAPON pass: the sprint pose turns that view ~34 deg with the gun (his test 2026-12-16: the
+     * body moved with the hands and the gun "exactly"; the log showed 33 deg between that view and the camera) */
+    if (fp_on && g_nv_wpn_pass && cpb_wpnskip) {
+        cpb_n_wpnview++;
+        return;
+    }
+    /* the views drawn this frame, and the viewports known: nothing more to look at */
+    if (cpb_owner_frame[0] == frame + 1u && (!cpb_pl[1].on || cpb_owner_frame[1] == frame + 1u)
+        && !(skin && (!cpb_vp_ok[0] || (cpb_pl[1].on && !cpb_vp_ok[1]))))
+        return;
+    for (r = 0; r < 4; r++)
+        for (i = 0; i < 4; i++) {
+            A[r * 4 + i] = c[168 + r][i];
+            K[r * 4 + i] = c[164 + r][i];
+        }
+    if (!gh_m4inv(Ai, A))
+        return;
+    gh_m4mul(pv, K, Ai);
+    l = pv[12] * pv[12] + pv[13] * pv[13] + pv[14] * pv[14];
+    if (l < 0.81f || l > 1.21f)
+        return;
+    if (!skin) {                        /* an object: only when the one before it gives the same view */
+        float d = 0.0f;
+        for (i = 0; i < 16; i++)
+            d = fmaxf(d, fabsf(pv[i] - cpb_cand[i]) / (1.0f + fabsf(pv[i])));
+        memcpy(cpb_cand, pv, sizeof pv);
+        if (d >= 2e-3f)
+            return;
+    }
+    if (!cpb_eye(pv, eye))
+        return;
+    owner = -1;
+    {                                   /* the player whose feet are under the eye */
+        float bd = 1.0f;
+        for (i = 0; i < 2; i++) {
+            CpbPl *p = &cpb_pl[i];
+            float dx = eye[0] - p->pos[0], dy = eye[1] - p->pos[1], dz = eye[2] - p->pos[2];
+            if (p->on && dx * dx + dy * dy < bd && dz > 0.1f && dz < 2.3f) {
+                bd = dx * dx + dy * dy;
+                owner = i;
+            }
+        }
+    }
+    if (owner < 0 && fp_on && gh_now() - cpb_fp_cam_t < 0.5) {      /* single player: the view whose eye is the one the game side just reported (in third person it is 2-3 m off his feet) */
+        float dx = eye[0] - cpb_fp_cam[0], dy = eye[1] - cpb_fp_cam[1], dz = eye[2] - cpb_fp_cam[2];
+        if (dx * dx + dy * dy + dz * dz < 1.44f)
+            owner = 0;
+    }
+    if (fp_on && cpb_fp_mode == 2) {                     /* third person: one screen, the one view of a main-size target is his; log what the 1.2 m test above saw */
+        static double tlog;
+        double tn = gh_now();
+        float dx = eye[0] - cpb_pl[0].pos[0], dy = eye[1] - cpb_pl[0].pos[1], dz = eye[2] - cpb_pl[0].pos[2];
+        if (owner < 0 && dx * dx + dy * dy < 144.0f && dz > -1.0f && dz < 12.0f) {
+            owner = 0;
+            cpb_n_tpown++;
+        }
+        if (tn - tlog > 2.0) {
+            tlog = tn;
+            fprintf(stderr, "[CPB] third person: object view eye %.2f %.2f %.2f, game camera %.2f %.2f %.2f (%.0f ms old), feet %.2f %.2f %.2f -> %s (rescued %u)\n",
+                    (double)eye[0], (double)eye[1], (double)eye[2], (double)cpb_fp_cam[0], (double)cpb_fp_cam[1], (double)cpb_fp_cam[2],
+                    1000.0 * (tn - cpb_fp_cam_t), (double)cpb_pl[0].pos[0], (double)cpb_pl[0].pos[1], (double)cpb_pl[0].pos[2],
+                    owner >= 0 ? "his view" : "nobody's", (unsigned)cpb_n_tpown);
+        }
+    }
+    if (owner < 0) {                    /* the sky, a reflection, a pass of its own */
+        static unsigned nlog;
+        cpb_n_noowner++;
+        if (nlog < 8) {
+            nlog++;
+            fprintf(stderr, "[CPB] eye %.2f %.2f %.2f is nobody's (p1 at %.2f %.2f %.2f, p2 at %.2f %.2f %.2f), %s\n", (double)eye[0], (double)eye[1],
+                    (double)eye[2], (double)cpb_pl[0].pos[0], (double)cpb_pl[0].pos[1], (double)cpb_pl[0].pos[2], (double)cpb_pl[1].pos[0],
+                    (double)cpb_pl[1].pos[1], (double)cpb_pl[1].pos[2], skin ? "a body" : "objects");
+        }
+        return;
+    }
+    /* his own stance: the game's eye height (in third person the PV's eye is the pulled-back camera, which drops when he looks up) */
+    cpb_pl[owner].eyeh = fp_on && owner == 0 ? cpb_fp_eyeh : eye[2] - cpb_pl[owner].pos[2];
+    cpb_pl[owner].eyeh_t = gh_now();
+    if (skin || (fp_on && owner == 0 && !cpb_vp_ok[0])) {   /* the soldiers of this view carry its viewport (objects carry the full screen's; in single player they are the same) */
+        if (!cpb_vp_ok[owner] || memcmp(cpb_vp[owner], c[56], sizeof cpb_vp[owner]) || cpb_tva[owner] != st->color.va
+            || cpb_th[owner] != st->color.height) {
+            static unsigned nlog;
+            if (nlog < 12) {
+                nlog++;
+                fprintf(stderr, "[CPB] player %d's view: viewport %.1f %.1f / %.1f %.1f, target %08X %ux%u (from a soldier)\n", owner + 1,
+                        (double)c[58][0], (double)c[58][1], (double)c[59][0], (double)c[59][1], (unsigned)st->color.va,
+                        (unsigned)st->color.width, (unsigned)st->color.height);
+            }
+            memcpy(cpb_vp[owner], c[56], sizeof cpb_vp[owner]);
+            cpb_tva[owner] = st->color.va;
+            cpb_th[owner] = st->color.height;
+        }
+        cpb_vp_ok[owner] = 1;
+        cpb_n_pvskin++;
+    } else
+        cpb_n_pvobj++;
+    if (cpb_owner_frame[owner] == frame + 1u)
+        return;
+    if (fp_on && owner == 0 && cpb_wpnskip && cpb_fp_mode != 2) {        /* (third person has no run pose: every view of his is true) his own body: only a view that faces where the game camera faces. The sprint pose turns the gun's view
+                                                      * ~34 deg (his test 2026-12-16: the body moved with the hands and the gun); such a view is not the world's */
+        float l = sqrtf(pv[0] * pv[0] + pv[1] * pv[1]);
+        if (l > 1e-6f) {
+            float d = cpb_yawd(pv);
+            /* SPRINT (his test 2026-12-16 #8): objects of the main pass whose matrices were made while the run pose had turned the camera carry the
+             * turned view; with no soldier on screen they were all he had, so the body went left and then vanished. The turn the game added (E) is
+             * published: rotate the view back about the eye, R = U^T S U (U = the view's right / up / forward), S = E in the sense (4 tried) that
+             * brings the view back to the game camera's heading. */
+            if (fabsf(d) > 0.035f) {
+                float E[9], S[9], U[9], R[9], T[16], pc[16], best[16], bd = fabsf(d), ln;
+                int k, a, b, m, bk = -1;
+                for (k = 0; k < 9; k++) E[k] = g_wpn_E[k];
+                for (a = 0; a < 3; a++) {
+                    const float *row = pv + (a == 2 ? 12 : a * 4);
+                    ln = sqrtf(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]);
+                    if (ln < 1e-6f) ln = 1.0f;
+                    for (b = 0; b < 3; b++) U[a * 3 + b] = row[b] / ln;
+                }
+                for (k = 0; k < 4; k++) {
+                    for (a = 0; a < 3; a++)
+                        for (b = 0; b < 3; b++) {
+                            float v = (k & 1) ? E[b * 3 + a] : E[a * 3 + b];
+                            if ((k & 2) && ((a == 2) != (b == 2))) v = -v;     /* the camera's z the other way */
+                            S[a * 3 + b] = v;
+                        }
+                    for (a = 0; a < 3; a++)
+                        for (b = 0; b < 3; b++) {
+                            float sum = 0.0f;
+                            for (m = 0; m < 9; m++)
+                                sum += U[(m / 3) * 3 + a] * S[(m / 3) * 3 + (m % 3)] * U[(m % 3) * 3 + b];
+                            R[a * 3 + b] = sum;
+                        }
+                    for (a = 0; a < 3; a++) {
+                        T[a * 4 + 0] = R[a * 3 + 0]; T[a * 4 + 1] = R[a * 3 + 1]; T[a * 4 + 2] = R[a * 3 + 2];
+                        T[a * 4 + 3] = eye[a] - (R[a * 3 + 0] * eye[0] + R[a * 3 + 1] * eye[1] + R[a * 3 + 2] * eye[2]);
+                    }
+                    T[12] = T[13] = T[14] = 0.0f; T[15] = 1.0f;
+                    gh_m4mul(pc, pv, T);
+                    if (fabsf(cpb_yawd(pc)) < bd) {
+                        bd = fabsf(cpb_yawd(pc));
+                        memcpy(best, pc, sizeof best);
+                        bk = k;
+                    }
+                }
+                if (bk >= 0 && bd < 0.5f * fabsf(d)) {
+                    memcpy(pv, best, sizeof best);
+                    d = bd;
+                    cpb_n_vfix[bk]++;
+                }
+            }
+            if (fabsf(d) > cpb_viewtol) {
+                cpb_n_wpnview++;
+                if (fabsf(d) > cpb_dbg_vd) cpb_dbg_vd = fabsf(d);
+                return;
+            }
+            cpb_n_viewok++;
+        }
+    }
+    if (!cpb_base_ok || !cpb_vp_ok[owner]) {     /* no soldier seen yet: no render state / viewport to draw with */
+        cpb_n_nobase++;
+        return;
+    }
+    /* his eye, another target (a copy, a side pass). The game rotates 3 back buffers and cpb_tva is learned from soldiers only, so with no
+     * soldier on screen 2 of 3 frames were rejected (the body flickered, more at a narrow FOV): his own body in single player takes any
+     * target of the main size (the PV test above has already found a main-pass view whose eye is over his feet) */
+    if (!(fp_on && owner == 0) || st->color.width != cpb_main_w || st->color.height != cpb_main_h) {
+        cpb_n_othertgt++;
+        return;
+    }
+    cpb_owner_frame[owner] = frame + 1u;
+    cpb_n_views++;
+    if (fp_on && owner == 0) {
+        int mode = cpb_fp_mode == 2 ? 2 : 1;
+        if (g_wpn_marks != cpb_last_marks) {                        /* the weapon pass's begin markers keep coming: the late draw can be used */
+            cpb_last_marks = g_wpn_marks;
+            cpb_nomark = 0;
+        } else if (cpb_nomark < 1000)
+            cpb_nomark++;
+        if (cpb_pend_ok)
+            cpb_n_lost++;                                           /* last frame's body never met its marker */
+        cpb_pend_ok = 0;
+        cpb_tp_cal(pv);                                             /* a true view of his: learn the projection (third person without soldiers) */
+        if (mode == 2)
+            cpb_n_tptrue++;
+        if (cpb_fp_pos && cpb_nomark < 30) {                        /* keep what the draw needs; it is made at the marker (cpb_pass_begin) */
+            memcpy(cpb_pend_pv, pv, sizeof pv);
+            memcpy(cpb_pend_vp, cpb_vp[0], sizeof cpb_pend_vp);
+            memcpy(cpb_pend_cc[160], c[160], 4 * 16);
+            cpb_pend_pg = *pg;
+            cpb_pend_pg.consts = (const float (*)[4])cpb_pend_cc;
+            cpb_pend_st = *st;
+            cpb_pend_mode = mode;
+            cpb_pend_frame = frame;
+            cpb_pend_ok = 1;
+        } else {
+            cpb_n_early++;
+            cpb_draw_player(pv, cpb_vp[0], &cpb_pl[0], st, pg, mode);
+        }
+    }
+}
+
 static void ghost_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint32_t vin_n, const uint32_t *gi, uint32_t gi_n)
 {
     static uint32_t last_frame = 0xFFFFFFFFu;
     static double last_log;
     const float (*c)[4] = pg->consts;
+    if (s_mpb_state >= 0)
+        mpb_rec(st, pg, vin_n, gi, gi_n);
+    if (cpb_state >= 0)
+        cpb_hook(st, pg, vin_n, gi_n);
+    if (g_nv_cg.on)
+        cg_hook(st, pg, vin_n, gi, gi_n);
+    if (g_nv_body_probe)
+        body_probe(pg, vin_n, gi_n);
     if (!g_nv_ghost.on)
         return;
     if (g_nv_ghost.frame != last_frame) {
         last_frame = g_nv_ghost.frame;
         gh_frame_begin();
     }
+    if (g_nv_ghost.fp && c)
+        gh_main_match(st, c);                                   /* learns which colour target is the main pass */
     ghost_soldier(st, pg, vin_n, gi, gi_n);
-    if (gh_cache_ok && gh_sp_ok && c && gh_drawn_frame != g_nv_ghost.frame && gh_eye_match(c)) {
+    if (gh_cache_ok && gh_sp_ok && c && gh_drawn_frame != g_nv_ghost.frame && (g_nv_ghost.fp ? gh_main_match(st, c) : gh_eye_match(c))) {
         gh_n_eye_last++;
         if (gh_n_eye_last == (g_nv_ghost.fp ? 2u : GH_EYE_DRAW)) {      /* looking at the floor culls most draws: the body must not wait for the 30th */
             float V[16];
@@ -4822,12 +10254,3246 @@ static void ghost_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint32_
     }
     if (gh_cache_ok && gh_ft - last_log > 1.5) {
         last_log = gh_ft;
-        fprintf(stderr, "[GHOST4] cache %d batches | frames: drawn %u (eye path %u, soldier path %u), no trigger %u, texture-invalid %u | eye-matching draws last frame %u | SP drift %g | loop %s %.2f s rate %.2f | player speed %.2f moving %d eye height %.2f\n",
+        fprintf(stderr, "[GHOST4] cache %d batches | frames: drawn %u (eye path %u, soldier path %u), no trigger %u, texture-invalid %u | eye-matching draws last frame %u | SP drift %g | loop %s %.2f s rate %.2f | player speed %.2f moving %d eye height %.2f | fp %d, body from squad mate %d, squad mates known %d | body draw CPU %.3f ms avg, %.3f ms worst over %u calls\n",
                 gh_bn, gh_n_drawn, gh_n_eyedraw, gh_n_soldierdraw, gh_n_notrig, gh_n_texbad, gh_n_eye_last, (double)gh_sp_drift,
                 gh_take.ready ? "ready" : gh_take.rec >= 0 ? "recording" : "none", gh_take.tlast - gh_take.t0, gh_play_rate,
-                (double)g_nv_ghost.speed, gh_pmove, (double)g_nv_ghost.eyeh);
+                (double)g_nv_ghost.speed, gh_pmove, (double)g_nv_ghost.eyeh, g_nv_ghost.fp, gh_cache_friend, g_nv_ghost.nfr,
+                gh_cost_n ? gh_cost_sum * 1000.0 / gh_cost_n : 0.0, gh_cost_max * 1000.0, gh_cost_n);
+        gh_cost_sum = gh_cost_max = 0.0;
+        gh_cost_n = 0;
     }
 }
+
+/* DISMEMBERMENT (Recomp Settings "Dismemberment", ai_tuning.c): a soldier whose head was shot off is drawn without his head. The game
+ * thread owns the identity: every frame it sends the position of each headless soldier object (slot id -> feet x y z), so the entry
+ * follows the body however it slides or rolls. A soldier is skinned rigidly: every vertex names one bone, a bone is 4 palette rows. A
+ * bone with all-zero rows collapses its vertices to a point, so nothing of it is drawn. Which bone is the head comes from the model's
+ * own bind pose (the vertex positions before the bone matrix: the head bones sit above 1.5 m in every soldier batch, the neck at 1.49,
+ * the chest below), so it is the same in every pose and for lying bodies; it is worked out once per batch hash.
+ * The stump: the model's real hole is found once per batch hash (bind pose): the edges that belong to exactly one triangle that is not
+ * part of the head (positions welded, so texture seams do not count) near the body axis above 1.3 m are the rim of the opening, where
+ * the neck was (in the head batch) or the collar is (in the shirt batch). A cap is built from COPIES of those very vertices (same
+ * position, uv and bone, so it bends with the body and fits the outline): a lip, an inner ring pulled in and down, and a dark centre, in
+ * dark red meat colour (the vertex colour tinted). It is appended to the draw, so it is part of the soldier model for the game's own
+ * lighting and shadows. Blood spurts from the rim's centre for 3.5 s as 3D puffs.
+ * Cost: nothing while no soldier is headless (one early return).
+ * RECOMP_DECAP_LOG=1 prints what is decided (and every 2 s per entry why a draw was or was not masked). */
+extern int game_decap_get(void);
+extern void blood_puff_hit(const float p[3], const float dir[3], float scale);
+extern void blood_puff_jet(const float p[3], const float dir[3], float scale, int n);
+extern void blood_puff_stream(const float p[3], const float dir[3], float pressure, float scale);
+extern int blood_puff_cam_get(float rot[9], float t[3], float eye[3], float *tanh_, float *tanv);
+static int s_dc_stream_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_BLOODSTREAM"); v = !(e && e[0] == '0'); } return v; }
+static int s_dc_headpiece_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_HEADPIECE"); v = !(e && e[0] == '0'); } return v; }
+
+#define DC_MAX 104                          /* 2026-12-23, was 32: 100 bodies stay and every one may be cut (ai_tuning.c DCL_MAX is the same number) */
+#define DC_BATCHES 512
+#define DC_RIMMAX 64
+/* LIMBS: four limbs per soldier, index = kind * 2 + side (0 left arm, 1 right arm, 2 left leg, 3 right leg; side = sign of the bind-pose x).
+ * A cut limb is cut at the elbow / knee: the bones beyond the joint collapse onto the joint point (the seam triangles become a flat fan that
+ * closes the stump), a flesh cap sits on the stump, and the piece itself is drawn a second time as its own object: frozen bone rows from the
+ * moment of the cut, the world matrix replaced by a falling / tumbling one (dc_limb_motion), the other bones collapsed onto the cut. */
+#define DC_FZ 24                            /* one per batch and level of detail the piece was seen in (12 were too few: the piece vanished at some distances) */
+#define DC_NB 42                            /* rows 0..167 are scanned for bones; the world matrix follows at c[168] */
+#define DC_CAMROW 160                       /* c[160..167] are the CAMERA (view, view-projection), not bones 40/41: never written by a piece */
+/* late = 1: this batch was first seen long after the cut (another level of detail, gear that came into view): its frozen rows are a different pose, so
+ * the piece is rebuilt from where the joint (J) and the limb's direction (ax) were at THAT moment (A = the body's matrix then) */
+typedef struct { uint64_t hash; float rows[168][4]; float A[12], J[3], ax[3]; int late; } DcFz;
+typedef struct {
+    int on, burst;
+    uint64_t t0, spurt_ns;
+    float A[12];                            /* the body's world matrix at the cut (3 rows of rotation + translation) */
+    float C0[3], v[3], gz, rest_h;          /* the piece: its centre at the cut, launch speed, ground height, centre height at rest */
+    float nax[3], theta, psi;               /* tumble: turn about nax by theta (limb axis to horizontal), yaw by psi */
+    float tau;                              /* how long the throw carries it sideways (s): short = it drops in place */
+    DcFz *fz;
+    int nfz;
+    float ax0[3], Lc;                       /* the limb's direction at the cut and the piece centre's distance beyond the joint */
+    int floor_q;                            /* 1: the game thread has been asked for the floor under the landing place (gz) */
+    uint64_t stream_ns, dlog_ns;            /* the hose of blood from the stump; the draw counter's clock */
+    unsigned ndraw;                         /* draws of this piece since the last log line */
+} DcLimb;   /* index 4 = the head (a piece of its own since 2026-12-16) */
+typedef struct { int kind; float hit[3]; uint64_t ns; } DcReq;
+typedef struct { int on; float pos[3]; float trk[3]; uint64_t trk_ns, miss_ns; uint64_t last_ns, t0, log_ns, spurt_ns, cap_ns, cap_hash; int burst; unsigned n_masked, n_far, n_nomask; uint64_t hnear;
+                 int head; uint64_t head_ns, stream_ns; DcLimb lm[5]; DcReq req[4]; int nreq; uint64_t lcap_ns[5][2], lcap_hash[5][2];
+                 float jw[4][3], ja[4][3], jA[4][12]; uint64_t jns[4]; } DcEnt;   /* the last world joint, limb axis and body matrix seen per limb (from any batch) */
+typedef struct {
+    uint64_t hash; uint64_t head; int nbones;   /* head: one bit per palette bone (the high-detail model has 40 of them) */
+    uint64_t used;                          /* the bones this batch's vertices really follow: the only palette rows a severed piece may rewrite */
+    int neckonly;                           /* a body batch whose head is a batch of its own (the high-detail model): it still gets the neck stump */
+    int neck, logged;                       /* 1: a neck stump is built for this batch; 1: its first draw was logged */
+    int ncv, nci, cap_nuse;                 /* the stump: vertices, indices (a draw of its own) */
+    float *cv;                              /* ncv vertex records in the draw's layout */
+    uint32_t *ci;
+    float cen[3], cen_bone, rad;            /* the neck's top centre (bind pose), the bone value it follows, its radius */
+    int lmok;                               /* limbs classified */
+    uint64_t dist[4];                       /* the bones beyond the joint, per limb (bit = bone) */
+    float jc[4][3];                         /* the real joint of each limb in this batch (bind pose): the seam between the body-side and the beyond bones, DC_EB when not found */
+    int8_t prox[4], near_d[4];              /* the bone on the body side of the joint, the beyond bone nearest the joint (-1: none in this batch) */
+    float bonev[DC_NB];                     /* the bone value in the vertex data, per bone */
+    float *lcv[5][2]; uint32_t *lci[5][2];  /* the caps: [limb][0 on the stump, 1 on the piece]; limb 4 = the head's cut face (mirrored neck stump) */
+    int lncv[5][2], lnci[5][2], lcap_nuse;
+    float lcap_bone[5][2], lrad[5][2];
+    int llogged[5][2];
+} DcBat;
+static DcEnt s_dc[DC_MAX];
+static int s_dc_hi;                         /* the entries in use are below this */
+static volatile LONG s_dc_n;
+static SRWLOCK s_dc_lock = SRWLOCK_INIT;
+static DcBat s_dcb[DC_BATCHES];
+static uint64_t s_dcb_h[DC_BATCHES];        /* their hashes alone, for the search */
+static int s_dcb_n;
+static int s_dc_logon = -1;
+static DcBat *s_dc_capbat;                  /* set by dc_hook: the draw just made gets its neck stump (dc_cap_draw) */
+/* what the draw just made also gets (dc_lcap_draw): limb caps on the body, severed pieces, caps on the pieces */
+typedef struct { DcBat *b; int idx; int piece; const float (*consts)[4]; int pi; } DcCapQ;
+static DcCapQ s_dc_capq[8];
+static int s_dc_ncq;
+static int s_dc_pc[5], s_dc_npc;
+static uint64_t s_dc_pdist[5];              /* the beyond-joint bones of each queued piece (for the log) */            /* limb indices of the pieces to draw after this batch (consts in s_dc_gp) */
+static float s_dc_gp[5][192][4];
+
+static void dc_entry_free(DcEnt *e)
+{
+    int i;
+    for (i = 0; i < 5; i++) {
+        free(e->lm[i].fz);
+        e->lm[i].fz = NULL;
+    }
+}
+
+/* a severed piece needs the floor under its landing place: the object's z is not it (a corpse's root can sit well above the ground, which left pieces
+ * hanging). The game thread asks here, casts its ray, and answers. */
+int nv2a_decap_floor_want(int *slot, int *li, float q[3], float from[3])
+{
+    int i, k, got = 0;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    for (i = 0; i < s_dc_hi && !got; i++)
+        for (k = 0; k < 5 && !got; k++) {
+            DcLimb *lm = &s_dc[i].lm[k];
+            if (!s_dc[i].on || !lm->on || lm->floor_q)
+                continue;
+            lm->floor_q = 1;
+            *slot = i; *li = k;
+            q[0] = lm->C0[0] + lm->v[0] * (lm->tau > 0.0f ? lm->tau : 0.25f);
+            q[1] = lm->C0[1] + lm->v[1] * (lm->tau > 0.0f ? lm->tau : 0.25f);
+            q[2] = lm->C0[2];
+            from[0] = lm->C0[0]; from[1] = lm->C0[1]; from[2] = lm->C0[2];
+            got = 1;
+        }
+    ReleaseSRWLockExclusive(&s_dc_lock);
+    return got;
+}
+
+/* a wall is in the way of the throw: the piece goes only k of the distance */
+void nv2a_decap_throw_scale(int slot, int li, float k)
+{
+    if (slot < 0 || slot >= DC_MAX || li < 0 || li >= 5 || !(k >= 0.0f && k <= 1.0f))
+        return;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    if (s_dc[slot].on && s_dc[slot].lm[li].on) {
+        s_dc[slot].lm[li].v[0] *= k;
+        s_dc[slot].lm[li].v[1] *= k;
+    }
+    ReleaseSRWLockExclusive(&s_dc_lock);
+}
+
+/* LIMB BLEED (2026-12-18, his request: a severed limb bleeds from its cut while it flies, drops mark the floor, a small pool when it lies still,
+ * ~10 s). The game thread asks here every frame for each severed limb (not the head) younger than 11 s: out[i] = cut face (world) x y z, the
+ * way out of the cut x y z, the piece's speed x y z, its age (s), 1 when it lies at rest; id[i] = slot * 8 + limb. The cut face of the piece is
+ * the joint at the cut moved with the piece: C + R * (-ax0 * Lc) (dc_piece_x: world = C + R * (X - C0), and the joint was C0 - ax0 * Lc). */
+static void dc_limb_motion(const DcLimb *lm, float t, float R[9], float C[3]);
+int nv2a_limb_bleed_get(int max, int *id, float (*out)[11])
+{
+    int i, k, j, n = 0;
+    uint64_t now = xbox_HostNowNs();
+    if (max <= 0 || !s_dc_n)
+        return 0;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    for (i = 0; i < s_dc_hi && n < max; i++) {
+        if (!s_dc[i].on)
+            continue;
+        for (k = 0; k < 5 && n < max; k++) {      /* 0..3 the limbs, 4 the head (his 12-18 request: the head bleeds the same) */
+            const DcLimb *lm = &s_dc[i].lm[k];
+            float t, R[9], C[3], R1[9], C1[3], tl, zr, z0, vz, tau, *o;
+            if (!lm->on || !lm->t0 || now < lm->t0)
+                continue;
+            t = (float)((double)(now - lm->t0) * 1e-9);
+            if (t > 11.0f)
+                continue;
+            dc_limb_motion(lm, t, R, C);
+            dc_limb_motion(lm, t > 0.02f ? t - 0.02f : 0.0f, R1, C1);
+            o = out[n];
+            for (j = 0; j < 3; j++) {
+                float a = -(R[j * 3] * lm->ax0[0] + R[j * 3 + 1] * lm->ax0[1] + R[j * 3 + 2] * lm->ax0[2]);
+                o[3 + j] = a;
+                o[j] = C[j] + a * lm->Lc;
+                o[6 + j] = t > 0.02f ? (C[j] - C1[j]) / 0.02f : lm->v[j];
+            }
+            /* at rest: landed (one small bounce done), the slide over (4 tau), turned flat */
+            z0 = lm->C0[2]; zr = lm->gz + lm->rest_h; vz = lm->v[2]; tau = lm->tau > 0.0f ? lm->tau : 0.25f;
+            tl = 0.0f;
+            if (z0 > zr) {
+                float vb;
+                tl = (vz + sqrtf(vz * vz + 2.0f * 9.8f * (z0 - zr))) / 9.8f;
+                vb = -(vz - 9.8f * tl) * 0.25f;
+                if (vb > 0.35f)
+                    tl += 2.0f * vb / 9.8f;
+            }
+            o[9] = t;
+            o[10] = (t > tl + 0.4f && t > 4.0f * tau) ? 1.0f : 0.0f;
+            id[n] = i * 8 + k;
+            n++;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_dc_lock);
+    return n;
+}
+
+void nv2a_decap_floor_set(int slot, int li, float z)
+{
+    if (slot < 0 || slot >= DC_MAX || li < 0 || li >= 5)
+        return;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    if (s_dc[slot].on && s_dc[slot].lm[li].on)
+        s_dc[slot].lm[li].gz = z;
+    ReleaseSRWLockExclusive(&s_dc_lock);
+}
+
+/* the game thread, every frame: headless soldier number id has his feet at (x, y, z) */
+void nv2a_decap_set(int id, float x, float y, float z)
+{
+    int i;
+    LONG n = 0;
+    uint64_t now = xbox_HostNowNs();
+    if (id < 0 || id >= DC_MAX)
+        return;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    if (!s_dc[id].on) {
+        dc_entry_free(&s_dc[id]);
+        memset(&s_dc[id], 0, sizeof s_dc[id]);
+        s_dc[id].on = 1;
+        s_dc[id].t0 = now;
+        if (id >= s_dc_hi)
+            s_dc_hi = id + 1;
+        for (i = 0; i < DC_MAX; i++)
+            n += s_dc[i].on;
+        s_dc_n = n;
+    }
+    s_dc[id].pos[0] = x; s_dc[id].pos[1] = y; s_dc[id].pos[2] = z;
+    s_dc[id].last_ns = now;
+    ReleaseSRWLockExclusive(&s_dc_lock);
+}
+
+void nv2a_decap_drop(int id)
+{
+    int i;
+    LONG n = 0;
+    if (id < 0 || id >= DC_MAX)
+        return;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    dc_entry_free(&s_dc[id]);
+    s_dc[id].on = 0;
+    for (i = 0; i < DC_MAX; i++)
+        n += s_dc[i].on;
+    s_dc_n = n;
+    ReleaseSRWLockExclusive(&s_dc_lock);
+}
+
+/* GIBS (mygame gibs.c): a soldier a blast took apart is not drawn at all. The game thread sends his feet position every frame; a soldier
+ * draw near it (his body and the gun in his hands: same program, same matrix) is dropped. While the death animation still walks him the
+ * entry follows his draws; once he lies still the draw's matrix does not change any more and only that exact place is matched, so a
+ * living soldier who walks over the spot stays visible. */
+#define GIB_HIDE_MAX 128
+static struct { int on, have, logged; float pos[3], trk[3]; uint64_t t0, move_ns, seen_ns; float M[12]; uint64_t still_ns; int lock; } s_gibh[GIB_HIDE_MAX];
+static volatile LONG s_gibh_n;
+
+/* THE OTHER SOLDIERS (2026-12-23). An entry whose body had not been drawn for half a second (out of view, or never matched) took ANY soldier
+ * draw within 0.35 m of its place and then followed it: a living man standing where another was blown apart lost his body, and only the gun
+ * in his hands (its own matrix, at the height of the hands) stayed on screen. So the game thread sends where every soldier who is NOT blown
+ * apart stands (nv2a_sol_begin / add / end, once a frame) and a draw at one of those places is never taken, unless it is the corpse's own
+ * matrix to the last digit. The last four frames are kept: the renderer runs a little behind the game. */
+#define SOL_MAX 160
+#define SOL_HIST 4
+typedef struct { float p[3]; uint32_t obj; int alive, lod; float fade; } SolPos;
+static SolPos s_sol[SOL_HIST][SOL_MAX];
+static int s_sol_n[SOL_HIST], s_sol_w, s_sol_wn;
+static SRWLOCK s_sol_lock = SRWLOCK_INIT;
+
+void nv2a_sol_begin(void) { AcquireSRWLockExclusive(&s_sol_lock); s_sol_wn = 0; }
+void nv2a_sol_add(uint32_t obj, float x, float y, float z, int alive, int lod, float fade)
+{
+    SolPos *q;
+    if (s_sol_wn >= SOL_MAX)
+        return;
+    q = &s_sol[(s_sol_w + 1) % SOL_HIST][s_sol_wn++];
+    q->p[0] = x; q->p[1] = y; q->p[2] = z; q->obj = obj; q->alive = alive; q->lod = lod; q->fade = fade;
+}
+void nv2a_sol_end(void)
+{
+    s_sol_w = (s_sol_w + 1) % SOL_HIST;
+    s_sol_n[s_sol_w] = s_sol_wn;
+    ReleaseSRWLockExclusive(&s_sol_lock);
+}
+/* he was blown apart or cut just now: his places of the last frames must not protect his own body */
+void nv2a_sol_forget(uint32_t obj)
+{
+    int h, i;
+    AcquireSRWLockExclusive(&s_sol_lock);
+    for (h = 0; h < SOL_HIST; h++)
+        for (i = 0; i < s_sol_n[h]; i++)
+            if (s_sol[h][i].obj == obj) { s_sol[h][i].alive = 0; s_sol[h][i].p[2] = -1e9f; }
+    ReleaseSRWLockExclusive(&s_sol_lock);
+}
+
+/* the nearest other soldier to a draw at (x, y, z): his distance over the ground, 1e9 when none is within a metre. live = only living ones */
+static float sol_near(float x, float y, float z, int live, uint32_t *obj)
+{
+    float bd = 1.0f;
+    int h, i;
+    AcquireSRWLockShared(&s_sol_lock);
+    for (h = 0; h < SOL_HIST; h++)
+        for (i = 0; i < s_sol_n[h]; i++) {
+            const SolPos *q = &s_sol[h][i];
+            float dx = x - q->p[0], dy = y - q->p[1], d;
+            if ((live && !q->alive) || fabsf(dx) > bd || fabsf(dy) > bd || fabsf(z - q->p[2]) > 0.6f)
+                continue;
+            d = sqrtf(dx * dx + dy * dy);
+            if (d < bd) { bd = d; if (obj) *obj = q->obj; }
+        }
+    ReleaseSRWLockShared(&s_sol_lock);
+    return bd < 1.0f ? bd : 1e9f;
+}
+static int mat12_same(const float *a, const float *b)
+{
+    int k;
+    for (k = 0; k < 12; k++)
+        if (!(fabsf(a[k] - b[k]) < 0.003f))
+            return 0;
+    return 1;
+}
+
+static void gibh_count(void)
+{
+    int i;
+    LONG n = 0;
+    for (i = 0; i < GIB_HIDE_MAX; i++)
+        n += s_gibh[i].on;
+    s_gibh_n = n;
+}
+
+void nv2a_gib_set(int id, float x, float y, float z)
+{
+    uint64_t now = xbox_HostNowNs();
+    if (id < 0 || id >= GIB_HIDE_MAX)
+        return;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    if (!s_gibh[id].on) {
+        memset(&s_gibh[id], 0, sizeof s_gibh[id]);
+        s_gibh[id].on = 1;
+        s_gibh[id].t0 = now;
+    } else if (fabsf(x - s_gibh[id].pos[0]) + fabsf(y - s_gibh[id].pos[1]) + fabsf(z - s_gibh[id].pos[2]) > 0.03f)
+        { s_gibh[id].move_ns = now; s_gibh[id].lock = 0; }
+    s_gibh[id].pos[0] = x; s_gibh[id].pos[1] = y; s_gibh[id].pos[2] = z;
+    gibh_count();
+    ReleaseSRWLockExclusive(&s_dc_lock);
+}
+
+void nv2a_gib_drop(int id)
+{
+    if (id < 0 || id >= GIB_HIDE_MAX)
+        return;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    s_gibh[id].on = 0;
+    gibh_count();
+    ReleaseSRWLockExclusive(&s_dc_lock);
+}
+
+void nv2a_gib_clear(void)
+{
+    AcquireSRWLockExclusive(&s_dc_lock);
+    memset(s_gibh, 0, sizeof s_gibh);
+    s_gibh_n = 0;
+    ReleaseSRWLockExclusive(&s_dc_lock);
+}
+
+static void hole_clear(void);
+void nv2a_decap_clear(void)
+{
+    int i;
+    hole_clear();
+    AcquireSRWLockExclusive(&s_dc_lock);
+    for (i = 0; i < DC_MAX; i++)
+        dc_entry_free(&s_dc[i]);
+    memset(s_dc, 0, sizeof s_dc);
+    s_dc_n = 0;
+    s_dc_hi = 0;
+    ReleaseSRWLockExclusive(&s_dc_lock);
+}
+
+/* the game thread, once per cut: kind 0 the head, 1 an arm, 2 a leg; (hx, hy, hz) is where the bullet hit (world). The renderer picks the
+ * side (left / right) from the draw: the limb whose joint is nearest to the hit. */
+void nv2a_decap_cut(int id, int kind, float hx, float hy, float hz)
+{
+    uint64_t now = xbox_HostNowNs();
+    DcEnt *e;
+    if (id < 0 || id >= DC_MAX || kind < 0 || kind > 2)
+        return;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    e = &s_dc[id];
+    if (e->on) {
+        if (kind == 0) {
+            if (!e->head) { e->head = 1; e->head_ns = now; }
+        } else if (e->nreq < 4) {
+            e->req[e->nreq].kind = kind;
+            e->req[e->nreq].hit[0] = hx; e->req[e->nreq].hit[1] = hy; e->req[e->nreq].hit[2] = hz;
+            e->req[e->nreq].ns = now;
+            e->nreq++;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_dc_lock);
+}
+
+/* The neck stump. Not found from the mesh's topology (a soldier is cut into several batches, the collar is a shell of its own: a rim read from one
+ * batch is only a piece of the opening). It is a small fixed mesh in the bind pose: a lumpy dome on the top of the neck bone, with a short skirt that
+ * goes down into the neck, skinned to that bone (the non-head bone with the highest vertices inside the neck's cylinder: |x| < 7.5 cm, y -6..11.5
+ * cm, z 1.38..1.52 m), so it bends, falls and lies with the body, under the game's own lights. It is drawn as a draw of its own right after the
+ * batch (the way the heal syringe is), painted with the picture mods\recomp\decap\flesh.png (a procedural dark red flesh when the file is missing). */
+#define DC_FLESH_SLOT 1024u                 /* the GPU texture slot after the game's TEXDEC_SLOTS (GPU_TEX_SLOTS is one larger) */
+#define DC_RING 16
+extern uint32_t *decap_flesh_load(uint32_t *w, uint32_t *h);
+static uint32_t *s_dc_fl_px;
+static uint32_t s_dc_fl_off[12], s_dc_fl_w[12], s_dc_fl_h[12], s_dc_fl_n;
+static int s_dc_fl_state;                   /* 0 not tried, 1 ready, -1 failed */
+static int s_dc_fl_file;                    /* 1: the picture came from the file */
+
+static float dc_noise(uint32_t a, uint32_t b)
+{
+    uint32_t h = a * 0x9E3779B1u ^ (b + 0x7F4A7C15u) * 0x85EBCA6Bu;
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12;
+    return (float)(h & 0xFFFFu) / 32767.5f - 1.0f;           /* -1..1 */
+}
+
+static int dc_flesh_get(void)
+{
+    uint32_t w = 0, h = 0, *px, total = 0, l, i, x, y;
+    if (s_dc_fl_state)
+        return s_dc_fl_state > 0;
+    s_dc_fl_state = -1;
+    px = decap_flesh_load(&w, &h);
+    if (px && (w < 8 || h < 8 || w > 1024 || h > 1024)) {
+        free(px);
+        px = NULL;
+    }
+    s_dc_fl_file = px != NULL;
+    if (!px) {                                  /* no picture: dark red meat, noisy */
+        w = h = 64;
+        px = (uint32_t *)malloc((size_t)w * h * 4);
+        if (!px)
+            return 0;
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                float n = 0.5f + 0.5f * dc_noise(x / 3u + 11u, y / 3u + 5u), m = 0.5f + 0.5f * dc_noise(x * 7u + 3u, y * 5u + 1u);
+                uint32_t r = (uint32_t)(70.0f + 90.0f * n), g = (uint32_t)(6.0f + 20.0f * m * n), b = (uint32_t)(8.0f + 14.0f * m);
+                px[y * w + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+    }
+    for (i = 0; i < w * h; i++)
+        px[i] |= 0xFF000000u;
+    s_dc_fl_n = 0;
+    {   /* the mip chain: 2 x 2 boxes */
+        uint32_t cw = w, ch = h;
+        for (l = 0; l < 12; l++) {
+            s_dc_fl_off[l] = total; s_dc_fl_w[l] = cw; s_dc_fl_h[l] = ch;
+            total += cw * ch;
+            s_dc_fl_n++;
+            if (cw == 1 && ch == 1)
+                break;
+            cw = cw > 1 ? cw / 2 : 1;
+            ch = ch > 1 ? ch / 2 : 1;
+        }
+    }
+    s_dc_fl_px = (uint32_t *)malloc((size_t)total * 4);
+    if (!s_dc_fl_px) {
+        free(px);
+        return 0;
+    }
+    memcpy(s_dc_fl_px, px, (size_t)w * h * 4);
+    free(px);
+    for (l = 1; l < s_dc_fl_n; l++) {
+        const uint32_t *s = s_dc_fl_px + s_dc_fl_off[l - 1];
+        uint32_t *d = s_dc_fl_px + s_dc_fl_off[l], sw = s_dc_fl_w[l - 1], sh = s_dc_fl_h[l - 1];
+        for (y = 0; y < s_dc_fl_h[l]; y++)
+            for (x = 0; x < s_dc_fl_w[l]; x++) {
+                uint32_t x0 = x * 2 < sw ? x * 2 : sw - 1, x1 = x * 2 + 1 < sw ? x * 2 + 1 : sw - 1;
+                uint32_t y0 = y * 2 < sh ? y * 2 : sh - 1, y1 = y * 2 + 1 < sh ? y * 2 + 1 : sh - 1;
+                uint32_t p[4] = { s[y0 * sw + x0], s[y0 * sw + x1], s[y1 * sw + x0], s[y1 * sw + x1] }, ch2, o = 0xFF000000u;
+                for (ch2 = 0; ch2 < 24; ch2 += 8)
+                    o |= (((p[0] >> ch2 & 255u) + (p[1] >> ch2 & 255u) + (p[2] >> ch2 & 255u) + (p[3] >> ch2 & 255u) + 2u) / 4u) << ch2;
+                d[y * s_dc_fl_w[l] + x] = o;
+            }
+    }
+    s_dc_fl_state = 1;
+    fprintf(stderr, "[DECAP] flesh texture: %s, %ux%u, %u levels\n", s_dc_fl_file ? "mods\\recomp\\decap\\flesh.png" : "procedural (flesh.png not found)", s_dc_fl_w[0], s_dc_fl_h[0], s_dc_fl_n);
+    return 1;
+}
+
+/* the limbs' own pictures: mods\recomp\decap\arm.png (a cut arm: muscle, tendons, bone) and leg.png (a cut leg), cropped from his photos. Missing: the neck's
+ * flesh picture is used. */
+#define DC_ARM_SLOT 1032u
+#define DC_LEG_SLOT 1033u
+extern uint32_t *decap_flesh_load_n(int which, uint32_t *w, uint32_t *h);
+typedef struct { uint32_t *px; uint32_t off[12], w[12], h[12], n; int state; } DcTex;
+static DcTex s_dct[2];
+static DcTex *dc_tex_limb(int idx)
+{
+    DcTex *t = &s_dct[idx < 2 ? 0 : 1];
+    uint32_t w = 0, h = 0, *px, total = 0, l, i, x, y, cw, ch;
+    if (t->state)
+        return t->state > 0 ? t : NULL;
+    t->state = -1;
+    px = decap_flesh_load_n(idx < 2 ? 1 : 2, &w, &h);
+    if (px && (w < 8 || h < 8 || w > 1024 || h > 1024)) {
+        free(px);
+        px = NULL;
+    }
+    if (!px)
+        return NULL;
+    cw = w; ch = h;
+    for (l = 0; l < 12; l++) {
+        t->off[l] = total; t->w[l] = cw; t->h[l] = ch;
+        total += cw * ch;
+        t->n++;
+        if (cw == 1 && ch == 1)
+            break;
+        cw = cw > 1 ? cw / 2 : 1;
+        ch = ch > 1 ? ch / 2 : 1;
+    }
+    t->px = (uint32_t *)malloc((size_t)total * 4);
+    if (!t->px) {
+        free(px);
+        t->n = 0;
+        return NULL;
+    }
+    memcpy(t->px, px, (size_t)w * h * 4);
+    free(px);
+    for (i = 0; i < w * h; i++)
+        t->px[i] |= 0xFF000000u;
+    for (l = 1; l < t->n; l++) {
+        const uint32_t *s = t->px + t->off[l - 1];
+        uint32_t *d = t->px + t->off[l], sw = t->w[l - 1], sh = t->h[l - 1];
+        for (y = 0; y < t->h[l]; y++)
+            for (x = 0; x < t->w[l]; x++) {
+                uint32_t x0 = x * 2 < sw ? x * 2 : sw - 1, x1 = x * 2 + 1 < sw ? x * 2 + 1 : sw - 1;
+                uint32_t y0 = y * 2 < sh ? y * 2 : sh - 1, y1 = y * 2 + 1 < sh ? y * 2 + 1 : sh - 1;
+                uint32_t p[4] = { s[y0 * sw + x0], s[y0 * sw + x1], s[y1 * sw + x0], s[y1 * sw + x1] }, ch2, o = 0xFF000000u;
+                for (ch2 = 0; ch2 < 24; ch2 += 8)
+                    o |= (((p[0] >> ch2 & 255u) + (p[1] >> ch2 & 255u) + (p[2] >> ch2 & 255u) + (p[3] >> ch2 & 255u) + 2u) / 4u) << ch2;
+                d[y * t->w[l] + x] = o;
+            }
+    }
+    t->state = 1;
+    fprintf(stderr, "[DECAP] %s texture: %ux%u, %u levels\n", idx < 2 ? "arm" : "leg", t->w[0], t->h[0], t->n);
+    return t;
+}
+
+/* where the neck is in one batch, and its stump mesh (b->head must be set) */
+static void dc_neck(DcBat *b, const Nv2aGpuProgram *pg, uint32_t vin_n)
+{
+    uint32_t nuse = pg->nused, v, i, r;
+    int cnt[DC_NB], k, best = -1;
+    float zsum[DC_NB], ztop[DC_NB], rmax[DC_NB], bonev[DC_NB];
+    if ((!b->head && !b->neckonly) || nuse * 4 > 64 || nuse < 5)
+        return;
+    for (k = 0; k < DC_NB; k++) { cnt[k] = 0; zsum[k] = 0.0f; ztop[k] = 0.0f; rmax[k] = 0.0f; bonev[k] = 0.0f; }
+    for (v = 0; v < vin_n; v++) {
+        const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+        const float *bw = pg->vin[(size_t)v * nuse + pg->slot[4]];
+        int row = (int)(bw[0] + 96.5f), bi;
+        float dx, dy, d;
+        if (row < 0 || row > 4 * DC_NB - 4)
+            continue;
+        bi = row >> 2;
+        if (b->head & (1ull << bi))
+            continue;
+        if (p[2] < 1.38f || p[2] > 1.52f || fabsf(p[0]) > 0.075f || p[1] < -0.06f || p[1] > 0.115f)
+            continue;
+        cnt[bi]++;
+        zsum[bi] += p[2];
+        if (p[2] > ztop[bi]) ztop[bi] = p[2];
+        dx = p[0]; dy = p[1] - 0.03f;
+        d = sqrtf(dx * dx + dy * dy);
+        if (d > rmax[bi]) rmax[bi] = d;
+        bonev[bi] = bw[0];
+    }
+    for (k = 0; k < DC_NB; k++)
+        if (cnt[k] >= 3 && (best < 0 || zsum[k] / (float)cnt[k] > zsum[best] / (float)cnt[best]))
+            best = k;
+    if (best < 0 || ztop[best] < 1.40f) {
+        if (s_dc_logon > 0)
+            fprintf(stderr, "[DECAP] batch %016llX neck: no neck bone in the cylinder -> no stump\n", (unsigned long long)b->hash);
+        return;
+    }
+    {
+        float rad = rmax[best] * 1.10f, zt = ztop[best], cx = 0.0f, cy = 0.03f;
+        const uint32_t nrow = 6, nv = 1u + DC_RING * nrow;        /* rows: skirt, lip, three dome rings, the centre */
+        float *cv = (float *)malloc((size_t)nv * nuse * 16);
+        uint32_t *ci = (uint32_t *)malloc((size_t)DC_RING * 5 * 12 * 4);
+        uint32_t ni = 0;
+        static const float rf[5] = { 0.97f, 1.04f, 0.78f, 0.50f, 0.25f };
+        static const float dz[5] = { -0.030f, -0.004f, 0.006f, 0.016f, 0.021f };
+        if (rad < 0.050f) rad = 0.050f;
+        if (rad > 0.075f) rad = 0.075f;
+        if (!cv || !ci) { free(cv); free(ci); return; }
+        for (i = 0; i < nv; i++) {
+            float *q = cv + (size_t)i * nuse * 4, *pp, *uv, *cc, *nn, *bb;
+            float x, y, z, nx, ny, nz, nl;
+            uint32_t row_i = i == 0 ? 5u : (i - 1u) / DC_RING, ang = i == 0 ? 0u : (i - 1u) % DC_RING;
+            float a = (float)ang * (6.2831853f / (float)DC_RING), ca = cosf(a), sa = sinf(a);
+            for (k = 0; k < (int)nuse * 4; k++)
+                q[k] = (k & 3) == 3 ? 1.0f : 0.0f;
+            pp = q + (size_t)pg->slot[0] * 4;
+            uv = q + (size_t)pg->slot[1] * 4;
+            cc = q + (size_t)pg->slot[2] * 4;
+            nn = q + (size_t)pg->slot[3] * 4;
+            bb = q + (size_t)pg->slot[4] * 4;
+            if (row_i == 5) {                                       /* the centre of the dome */
+                x = cx; y = cy; z = zt + 0.022f + 0.004f * dc_noise(77u, 5u);
+                nx = 0.0f; ny = 0.0f; nz = 1.0f;
+            } else {
+                float f = rf[row_i], rr = rad * f * (1.0f + (row_i == 0 ? 0.0f : 0.06f * dc_noise(ang + 1u, row_i + 40u)));
+                x = cx + ca * rr; y = cy + sa * rr;
+                z = zt + dz[row_i] + (row_i >= 2 ? 0.005f * dc_noise(ang + 9u, row_i + 3u) : row_i == 1 ? 0.003f * dc_noise(ang + 2u, 7u) : 0.0f);
+                if (row_i == 0)      { nx = ca; ny = sa; nz = 0.0f; }
+                else if (row_i == 1) { nx = ca * 0.8f; ny = sa * 0.8f; nz = 0.6f; }
+                else                 { nx = ca * 0.35f * f; ny = sa * 0.35f * f; nz = 1.0f; }
+            }
+            nl = sqrtf(nx * nx + ny * ny + nz * nz);
+            pp[0] = x; pp[1] = y; pp[2] = z;
+            uv[0] = 0.5f + (x - cx) / (2.0f * rad) * 0.84f;
+            uv[1] = 0.5f + (y - cy) / (2.0f * rad) * 0.84f;
+            cc[0] = cc[1] = cc[2] = 0.498f;
+            nn[0] = nx / nl; nn[1] = ny / nl; nn[2] = nz / nl;
+            bb[0] = bonev[best]; bb[1] = 0.0f; bb[2] = 0.0f;
+        }
+        for (r = 0; r < 4; r++)                                     /* the rings, outside in: skirt-lip-dome rings */
+            for (i = 0; i < DC_RING; i++) {
+                uint32_t a0 = 1u + r * DC_RING + i, a1 = 1u + r * DC_RING + (i + 1u) % DC_RING, b0 = a0 + DC_RING, b1 = a1 + DC_RING;
+                ci[ni++] = a0; ci[ni++] = a1; ci[ni++] = b0;   ci[ni++] = a0; ci[ni++] = b0; ci[ni++] = a1;
+                ci[ni++] = a1; ci[ni++] = b1; ci[ni++] = b0;   ci[ni++] = a1; ci[ni++] = b0; ci[ni++] = b1;
+            }
+        for (i = 0; i < DC_RING; i++) {                             /* the innermost ring to the centre */
+            uint32_t a0 = 1u + 4u * DC_RING + i, a1 = 1u + 4u * DC_RING + (i + 1u) % DC_RING;
+            ci[ni++] = 0; ci[ni++] = a0; ci[ni++] = a1;   ci[ni++] = 0; ci[ni++] = a1; ci[ni++] = a0;
+        }
+        b->cv = cv; b->ci = ci; b->ncv = (int)nv; b->nci = (int)ni; b->cap_nuse = (int)nuse;
+        b->cen[0] = cx; b->cen[1] = cy; b->cen[2] = zt + 0.01f; b->cen_bone = bonev[best]; b->rad = rad;
+        b->neck = 1;
+        if (s_dc_logon > 0)
+            fprintf(stderr, "[DECAP] batch %016llX neck: bone %d (value %.0f, %d vertices in the cylinder), top z %.3f, radius %.3f -> stump built (%u vertices, %u indices)\n",
+                    (unsigned long long)b->hash, best, (double)bonev[best], cnt[best], (double)zt, (double)rad, nv, ni);
+    }
+}
+
+/* the stump's own draw, right after the batch it belongs to (the state of that batch, the finished program, the soldier's bone matrices) */
+static void dc_cap_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
+{
+    DcBat *b = s_dc_capbat;
+    s_dc_capbat = NULL;
+    if (!b)
+        return;
+    if (!b->cv || b->cap_nuse != (int)pg->nused || !dc_flesh_get()) {
+        if (!b->logged) {
+            b->logged = 1;
+            fprintf(stderr, "[DECAP] stump NOT drawn: batch %016llX cv %d nuse %d/%u flesh %d\n", (unsigned long long)b->hash, b->cv != NULL, b->cap_nuse, pg->nused, s_dc_fl_state);
+        }
+        return;
+    }
+    {
+        Nv2aGpuState s2 = *st;
+        Nv2aGpuProgram g2 = *pg;
+        s2.tex[0].valid = 1;
+        s2.tex[0].slot = DC_FLESH_SLOT;
+        s2.tex[0].version = 1;
+        s2.tex[0].argb = s_dc_fl_px;
+        s2.tex[0].levels = s_dc_fl_n;
+        s2.tex[0].lv_off = s_dc_fl_off;
+        s2.tex[0].lv_w = s_dc_fl_w;
+        s2.tex[0].lv_h = s_dc_fl_h;
+        s2.tex[0].from_surface = 0;
+        s2.tex[0].force_alpha = 0;
+        s2.rs.blend_enable = 0;
+        s2.alpha_test = 0;
+        g2.vin = (const float (*)[4])b->cv;
+        nv2a_gpu_draw_program(&s2, &g2, (uint32_t)b->ncv, b->ci, (uint32_t)b->nci);
+    }
+    if (!b->logged) {
+        b->logged = 1;
+        fprintf(stderr, "[DECAP] stump drawn (first): batch %016llX, neck bone value %.0f, radius %.3f, %d vertices, %d indices, flesh %s\n", (unsigned long long)b->hash,
+                (double)b->cen_bone, (double)b->rad, b->ncv, b->nci, s_dc_fl_file ? "flesh.png" : "procedural");
+    }
+}
+
+/* ---- LIMBS ---- */
+/* the joints in the bind pose (the elbow, the knee: the boundary between the two bones) and the direction from the joint to the cut-away part */
+static const float DC_EB[4][3] = { { -0.380f, -0.010f, 1.165f }, { 0.380f, -0.010f, 1.165f }, { -0.115f, 0.030f, 0.520f }, { 0.115f, 0.030f, 0.520f } };
+static const float DC_AXB[4][3] = { { -0.700f, 0.030f, -0.714f }, { 0.700f, 0.030f, -0.714f }, { -0.070f, 0.030f, -0.997f }, { 0.070f, 0.030f, -0.997f } };
+
+/* the point p (bind pose) through bone k's rows (3 rows of 4 at c[4k]) */
+static void dc_mat_apply(const float (*c)[4], int k, const float p[3], float out[3])
+{
+    int j;
+    for (j = 0; j < 3; j++)
+        out[j] = c[4 * k + j][0] * p[0] + c[4 * k + j][1] * p[1] + c[4 * k + j][2] * p[2] + c[4 * k + j][3];
+}
+
+/* The soldiers' vertex program also draws VEHICLES. A man's bind pose fits in a box about him; a tank (metres long) does not. Everything that
+ * edits soldiers asks this first: without it the needle filter removed a tank's large plates and left its tracks and wheels floating. */
+static int dc_human_batch(const Nv2aGpuProgram *pg, uint32_t vin_n, int *nbones)
+{
+    uint32_t v, nuse = pg->nused;
+    uint64_t seen = 0;
+    int n = 0;
+    float xmax = 0.0f, zmax = -10.0f;
+    for (v = 0; v < vin_n; v++) {
+        const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+        int row = (int)(pg->vin[(size_t)v * nuse + pg->slot[4]][0] + 96.5f);
+        if (!(fabsf(p[0]) <= 1.15f && fabsf(p[1]) <= 0.85f && p[2] >= -0.40f && p[2] <= 2.35f))
+            return 0;
+        if (fabsf(p[0]) > xmax) xmax = fabsf(p[0]);
+        if (p[2] > zmax) zmax = p[2];
+        if (row >= 0 && row < 4 * DC_NB)
+            seen |= 1ull << (row >> 2);
+    }
+    if (xmax < 0.07f && zmax < 0.6f)          /* a gun: thin, on the middle line, at the ground of its own space. It was cut up as "legs" */
+        return 0;
+    for (; seen; seen &= seen - 1)
+        n++;
+    if (nbones)
+        *nbones = n;
+    return 1;
+}
+
+/* is the bind-pose point p on the far side of limb li's cut (the elbow / knee at jc)? Decided from the vertex's own place, not from its bone: the
+ * models split their bones differently and a bone-based choice left forearms and shins on the body */
+static int dc_beyond(const float *p, int li, const float jc[3])
+{
+    float d[3], ax, perp2;
+    int j;
+    for (j = 0; j < 3; j++) d[j] = p[j] - jc[j];
+    ax = d[0] * DC_AXB[li][0] + d[1] * DC_AXB[li][1] + d[2] * DC_AXB[li][2];
+    if (!(ax > 0.0f) || ax > 0.80f || ((li & 1) ? p[0] <= 0.0f : p[0] >= 0.0f))
+        return 0;
+    perp2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - ax * ax;
+    if (li < 2)
+        return fabsf(p[0]) > 0.28f && perp2 < 0.16f * 0.16f;
+    return fabsf(p[0]) < 0.45f && perp2 < 0.28f * 0.28f;
+}
+
+static void dc_collapse(float (*g)[4], int k, const float p[3])
+{
+    int j;
+    for (j = 0; j < 3; j++) {
+        g[4 * k + j][0] = g[4 * k + j][1] = g[4 * k + j][2] = 0.0f;
+        g[4 * k + j][3] = p[j];
+    }
+    g[4 * k + 3][0] = g[4 * k + 3][1] = g[4 * k + 3][2] = g[4 * k + 3][3] = 0.0f;
+}
+
+/* a limb's stump (piece = 0: on the body, the dome points away from the body) or the cut face of the piece (piece = 1: the dome points back
+ * at the body): the same lumpy flesh dome as the neck, a disc at the joint across the limb's axis, skinned to `bone` */
+/* the limb's own cross-section at the cut: the vertices of `bone` that form the ring nearest the seam (side 0: the body-side bone, the ring just before the
+ * joint; side 1: the beyond bone, just after it). Gives the ring's centre (bind pose) and its radius in DC_RING directions round it, measured from the
+ * real vertices, so the cap is the shape of the sleeve and not a circle. Returns the number of vertices used (0: not enough, use a circle). */
+static void dc_limb_basis(int idx, float a[3], float u[3], float w[3])
+{
+    float ref[3] = { 0.0f, 1.0f, 0.0f }, l;
+    int k;
+    for (k = 0; k < 3; k++) a[k] = DC_AXB[idx][k];
+    if (fabsf(a[1]) > 0.9f) { ref[0] = 1.0f; ref[1] = 0.0f; }
+    u[0] = a[1] * ref[2] - a[2] * ref[1]; u[1] = a[2] * ref[0] - a[0] * ref[2]; u[2] = a[0] * ref[1] - a[1] * ref[0];
+    l = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    u[0] /= l; u[1] /= l; u[2] /= l;
+    w[0] = a[1] * u[2] - a[2] * u[1]; w[1] = a[2] * u[0] - a[0] * u[2]; w[2] = a[0] * u[1] - a[1] * u[0];
+}
+static int dc_rim(const DcBat *b, int idx, const Nv2aGpuProgram *pg, uint32_t vin_n, int bone0, int bone1, float ctr[3], float rp[DC_RING])
+{
+    /* the seam ring is split between the two bones (each vertex has one bone), so both bones' vertices nearest the joint are used together */
+    uint32_t nuse = pg->nused, v, ns = 0;
+    float a[3], u[3], w[3], lim0 = -1e9f, lim1 = 1e9f, su = 0.0f, sw = 0.0f, mean = 0.0f;
+    float sx[96], sy[96];
+    int k, pass, i;
+    if (bone0 < 0 && bone1 < 0)
+        return 0;
+    dc_limb_basis(idx, a, u, w);
+    for (pass = 0; pass < 2; pass++)
+        for (v = 0; v < vin_n; v++) {
+            const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+            const float *bw = pg->vin[(size_t)v * nuse + pg->slot[4]];
+            int row = (int)(bw[0] + 96.5f), bk = row >> 2, take = 0;
+            float d[3], ax, du, dw;
+            if (row < 0 || row > 4 * DC_NB - 1 || (bk != bone0 && bk != bone1))
+                continue;
+            for (k = 0; k < 3; k++) d[k] = p[k] - b->jc[idx][k];
+            ax = d[0] * a[0] + d[1] * a[1] + d[2] * a[2];
+            du = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+            dw = d[0] * w[0] + d[1] * w[1] + d[2] * w[2];
+            if (du * du + dw * dw > 0.15f * 0.15f)
+                continue;
+            if (bk == bone0 && ax <= 0.03f) {               /* the body-side bone: the ring just before the joint */
+                if (pass == 0) { if (ax > lim0) lim0 = ax; }
+                else if (ax >= lim0 - 0.025f) take = 1;
+            } else if (bk == bone1 && ax >= -0.03f) {       /* the beyond bone: the ring just after it */
+                if (pass == 0) { if (ax < lim1) lim1 = ax; }
+                else if (ax <= lim1 + 0.025f) take = 1;
+            }
+            if (pass == 1 && take && ns < 96u) { sx[ns] = du; sy[ns] = dw; su += du; sw += dw; ns++; }
+        }
+    if (ns < 4u)
+        return 0;
+    su /= (float)ns; sw /= (float)ns;
+    {
+        float sa[96], sr[96];
+        for (i = 0; i < (int)ns; i++) {
+            float dx = sx[i] - su, dy = sy[i] - sw;
+            sa[i] = atan2f(dy, dx);
+            sr[i] = sqrtf(dx * dx + dy * dy);
+            mean += sr[i];
+        }
+        mean /= (float)ns;
+        if (mean < 0.015f)
+            return 0;
+        {   /* a real sleeve goes all the way round: a strap or a pouch is a partial ring and gets the plain circle */
+            float gap = 0.0f, rmin = 1e9f, rmax = 0.0f;
+            int j2;
+            for (i = 1; i < (int)ns; i++) {
+                float ka = sa[i], kr = sr[i];
+                j2 = i - 1;
+                while (j2 >= 0 && sa[j2] > ka) { sa[j2 + 1] = sa[j2]; sr[j2 + 1] = sr[j2]; j2--; }
+                sa[j2 + 1] = ka; sr[j2 + 1] = kr;
+            }
+            for (i = 0; i < (int)ns; i++) {
+                float g = i + 1 < (int)ns ? sa[i + 1] - sa[i] : sa[0] + 6.2831853f - sa[i];
+                if (g > gap) gap = g;
+                if (sr[i] < rmin) rmin = sr[i];
+                if (sr[i] > rmax) rmax = sr[i];
+            }
+            if (gap > 2.2f || rmax > 2.6f * rmin)
+                return 0;
+        }
+        for (i = 0; i < DC_RING; i++) {
+            float an = (float)i * (6.2831853f / (float)DC_RING), ws = 0.0f, rs = 0.0f;
+            int j;
+            for (j = 0; j < (int)ns; j++) {
+                float dd = fabsf(fmodf(sa[j] - an, 6.2831853f));
+                if (dd > 3.14159265f) dd = 6.2831853f - dd;
+                {
+                    float wgt = expf(-(dd * dd) / (2.0f * 0.35f * 0.35f));
+                    ws += wgt; rs += wgt * sr[j];
+                }
+            }
+            rp[i] = ws > 0.05f ? rs / ws : mean;
+            if (rp[i] < 0.02f) rp[i] = 0.02f;
+            if (rp[i] > 0.16f) rp[i] = 0.16f;
+        }
+    }
+    for (k = 0; k < 3; k++)
+        ctr[k] = b->jc[idx][k] + u[k] * su + w[k] * sw;
+    return (int)ns;
+}
+
+/* a limb's stump (piece = 0: on the body, the dome points away from the body) or the cut face of the piece (piece = 1: the dome points back
+ * at the body): the same lumpy flesh dome as the neck, a disc at the joint across the limb's axis, skinned to `bone` */
+static void dc_lcap_build(DcBat *b, int idx, int piece, const Nv2aGpuProgram *pg, int bone, float rad, const float *rp, const float *ctr)
+{
+    uint32_t nuse = pg->nused, i, r;
+    const uint32_t NR = 6u;                 /* rings: a tube going back into the sleeve (hides the collapsed seam fan behind the face), the face, the dome */
+    const uint32_t nv = 1u + DC_RING * NR;
+    float *cv;
+    uint32_t *ci, ni = 0;
+    float a[3], u[3], w[3], ref[3] = { 0.0f, 1.0f, 0.0f }, l, sgn = piece ? -1.0f : 1.0f;
+    static const float rf[6] = { 0.86f, 0.92f, 1.00f, 0.80f, 0.52f, 0.26f };   /* the tube stays inside the sleeve; the face is the sleeve's own opening */
+    static const float dz[6] = { -0.100f, -0.050f, -0.004f, 0.004f, 0.014f, 0.019f };
+    int k;
+    if (nuse * 4 > 64 || nuse < 5 || bone < 0)
+        return;
+    for (k = 0; k < 3; k++) a[k] = DC_AXB[idx][k];
+    if (fabsf(a[1]) > 0.9f) { ref[0] = 1.0f; ref[1] = 0.0f; }
+    u[0] = a[1] * ref[2] - a[2] * ref[1]; u[1] = a[2] * ref[0] - a[0] * ref[2]; u[2] = a[0] * ref[1] - a[1] * ref[0];
+    l = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    u[0] /= l; u[1] /= l; u[2] /= l;
+    w[0] = a[1] * u[2] - a[2] * u[1]; w[1] = a[2] * u[0] - a[0] * u[2]; w[2] = a[0] * u[1] - a[1] * u[0];
+    cv = (float *)malloc((size_t)nv * nuse * 16);
+    ci = (uint32_t *)malloc((size_t)DC_RING * 6 * 12 * 4);
+    if (!cv || !ci) { free(cv); free(ci); return; }
+    for (i = 0; i < nv; i++) {
+        float *q = cv + (size_t)i * nuse * 4, *pp, *uv, *cc, *nn, *bb;
+        float lx, ly, lh, nx, ny, nz, nl;
+        uint32_t row_i = i == 0 ? NR : (i - 1u) / DC_RING, ang = i == 0 ? 0u : (i - 1u) % DC_RING;
+        float an = (float)ang * (6.2831853f / (float)DC_RING), ca = cosf(an), sa = sinf(an);
+        for (k = 0; k < (int)nuse * 4; k++)
+            q[k] = (k & 3) == 3 ? 1.0f : 0.0f;
+        pp = q + (size_t)pg->slot[0] * 4;
+        uv = q + (size_t)pg->slot[1] * 4;
+        cc = q + (size_t)pg->slot[2] * 4;
+        nn = q + (size_t)pg->slot[3] * 4;
+        bb = q + (size_t)pg->slot[4] * 4;
+        if (row_i == NR) {
+            lx = 0.0f; ly = 0.0f; lh = 0.022f + 0.003f * dc_noise(77u + (uint32_t)idx, 5u);
+            nx = 0.0f; ny = 0.0f; nz = 1.0f;
+        } else {
+            float f = rf[row_i], rr = (rp ? rp[ang] : rad) * f * (1.0f + (row_i <= 1 ? 0.0f : 0.025f * dc_noise(ang + 1u + (uint32_t)idx * 31u, row_i + 40u)));
+            lx = ca * rr; ly = sa * rr;
+            lh = dz[row_i] + (row_i >= 3 ? 0.004f * dc_noise(ang + 9u, row_i + 3u + (uint32_t)idx) : 0.0f);
+            if (row_i <= 1)      { nx = ca; ny = sa; nz = 0.0f; }
+            else if (row_i == 2) { nx = ca * 0.8f; ny = sa * 0.8f; nz = 0.6f; }
+            else                 { nx = ca * 0.35f * f; ny = sa * 0.35f * f; nz = 1.0f; }
+        }
+        nl = sqrtf(nx * nx + ny * ny + nz * nz);
+        nx /= nl; ny /= nl; nz /= nl;
+        for (k = 0; k < 3; k++) {
+            pp[k] = (ctr ? ctr[k] : b->jc[idx][k]) + u[k] * lx + w[k] * ly + a[k] * sgn * lh;
+            nn[k] = u[k] * nx + w[k] * ny + a[k] * sgn * nz;
+        }
+        uv[0] = 0.5f + lx / (2.0f * rad) * 0.84f;      /* rad = the mean radius when the cap follows the real rim */
+        uv[1] = 0.5f + ly / (2.0f * rad) * 0.84f;
+        cc[0] = cc[1] = cc[2] = 0.498f;
+        bb[0] = b->bonev[bone]; bb[1] = 0.0f; bb[2] = 0.0f;
+    }
+    for (r = 0; r + 1 < NR; r++)
+        for (i = 0; i < DC_RING; i++) {
+            uint32_t a0 = 1u + r * DC_RING + i, a1 = 1u + r * DC_RING + (i + 1u) % DC_RING, b0 = a0 + DC_RING, b1 = a1 + DC_RING;
+            ci[ni++] = a0; ci[ni++] = a1; ci[ni++] = b0;   ci[ni++] = a0; ci[ni++] = b0; ci[ni++] = a1;
+            ci[ni++] = a1; ci[ni++] = b1; ci[ni++] = b0;   ci[ni++] = a1; ci[ni++] = b0; ci[ni++] = b1;
+        }
+    for (i = 0; i < DC_RING; i++) {
+        uint32_t a0 = 1u + (NR - 1u) * DC_RING + i, a1 = 1u + (NR - 1u) * DC_RING + (i + 1u) % DC_RING;
+        ci[ni++] = 0; ci[ni++] = a0; ci[ni++] = a1;   ci[ni++] = 0; ci[ni++] = a1; ci[ni++] = a0;
+    }
+    b->lcv[idx][piece] = cv; b->lci[idx][piece] = ci;
+    b->lncv[idx][piece] = (int)nv; b->lnci[idx][piece] = (int)ni;
+    b->lcap_nuse = (int)nuse; b->lcap_bone[idx][piece] = b->bonev[bone]; b->lrad[idx][piece] = rad;
+}
+
+/* which bones of one batch are the arms' and legs' far parts, from the bind pose (the same in every pose): per bone the mean position of its
+ * vertices. Arms along x: beyond the elbow = |x| .40-.75 at z .80-1.26 (gear on the shoulders sits at z 1.37+); legs: |x| .04-.32, z below .45 (the
+ * soles, shins). The body-side bone = the bone of the same side (a candidate by its mean position) that has a vertex nearest the joint. */
+static void dc_limb_classify(DcBat *b, const Nv2aGpuProgram *pg, uint32_t vin_n)
+{
+    uint32_t nuse = pg->nused, v;
+    int n[DC_NB], kind[DC_NB], limb[DC_NB], ringn[DC_NB], i, k;
+    float s[DC_NB][3], md[DC_NB], ringr[DC_NB];
+    b->lmok = 1;
+    for (i = 0; i < 4; i++) { b->dist[i] = 0; b->prox[i] = -1; b->near_d[i] = -1; }
+    for (k = 0; k < DC_NB; k++) { n[k] = 0; kind[k] = 0; limb[k] = 0; ringn[k] = 0; s[k][0] = s[k][1] = s[k][2] = 0.0f; md[k] = 1e9f; ringr[k] = 0.0f; b->bonev[k] = 0.0f; }
+    for (v = 0; v < vin_n; v++) {
+        const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+        const float *bw = pg->vin[(size_t)v * nuse + pg->slot[4]];
+        int row = (int)(bw[0] + 96.5f);
+        if (row < 0 || row > 4 * DC_NB - 1)
+            continue;
+        k = row >> 2;
+        n[k]++;
+        s[k][0] += p[0]; s[k][1] += p[1]; s[k][2] += p[2];
+        b->bonev[k] = bw[0];
+    }
+    for (k = 0; k < DC_NB; k++) {
+        float mx, my, mz, ax;
+        int side;
+        if (n[k] < 1)
+            continue;
+        mx = s[k][0] / (float)n[k]; my = s[k][1] / (float)n[k]; mz = s[k][2] / (float)n[k];
+        side = mx < 0.0f ? 0 : 1;
+        ax = fabsf(mx);
+        if (ax >= 0.40f && ax <= 0.75f && mz >= 0.80f && mz <= 1.26f && fabsf(my) < 0.16f)      { kind[k] = 1; limb[k] = side; }
+        else if (ax >= 0.04f && ax < 0.32f && mz > -0.05f && mz < 0.45f)                        { kind[k] = 1; limb[k] = 2 + side; }
+        else if (ax >= 0.10f && ax < 0.40f && mz >= 1.0f && mz <= 1.5f)                        { kind[k] = 2; limb[k] = side; }
+        else if (ax >= 0.04f && ax < 0.32f && mz >= 0.40f && mz <= 1.1f)                       { kind[k] = 2; limb[k] = 2 + side; }
+    }
+    for (v = 0; v < vin_n; v++) {
+        const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+        const float *bw = pg->vin[(size_t)v * nuse + pg->slot[4]];
+        int row = (int)(bw[0] + 96.5f), j;
+        float d[3], dl, ax, perp;
+        if (row < 0 || row > 4 * DC_NB - 1)
+            continue;
+        k = row >> 2;
+        if (!kind[k])
+            continue;
+        for (j = 0; j < 3; j++) d[j] = p[j] - DC_EB[limb[k]][j];
+        dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (dl < md[k]) md[k] = dl;
+        ax = d[0] * DC_AXB[limb[k]][0] + d[1] * DC_AXB[limb[k]][1] + d[2] * DC_AXB[limb[k]][2];
+        perp = sqrtf(fmaxf(dl * dl - ax * ax, 0.0f));
+        if (fabsf(ax) < 0.04f && perp < 0.12f) {
+            ringn[k]++;
+            ringr[k] += perp;                       /* summed: the mean is the limb's real radius (the max would catch a flared cuff) */
+        }
+    }
+    for (k = 0; k < DC_NB; k++)
+        if (ringn[k] > 0) ringr[k] /= (float)ringn[k];
+    for (i = 0; i < 4; i++) {
+        float bp = 0.12f, bd = 0.35f;
+        int j;
+        for (k = 0; k < DC_NB; k++) {
+            if (!kind[k] || limb[k] != i)
+                continue;
+            if (kind[k] == 1) {
+                b->dist[i] |= 1ull << k;
+                if (md[k] < bd) { bd = md[k]; b->near_d[i] = (int8_t)k; }
+            } else if (md[k] < bp) {
+                bp = md[k];
+                b->prox[i] = (int8_t)k;
+            }
+        }
+        for (j = 0; j < 3; j++) b->jc[i][j] = DC_EB[i][j];
+        if (b->prox[i] >= 0) {              /* the real joint of this model: the seam between the last body-side ring and the first beyond ring (models differ in proportions: a fixed point left a gap) */
+            int kp = b->prox[i], kq = b->near_d[i], pass, np = 0, nq = 0;
+            float axp = -1e9f, axq = 1e9f, cp[3] = { 0.0f, 0.0f, 0.0f }, cq[3] = { 0.0f, 0.0f, 0.0f };
+            for (pass = 0; pass < 2; pass++)
+                for (v = 0; v < vin_n; v++) {
+                    const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+                    const float *bw = pg->vin[(size_t)v * nuse + pg->slot[4]];
+                    int row = (int)(bw[0] + 96.5f), kk;
+                    float d[3], ax, perp;
+                    if (row < 0 || row > 4 * DC_NB - 1)
+                        continue;
+                    kk = row >> 2;
+                    if (kk != kp && kk != kq)
+                        continue;
+                    for (j = 0; j < 3; j++) d[j] = p[j] - DC_EB[i][j];
+                    ax = d[0] * DC_AXB[i][0] + d[1] * DC_AXB[i][1] + d[2] * DC_AXB[i][2];
+                    perp = sqrtf(fmaxf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - ax * ax, 0.0f));
+                    if (perp >= 0.15f)
+                        continue;
+                    if (pass == 0) {
+                        if (kk == kp && ax < 0.20f && ax > axp) axp = ax;
+                        if (kk == kq && ax > -0.20f && ax < axq) axq = ax;
+                    } else {
+                        if (kk == kp && ax >= axp - 0.025f) { np++; for (j = 0; j < 3; j++) cp[j] += p[j]; }
+                        if (kk == kq && ax <= axq + 0.025f) { nq++; for (j = 0; j < 3; j++) cq[j] += p[j]; }
+                    }
+                }
+            if (np > 0) {
+                float jj[3], dd = 0.0f;
+                for (j = 0; j < 3; j++) {
+                    jj[j] = nq > 0 ? 0.5f * (cp[j] / (float)np + cq[j] / (float)nq) : cp[j] / (float)np;
+                    dd += (jj[j] - DC_EB[i][j]) * (jj[j] - DC_EB[i][j]);
+                }
+                if (dd < 0.2f * 0.2f)
+                    for (j = 0; j < 3; j++) b->jc[i][j] = jj[j];
+            }
+        }
+        int rimn[2] = { 0, 0 };
+        float rimr[2] = { 0.0f, 0.0f };
+        {
+            float rp[DC_RING], ctr[3], mx = i < 2 ? 0.085f : 0.120f, rm = 0.0f;
+            int nr = 0, q;
+            if (b->prox[i] >= 0)
+                nr = dc_rim(b, i, pg, vin_n, b->prox[i], b->near_d[i], ctr, rp);
+            if (nr >= 4)
+                for (q = 0; q < DC_RING; q++) rm += rp[q] / (float)DC_RING;
+            if (nr >= 4 && (rm > (i < 2 ? 0.105f : 0.150f) || rm < 0.025f || fabsf(ctr[0] - b->jc[i][0]) + fabsf(ctr[1] - b->jc[i][1]) + fabsf(ctr[2] - b->jc[i][2]) > 0.12f))
+                nr = 0;                             /* a rim that is not a limb's section (coat hem, webbing, a pouch) is a failed measurement: never a fat cap */
+            rimn[0] = rimn[1] = nr; rimr[0] = rimr[1] = nr >= 4 ? rm : 0.0f;
+            /* a full ring measured from the real vertices IS the proof that the joint is here (the old tests below look at a fixed nominal joint, which
+             * models with another build never match: no stump picture on them). Without a good ring the old gated circle stays. */
+            if (b->prox[i] >= 0 && (nr >= 4 || (ringn[b->prox[i]] >= 3 && md[b->prox[i]] < 0.115f))) {
+                float r = nr >= 4 ? rm : ringr[b->prox[i]] * 1.02f;
+                dc_lcap_build(b, i, 0, pg, b->prox[i], r < 0.03f ? 0.03f : r > mx ? mx : r, nr >= 4 ? rp : NULL, nr >= 4 ? ctr : NULL);
+            }
+            if (b->prox[i] >= 0 && b->near_d[i] >= 0 && (nr >= 4 || (ringn[b->near_d[i]] >= 3 && md[b->near_d[i]] < 0.115f))) {
+                float r = nr >= 4 ? rm : ringr[b->near_d[i]] * 1.02f;
+                dc_lcap_build(b, i, 1, pg, b->near_d[i], r < 0.03f ? 0.03f : r > mx ? mx : r, nr >= 4 ? rp : NULL, nr >= 4 ? ctr : NULL);
+            }
+            if (nr >= 4)                            /* ONE centre for everything: the collapse of the seam, the stump cap, the piece, its cap and the blood jets */
+                for (q = 0; q < 3; q++) b->jc[i][q] = ctr[q];
+        }
+        if (b->dist[i] || b->prox[i] >= 0)
+            fprintf(stderr, "[LIMB] batch %016llX limb %d: beyond-joint bones %llX, body-side bone %d (nearest vertex %.3f m, ring %.3f), beyond bone nearest %d, stump cap %s, piece cap %s (rim vertices %d / %d, radius %.3f / %.3f), joint %.3f %.3f %.3f (bind %.3f %.3f %.3f)\n",
+                    (unsigned long long)b->hash, i, (unsigned long long)b->dist[i], b->prox[i], b->prox[i] >= 0 ? (double)md[b->prox[i]] : -1.0,
+                    b->prox[i] >= 0 ? (double)ringr[b->prox[i]] : -1.0, b->near_d[i], b->lcv[i][0] ? "built" : "no", b->lcv[i][1] ? "built" : "no", rimn[0], rimn[1], (double)rimr[0], (double)rimr[1],
+                    (double)b->jc[i][0], (double)b->jc[i][1], (double)b->jc[i][2], (double)DC_EB[i][0], (double)DC_EB[i][1], (double)DC_EB[i][2]);
+    }
+}
+
+/* where the joint of limb idx is in the world (bone k's rows, then the body's matrix A) */
+static void dc_world_pt(const float (*c)[4], const float A[16], int k, const float p[3], float out[3])
+{
+    float o[3];
+    int j;
+    dc_mat_apply(c, k, p, o);
+    for (j = 0; j < 3; j++)
+        out[j] = A[j * 4] * o[0] + A[j * 4 + 1] * o[1] + A[j * 4 + 2] * o[2] + A[j * 4 + 3];
+}
+
+/* the cut piece's centre C and rotation R (3 x 3, row major, about its centre at the cut) t seconds after the cut: it falls (one small bounce), slides
+ * a little, and turns until its axis lies flat. */
+static void dc_limb_motion(const DcLimb *lm, float t, float R[9], float C[3])
+{
+    const float g = 9.8f;
+    float z0 = lm->C0[2], zr = lm->gz + lm->rest_h, vz = lm->v[2], tl = 0.0f, z, tau = lm->tau > 0.0f ? lm->tau : 0.25f, e = 1.0f - expf(-t / tau);
+    float s, th, ps, ct, st, cp, sp, n[3], Rn[9];
+    int i;
+    if (z0 <= zr) {
+        z = z0;
+    } else {
+        tl = (vz + sqrtf(vz * vz + 2.0f * g * (z0 - zr))) / g;
+        if (t < tl)
+            z = z0 + vz * t - 0.5f * g * t * t;
+        else {
+            float vl = vz - g * tl, vb = -vl * 0.25f, tt = t - tl, tb = 2.0f * vb / g;
+            z = (vb > 0.35f && tt < tb) ? zr + vb * tt - 0.5f * g * tt * tt : zr;
+        }
+    }
+    C[0] = lm->C0[0] + lm->v[0] * tau * e;
+    C[1] = lm->C0[1] + lm->v[1] * tau * e;
+    C[2] = z;
+    s = t / (tl + 0.20f);
+    if (s > 1.0f) s = 1.0f;
+    s = s * s * (3.0f - 2.0f * s);
+    th = lm->theta * s;
+    ps = lm->psi * s;
+    ct = cosf(th); st = sinf(th); cp = cosf(ps); sp = sinf(ps);
+    n[0] = lm->nax[0]; n[1] = lm->nax[1]; n[2] = lm->nax[2];
+    Rn[0] = ct + (1.0f - ct) * n[0] * n[0];        Rn[1] = (1.0f - ct) * n[0] * n[1] - st * n[2]; Rn[2] = (1.0f - ct) * n[0] * n[2] + st * n[1];
+    Rn[3] = (1.0f - ct) * n[1] * n[0] + st * n[2]; Rn[4] = ct + (1.0f - ct) * n[1] * n[1];        Rn[5] = (1.0f - ct) * n[1] * n[2] - st * n[0];
+    Rn[6] = (1.0f - ct) * n[2] * n[0] - st * n[1]; Rn[7] = (1.0f - ct) * n[2] * n[1] + st * n[0]; Rn[8] = ct + (1.0f - ct) * n[2] * n[2];
+    for (i = 0; i < 3; i++) {                       /* R = Rz(ps) * Rn */
+        R[0 * 3 + i] = cp * Rn[0 * 3 + i] - sp * Rn[1 * 3 + i];
+        R[1 * 3 + i] = sp * Rn[0 * 3 + i] + cp * Rn[1 * 3 + i];
+        R[2 * 3 + i] = Rn[2 * 3 + i];
+    }
+}
+
+/* limb idx has been shot: where it flies from (the joint seen through bone jb, Ew in the world), and how it tumbles */
+static void dc_limb_init(DcEnt *e, int idx, const float aw0[3], const float A[12], uint64_t now, const float Ew[3])
+{
+    DcLimb *lm = &e->lm[idx];
+    float aw[3], l, Lc = idx == 4 ? 0.11f : idx < 2 ? 0.22f : 0.28f, ox, oy, sp, el, hx, hy, hl;
+    int k;
+    memset(lm, 0, sizeof *lm);
+    for (k = 0; k < 3; k++) aw[k] = aw0[k];
+    lm->on = 1;
+    lm->t0 = now;
+    for (k = 0; k < 12; k++) lm->A[k] = A[k];
+    for (k = 0; k < 3; k++) lm->C0[k] = Ew[k] + aw[k] * Lc;
+    for (k = 0; k < 3; k++) lm->ax0[k] = aw[k];
+    lm->Lc = Lc;
+    /* away from the body: out from the feet to the joint, plus the way the limb points (a hand carries on in its own direction) */
+    ox = Ew[0] - e->pos[0]; oy = Ew[1] - e->pos[1];
+    l = sqrtf(ox * ox + oy * oy);
+    if (l < 0.05f) { float an = 3.0f * dc_noise((uint32_t)(now >> 20), (uint32_t)idx); ox = cosf(an); oy = sinf(an); l = 1.0f; }
+    ox /= l; oy /= l;
+    hx = ox + aw[0] * 1.2f; hy = oy + aw[1] * 1.2f;
+    hl = sqrtf(hx * hx + hy * hy);
+    if (hl > 0.2f) { ox = hx / hl; oy = hy / hl; }
+    /* VARIETY (2026-12-16): a quarter of the cuts just drop beside the body, most are thrown about 0.6 m, a fifth fly about 2 m; the throw
+     * leans the way the shot travelled (from the eye to the joint) and swings up to 35 degrees to either side */
+    {
+        float rot[9], tr[3], eye[3], th, tv, kindr, a, ca, sa, tx;
+        if (blood_puff_cam_get(rot, tr, eye, &th, &tv)) {
+            float sx = Ew[0] - eye[0], sy = Ew[1] - eye[1], sl = sqrtf(sx * sx + sy * sy);
+            if (sl > 0.1f) {
+                sx = ox * 0.6f + sx / sl; sy = oy * 0.6f + sy / sl;
+                sl = sqrtf(sx * sx + sy * sy);
+                if (sl > 0.2f) { ox = sx / sl; oy = sy / sl; }
+            }
+        }
+        a = 0.6f * dc_noise((uint32_t)(now >> 16), 21u + (uint32_t)idx);
+        ca = cosf(a); sa = sinf(a); tx = ox * ca - oy * sa; oy = ox * sa + oy * ca; ox = tx;
+        kindr = 0.5f + 0.5f * dc_noise((uint32_t)(now >> 15), 33u + (uint32_t)idx * 7u);
+        if (kindr < 0.26f) {                                /* drops in place */
+            sp = 0.45f + 0.35f * dc_noise((uint32_t)(now >> 18), 3u + (uint32_t)idx);
+            lm->v[2] = 0.25f + 0.25f * dc_noise((uint32_t)(now >> 17), 5u + (uint32_t)idx);
+            lm->tau = 0.22f;
+        } else if (kindr < 0.78f) {                         /* the usual throw */
+            sp = 2.4f + 0.9f * dc_noise((uint32_t)(now >> 18), 3u + (uint32_t)idx);
+            lm->v[2] = 1.1f + 0.5f * dc_noise((uint32_t)(now >> 17), 5u + (uint32_t)idx);
+            lm->tau = 0.26f;
+        } else {                                            /* flies */
+            sp = 4.9f + 0.9f * dc_noise((uint32_t)(now >> 18), 3u + (uint32_t)idx);
+            lm->v[2] = 2.4f + 0.6f * dc_noise((uint32_t)(now >> 17), 5u + (uint32_t)idx);
+            lm->tau = 0.45f;
+        }
+        lm->v[0] = ox * sp; lm->v[1] = oy * sp;
+    }
+    lm->gz = e->pos[2];
+    lm->rest_h = idx == 4 ? 0.10f : idx < 2 ? 0.05f : 0.075f;
+    el = asinf(aw[2] > 1.0f ? 1.0f : aw[2] < -1.0f ? -1.0f : aw[2]);
+    lm->theta = -el;
+    lm->nax[0] = aw[1]; lm->nax[1] = -aw[0]; lm->nax[2] = 0.0f;
+    l = sqrtf(lm->nax[0] * lm->nax[0] + lm->nax[1] * lm->nax[1]);
+    if (l < 0.05f) { lm->nax[0] = 1.0f; lm->nax[1] = 0.0f; }
+    else { lm->nax[0] /= l; lm->nax[1] /= l; }
+    lm->psi = 0.8f * dc_noise((uint32_t)(now >> 19), 9u + (uint32_t)idx);
+    if (sp > 1.5f)                                          /* a thrown piece spins more, a far one turns over once in the air */
+        lm->psi *= 3.0f;
+    if (sp > 3.8f)
+        lm->theta += dc_noise((uint32_t)(now >> 14), 41u + (uint32_t)idx) < 0.0f ? -6.2831853f : 6.2831853f;
+}
+
+/* every draw that shows a limb's joint notes where it is (world), which way the limb points, and the body matrix: the two sides of a pair
+ * (two legs) can sit in different batches, so the requests are settled from this note and not from one draw. Only while a request waits. */
+static void dc_limb_note(DcEnt *e, const DcBat *b, const float (*c)[4], const float A[16], uint64_t now)
+{
+    int i, k, r;
+    if (!e->nreq)
+        return;
+    for (i = 0; i < 4; i++) {
+        int jb = b->prox[i];                        /* only the body-side bone gives the joint truly (a glove / gear batch through a far bone gives junk) */
+        float m[3], aw[3], l;
+        if (jb < 0)
+            continue;
+        dc_world_pt(c, A, jb, b->jc[i], e->jw[i]);
+        for (r = 0; r < 3; r++)
+            m[r] = c[4 * jb + r][0] * DC_AXB[i][0] + c[4 * jb + r][1] * DC_AXB[i][1] + c[4 * jb + r][2] * DC_AXB[i][2];
+        for (r = 0; r < 3; r++)
+            aw[r] = A[r * 4] * m[0] + A[r * 4 + 1] * m[1] + A[r * 4 + 2] * m[2];
+        l = sqrtf(aw[0] * aw[0] + aw[1] * aw[1] + aw[2] * aw[2]);
+        if (l < 1e-3f) { aw[0] = 0.0f; aw[1] = 0.0f; aw[2] = -1.0f; l = 1.0f; }
+        for (k = 0; k < 3; k++) e->ja[i][k] = aw[k] / l;
+        for (k = 0; k < 12; k++) e->jA[i][k] = A[k];
+        e->jns[i] = now;
+    }
+}
+
+/* the requests waiting for the joints of both sides (seen in any batch within the last 0.4 s; after 0.8 s the side that was seen alone): the limb
+ * of that kind whose joint is nearest the hit is cut */
+static void dc_limb_resolve(DcEnt *e, int ent, const DcBat *b, const float (*c)[4], const float A[16], uint64_t now)
+{
+    int r = 0, q;
+    (void)c; (void)A;
+    dc_limb_note(e, b, c, A, now);
+    while (r < e->nreq) {
+        int kind = e->req[r].kind, base = kind == 1 ? 0 : 2, s, pick = -1, nfresh = 0, fresh[2], gone = 0;
+        float best = 1e9f;
+        const float *h = e->req[r].hit;
+        int hit_ok = (h[0] - h[0] == 0.0f) && (h[1] - h[1] == 0.0f) && (h[2] - h[2] == 0.0f) && (h[0] != 0.0f || h[1] != 0.0f || h[2] != 0.0f);
+        uint64_t age = now - e->req[r].ns;
+        if (age > 3000000000ull) {
+            fprintf(stderr, "[LIMB] entry %d: request for a %s dropped (no joint of it seen within 3 s; seen %d %d)\n", ent, kind == 1 ? "arm" : "leg",
+                    e->jns[base] != 0, e->jns[base + 1] != 0);
+            gone = 1;
+        } else {
+            for (s = 0; s < 2; s++) {
+                fresh[s] = e->jns[base + s] && now - e->jns[base + s] < 400000000ull;
+                nfresh += fresh[s];
+            }
+            if (nfresh == 2 || (nfresh == 1 && age > 800000000ull)) {
+                for (s = 0; s < 2; s++) {
+                    float d;
+                    const float *w = e->jw[base + s];
+                    if (!fresh[s]) continue;
+                    d = hit_ok ? sqrtf((w[0] - h[0]) * (w[0] - h[0]) + (w[1] - h[1]) * (w[1] - h[1]) + (w[2] - h[2]) * (w[2] - h[2]))
+                               : (s == (h[1] > 0.5f) ? 0.0f : 0.5f);       /* no hit point (an explosion, blast_gore.c): h[1] is the side asked for */
+                    if (d < best) { best = d; pick = base + s; }
+                }
+                if (!hit_ok && pick >= 0 && e->lm[pick].on && fresh[(pick - base) ^ 1])
+                    pick = base + ((pick - base) ^ 1);          /* an explosion's second limb of the kind: the side still on */
+                if (pick < 0) {
+                    gone = 1;
+                } else {
+                    if (e->lm[pick].on) {                       /* the nearest one is already off: a second shot into the stump */
+                    } else if (best > (kind == 1 ? 0.75f : 0.90f)) {
+                        fprintf(stderr, "[LIMB] entry %d: a %s hit %.2f m from the nearest joint (hit %.2f %.2f %.2f, joint %.2f %.2f %.2f): too far, no cut\n", ent, kind == 1 ? "arm" : "leg",
+                                (double)best, (double)h[0], (double)h[1], (double)h[2], (double)e->jw[pick][0], (double)e->jw[pick][1], (double)e->jw[pick][2]);
+                    } else {
+                        dc_limb_init(e, pick, e->ja[pick], e->jA[pick], now, e->jw[pick]);
+                        fprintf(stderr, "[LIMB] entry %d: %s %s cut at %.2f %.2f %.2f (hit %.2f m from the joint, %d side(s) seen, batch %016llX)\n", ent, (pick & 1) ? "right" : "left", kind == 1 ? "arm" : "leg",
+                                (double)e->jw[pick][0], (double)e->jw[pick][1], (double)e->jw[pick][2], (double)best, nfresh, (unsigned long long)b->hash);
+                    }
+                    gone = 1;
+                }
+            }
+        }
+        if (gone) {
+            for (q = r; q + 1 < e->nreq; q++)
+                e->req[q] = e->req[q + 1];
+            e->nreq--;
+        } else
+            r++;
+    }
+}
+
+/* the piece of limb idx for this batch: frozen bone rows from the first draw after the cut, everything else collapsed onto the cut, the world
+ * matrix of the falling piece; fills gp (192 rows) */
+/* the smallest rotation (3 x 3, row major) that turns unit vector a onto unit vector b */
+static void dc_rot_to(const float a[3], const float b[3], float M[9])
+{
+    float v[3], c, k;
+    v[0] = a[1] * b[2] - a[2] * b[1]; v[1] = a[2] * b[0] - a[0] * b[2]; v[2] = a[0] * b[1] - a[1] * b[0];
+    c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if (c < -0.98f) c = -0.98f;
+    k = 1.0f / (1.0f + c);
+    M[0] = c + k * v[0] * v[0];    M[1] = k * v[0] * v[1] - v[2]; M[2] = k * v[0] * v[2] + v[1];
+    M[3] = k * v[1] * v[0] + v[2]; M[4] = c + k * v[1] * v[1];    M[5] = k * v[1] * v[2] - v[0];
+    M[6] = k * v[2] * v[0] - v[1]; M[7] = k * v[2] * v[1] + v[0]; M[8] = c + k * v[2] * v[2];
+}
+
+static int dc_piece_clip(const float (*c)[4], float (*gp)[4]);
+static int dc_piece_x(DcEnt *e, int idx, DcBat *b, uint64_t dist, int jb0, const float jc[3], const float (*c)[4], uint64_t now, float (*gp)[4])
+{
+    DcLimb *lm = &e->lm[idx];
+    DcFz *f = NULL;
+    int j, k, r, jb;
+    float R[9], C[3], P[3], A[12], t = (float)((double)(now - lm->t0) * 1e-9);
+    if (idx == 4 && !dist)
+        return 0;
+    if (!lm->fz) {
+        lm->fz = (DcFz *)calloc(DC_FZ, sizeof(DcFz));
+        lm->nfz = 0;
+        if (!lm->fz)
+            return 0;
+    }
+    jb = jb0;
+    if (jb < 0 && idx < 4)
+        jb = b->prox[idx];
+    if (jb < 0)
+        for (k = 0; k < DC_NB; k++)
+            if ((idx == 4 ? dist : b->used) & (1ull << k)) { jb = k; break; }
+    if (jb < 0)
+        return 0;
+    for (j = 0; j < lm->nfz; j++)
+        if (lm->fz[j].hash == b->hash) { f = &lm->fz[j]; break; }
+    if (!f) {
+        if (lm->nfz >= DC_FZ)
+            return 0;
+        f = &lm->fz[lm->nfz++];
+        f->hash = b->hash;
+        memcpy(f->rows, c, sizeof f->rows);
+        f->late = 0;
+        for (j = 0; j < 3; j++)                         /* the frozen rows are relative to THIS object matrix */
+            for (k = 0; k < 4; k++)
+                f->A[j * 4 + k] = c[168 + j][k];
+        if (now - lm->t0 > 250000000ull && (idx == 4 || b->prox[idx] >= 0)) {
+            float o[3], l;
+            int q = idx == 4 ? jb : b->prox[idx];
+            dc_mat_apply(c, q, jc, o);
+            for (j = 0; j < 3; j++)
+                f->J[j] = f->A[j * 4] * o[0] + f->A[j * 4 + 1] * o[1] + f->A[j * 4 + 2] * o[2] + f->A[j * 4 + 3];
+            for (j = 0; j < 3; j++)
+                o[j] = idx == 4 ? c[4 * q + j][2] : c[4 * q + j][0] * DC_AXB[idx][0] + c[4 * q + j][1] * DC_AXB[idx][1] + c[4 * q + j][2] * DC_AXB[idx][2];
+            for (j = 0; j < 3; j++)
+                f->ax[j] = f->A[j * 4] * o[0] + f->A[j * 4 + 1] * o[1] + f->A[j * 4 + 2] * o[2];
+            l = sqrtf(f->ax[0] * f->ax[0] + f->ax[1] * f->ax[1] + f->ax[2] * f->ax[2]);
+            if (l > 1e-4f) {
+                for (j = 0; j < 3; j++) f->ax[j] /= l;
+                f->late = 1;
+            }
+        }
+        fprintf(stderr, "[LIMB] piece %d: batch %016llX frozen %.2f s after the cut%s\n", idx, (unsigned long long)b->hash,
+                (double)((double)(now - lm->t0) * 1e-9), f->late ? " (late: its own frame)" : "");
+    }
+    memcpy(gp, c, 192 * 16);                    /* the LIVE constants: the camera (c[160..167]), the viewport and the lights stay this frame's */
+    dc_mat_apply((const float (*)[4])f->rows, jb, jc, P);
+    /* only the bones this batch's vertices follow are touched (the camera rows from 160 are never written). A limb piece is just the triangles
+     * beyond the cut, so every bone takes its frozen pose; the head still folds the other bones onto the neck. */
+    for (k = 0; k < DC_NB && 4 * k + 3 < DC_CAMROW; k++) {
+        if (!(b->used & (1ull << k)))
+            continue;
+        if (idx < 4 || (dist & (1ull << k)))
+            memcpy(gp[4 * k], f->rows[4 * k], 4 * 16);
+        else
+            dc_collapse(gp, k, P);
+    }
+    dc_limb_motion(lm, t, R, C);
+    lm->ndraw++;
+    {
+        static uint64_t lastlog;
+        if (now - lastlog > 700000000ull && t < 6.0f) {
+            lastlog = now;
+            fprintf(stderr, "[LIMB] piece %d at t %.2f s: centre %.2f %.2f %.2f (cut %.2f %.2f %.2f, floor %.2f)\n", idx, (double)t, (double)C[0], (double)C[1],
+                    (double)C[2], (double)lm->C0[0], (double)lm->C0[1], (double)lm->C0[2], (double)lm->gz);
+        }
+    }
+    {
+        float Q[9], C0[3], T[3];
+        if (f->late) {                          /* world = C + R * Rfix * (A_f * o + t_f - C0_f) */
+            float M[9];
+            dc_rot_to(f->ax, lm->ax0, M);
+            for (r = 0; r < 3; r++)
+                for (j = 0; j < 3; j++)
+                    Q[r * 3 + j] = R[r * 3] * M[j] + R[r * 3 + 1] * M[3 + j] + R[r * 3 + 2] * M[6 + j];
+            for (j = 0; j < 3; j++) C0[j] = f->J[j] + f->ax[j] * lm->Lc;
+            memcpy(A, f->A, sizeof A);
+        } else {
+            memcpy(Q, R, sizeof Q);
+            for (j = 0; j < 3; j++) C0[j] = lm->C0[j];
+            memcpy(A, f->A, sizeof A);
+        }
+        for (j = 0; j < 3; j++) T[j] = A[j * 4 + 3] - C0[j];
+        for (r = 0; r < 3; r++) {
+            for (j = 0; j < 3; j++)
+                gp[168 + r][j] = Q[r * 3] * A[0 * 4 + j] + Q[r * 3 + 1] * A[1 * 4 + j] + Q[r * 3 + 2] * A[2 * 4 + j];
+            gp[168 + r][3] = C[r] + Q[r * 3] * T[0] + Q[r * 3 + 1] * T[1] + Q[r * 3 + 2] * T[2];
+        }
+    }
+    return dc_piece_clip(c, gp);
+}
+
+/* THE PIECE'S PLACE ON THE SCREEN. The program takes the position from c[164..167] = K = SP * V * A (object -> clip), NOT from c[168..170]
+ * (object -> world): writing only A left every piece drawn exactly where the body's own matrix put it (a limb stuck to the torso, or hanging
+ * in the air where he had stood). So K' = K * inverse(A_live) * A_piece. */
+static int dc_piece_clip(const float (*c)[4], float (*gp)[4])
+{
+    float a[3][3], inv[3][3], m[3][4], det, id;
+    int r, j;
+    for (r = 0; r < 3; r++)
+        for (j = 0; j < 3; j++)
+            a[r][j] = c[168 + r][j];
+    inv[0][0] = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+    inv[0][1] = a[0][2] * a[2][1] - a[0][1] * a[2][2];
+    inv[0][2] = a[0][1] * a[1][2] - a[0][2] * a[1][1];
+    inv[1][0] = a[1][2] * a[2][0] - a[1][0] * a[2][2];
+    inv[1][1] = a[0][0] * a[2][2] - a[0][2] * a[2][0];
+    inv[1][2] = a[0][2] * a[1][0] - a[0][0] * a[1][2];
+    inv[2][0] = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+    inv[2][1] = a[0][1] * a[2][0] - a[0][0] * a[2][1];
+    inv[2][2] = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    det = a[0][0] * inv[0][0] + a[0][1] * inv[1][0] + a[0][2] * inv[2][0];
+    if (!(fabsf(det) > 1e-6f))
+        return 0;
+    id = 1.0f / det;
+    for (r = 0; r < 3; r++)
+        for (j = 0; j < 3; j++)
+            inv[r][j] *= id;
+    for (r = 0; r < 3; r++) {                       /* M = inverse(A_live) * A_piece */
+        for (j = 0; j < 4; j++)
+            m[r][j] = inv[r][0] * gp[168][j] + inv[r][1] * gp[169][j] + inv[r][2] * gp[170][j];
+        m[r][3] -= inv[r][0] * c[168][3] + inv[r][1] * c[169][3] + inv[r][2] * c[170][3];
+    }
+    for (r = 164; r < 168; r++) {
+        for (j = 0; j < 4; j++)
+            gp[r][j] = c[r][0] * m[0][j] + c[r][1] * m[1][j] + c[r][2] * m[2][j];
+        gp[r][3] += c[r][3];
+    }
+    return 1;
+}
+
+static int dc_limb_piece(DcEnt *e, int idx, DcBat *b, const float (*c)[4], uint64_t now, float (*gp)[4])
+{
+    return dc_piece_x(e, idx, b, b->dist[idx], b->near_d[idx], b->jc[idx], c, now, gp);
+}
+
+static int dc_grow_u32(uint32_t **p, uint32_t *cap, uint32_t n);
+
+/* ORPHAN PIECES (2026-12-16). A severed piece (and the cap on its cut face) is an extra draw of its corpse's batch, so it vanished for as
+ * long as the game did not draw that corpse (culled beside or behind the view; his video: the arm on the pier blinking). The last draw of
+ * each one is kept - state, program, vertices, the corpse's constants - and made again at the weapon pass's marker in every frame that
+ * missed it, with this frame's camera. */
+/* 2026-12-23 (his report: limbs vanish when the camera moves). 96 records for up to 100 cut bodies were full all the time, and the one given up was
+ * the one drawn longest ago: exactly the piece whose corpse is out of view, the only one that needs its record. Now 768; an outlived record (another
+ * level of detail took its place) is given up first; the vertices are shared by all pieces of the same mesh and stay in the card's memory
+ * (Nv2aGpuGeo), so a piece sends only its few triangles; a piece wholly outside the picture is not sent at all; and a texture that was thrown
+ * out of the cache, or got its replacement picture later, is looked up again instead of leaving the piece out. */
+#define DCR_MAX 768
+#define DCV_MAX 256
+typedef struct { int ent, jb0; DcBat *b; uint64_t dist; float jc[3]; } DcPieceArg;
+static DcPieceArg s_dc_pa[5];                   /* what each queued piece was made from */
+typedef struct { uint64_t h; float *v; size_t cap; int refs; Nv2aGpuGeo g; } DcVin;    /* one mesh's vertices */
+static DcVin s_dcv[DCV_MAX];
+typedef struct { uint32_t nins, prog[136][4]; } DcProg;
+static DcProg s_dcp[32];                        /* the vertex programs of the kept draws (one or two in practice) */
+static int s_dcp_n;
+typedef struct { uint32_t offset, color, width, height, palette; uint64_t hash; } DcTexKey;
+typedef struct {
+    DcPieceArg a;
+    uint64_t t0;
+    Nv2aGpuState st;
+    Nv2aGpuProgram pg;
+    Nv2aRcProg rc;
+    float live[192][4];                         /* the corpse's constants of that draw */
+    DcVin *dv;
+    int prog;
+    DcTexKey tk[4];
+    uint32_t *gi; uint32_t gi_cap, gi_n;
+} DcRec;
+typedef struct { uint64_t hash; uint32_t flip; int16_t ent; int8_t idx, cap; } DcrKey;  /* what is searched, on its own: a record is 5 KB. ent < 0 = free */
+static DcRec *s_dcr;                            /* allocated at the first severed piece */
+static DcrKey s_dcrk[DCR_MAX];
+static int s_dcr_hi;                            /* the records in use are below this */
+static uint32_t s_dcr_new[DC_MAX][5][2];        /* the frame a piece (or its cap) was last drawn with its corpse, in any level of detail */
+static unsigned s_dcr_lost, s_dcr_out, s_dcr_wait;   /* log: given up although still wanted / outside the picture / waiting for a texture */
+static float s_dcr_spv[4][4], s_dcr_view[3][4];  /* world -> clip and world -> view of the last soldier draw */
+static uint32_t s_dcr_spv_flip;
+static int s_dcr_spv_have, s_dcr_view_have;
+static float s_dcr_tan[2];                      /* the camera's half-view tangents when s_dcr_spv was taken (the scope narrows them) */
+static uint32_t s_dcr_wd_flip, s_dcr_wd_n, s_dcr_in_flip;   /* this frame's solid world draws, and the frame the pieces were last redrawn in */
+static unsigned s_dcr_where[3];                 /* redraws at the border / at the depth clear / frames with none */
+
+static int dcr_view_t(float v[3][4], float tan2[2])
+{
+    float rot[9], t[3], eye[3], th, tv;
+    int a;
+    if (!blood_puff_cam_get(rot, t, eye, &th, &tv))
+        return 0;
+    if (tan2) { tan2[0] = th; tan2[1] = tv; }
+    for (a = 0; a < 3; a++) {
+        v[a][0] = rot[a]; v[a][1] = rot[3 + a]; v[a][2] = rot[6 + a]; v[a][3] = t[a];
+    }
+    return 1;
+}
+
+static int dcr_view(float v[3][4])
+{
+    return dcr_view_t(v, NULL);
+}
+
+/* K * inverse(from) * to, both affine object -> world (or world -> view) matrices */
+static int dcr_retarget(const float K[4][4], const float from[3][4], const float to[3][4], float out[4][4])
+{
+    static float c[192][4], gp[192][4];
+    int r;
+    memcpy(c[164], K, 16 * sizeof(float));
+    memcpy(c[168], from, 12 * sizeof(float));
+    memcpy(gp[168], to, 12 * sizeof(float));
+    if (!dc_piece_clip((const float (*)[4])c, gp))
+        return 0;
+    for (r = 0; r < 4; r++)
+        memcpy(out[r], gp[164 + r], 4 * sizeof(float));
+    return 1;
+}
+
+/* a soldier's draw of this frame gives the frame's own world -> clip matrix (once a frame) */
+static void dcr_world(const float (*c)[4])
+{
+    static const float ident[3][4] = { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } };
+    float K[4][4];
+    if (s_dcr_spv_have && s_dcr_spv_flip == s_gpu.flips)
+        return;
+    memcpy(K, c[164], sizeof K);
+    if (!dcr_retarget(K, (const float (*)[4])c[168], ident, s_dcr_spv))
+        return;
+    s_dcr_spv_flip = s_gpu.flips;
+    s_dcr_spv_have = 1;
+    s_dcr_view_have = dcr_view_t(s_dcr_view, s_dcr_tan);
+}
+
+/* the shared copy of these vertices (one more user of it). NULL = no room */
+static DcVin *dcv_take(const float *v, uint32_t nv, uint32_t nused)
+{
+    const size_t vb = (size_t)nv * nused * 16u, n8 = vb / 8u;
+    uint64_t h = 0xCBF29CE484222325ull ^ vb, w;
+    DcVin *q = NULL;
+    size_t k;
+    int i;
+    for (k = 0; k < n8; k++) {
+        memcpy(&w, (const uint8_t *)v + k * 8u, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+    }
+    for (i = 0; i < DCV_MAX; i++) {
+        DcVin *d = &s_dcv[i];
+        if (d->v && d->h == h && d->g.nv == nv && d->g.nused == nused && !memcmp(d->v, v, vb)) {
+            d->refs++;
+            return d;
+        }
+        if (!d->refs && (!q || (q->v && !d->v)))
+            q = d;
+    }
+    if (!q)
+        return NULL;
+    if (vb > q->cap) {
+        float *nv2 = (float *)realloc(q->v, vb);
+        if (!nv2)
+            return NULL;
+        q->v = nv2; q->cap = vb;
+    }
+    memcpy(q->v, v, vb);
+    q->h = h;
+    q->refs = 1;
+    memset(&q->g, 0, sizeof q->g);              /* gen 0: not in the card's memory yet */
+    q->g.vin = (const float (*)[4])q->v;
+    q->g.nv = nv; q->g.nused = nused; q->g.uses = 2;
+    return q;
+}
+
+static int dcr_prog(const Nv2aGpuProgram *pg)
+{
+    int i;
+    for (i = 0; i < s_dcp_n; i++)
+        if (s_dcp[i].nins == pg->nins && !memcmp(s_dcp[i].prog, pg->prog, (size_t)pg->nins * 16u))
+            return i;
+    if (s_dcp_n >= (int)(sizeof s_dcp / sizeof s_dcp[0]))
+        return -1;
+    s_dcp[s_dcp_n].nins = pg->nins;
+    memcpy(s_dcp[s_dcp_n].prog, pg->prog, (size_t)pg->nins * 16u);
+    return s_dcp_n++;
+}
+
+static int dcr_find(int ent, int idx, int cap, uint64_t hash)
+{
+    int i;
+    for (i = 0; i < s_dcr_hi; i++) {
+        const DcrKey *k = &s_dcrk[i];
+        if (k->hash == hash && k->ent == ent && k->idx == idx && k->cap == cap)
+            return i;
+    }
+    return -1;
+}
+
+static void dcr_off(int i)
+{
+    if (s_dcr[i].dv) {
+        s_dcr[i].dv->refs--;
+        s_dcr[i].dv = NULL;
+    }
+    s_dcrk[i].ent = -1;
+    s_dcrk[i].hash = 0;
+    while (s_dcr_hi > 0 && s_dcrk[s_dcr_hi - 1].ent < 0)
+        s_dcr_hi--;
+}
+
+/* a free record: a new one, else an outlived one, else the one drawn longest ago */
+static int dcr_slot(void)
+{
+    int i, old = -1, dead = -1;
+    for (i = 0; i < s_dcr_hi; i++) {
+        const DcrKey *k = &s_dcrk[i];
+        if (k->ent < 0)
+            return i;
+        if (!s_dc[k->ent].on || s_dc[k->ent].t0 != s_dcr[i].t0 || k->flip != s_dcr_new[k->ent][k->idx][k->cap]) {
+            if (dead < 0 || (int32_t)(k->flip - s_dcrk[dead].flip) < 0) dead = i;
+        } else if (old < 0 || (int32_t)(k->flip - s_dcrk[old].flip) < 0)
+            old = i;
+    }
+    if (s_dcr_hi < DCR_MAX)
+        return s_dcr_hi++;
+    if (dead >= 0)
+        return dead;
+    s_dcr_lost++;
+    return old;
+}
+
+/* remember the draw of queued piece pi about to be made (cap: the cap on its cut face). NULL = it is not kept */
+static DcRec *dcr_keep(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, const float (*live)[4], uint32_t vin_n,
+                       const uint32_t *gi, uint32_t gi_n, int pi, int idx, int cap)
+{
+    const DcPieceArg *a = &s_dc_pa[pi];
+    DcrKey *key;
+    DcRec *r;
+    int i, k, prog;
+    if (!a->b || !st->rs.color_mask || pg->nins > 136 || !pg->prog || !st->prog || !pg->vin || !vin_n || !pg->nused || !gi_n)
+        return NULL;
+    if (!s_dcr) {
+        if (!(s_dcr = (DcRec *)calloc(DCR_MAX, sizeof *s_dcr)))
+            return NULL;
+        for (i = 0; i < DCR_MAX; i++)
+            s_dcrk[i].ent = -1;
+    }
+    if ((prog = dcr_prog(pg)) < 0)
+        return NULL;
+    i = dcr_find(a->ent, idx, cap, a->b->hash);
+    if (i < 0)
+        i = dcr_slot();
+    r = &s_dcr[i];
+    key = &s_dcrk[i];
+    /* a piece's vertices are the bind-pose mesh: they do not change while it is the same soldier's same batch */
+    if (!r->dv || key->ent != a->ent || key->idx != idx || key->cap != cap || key->hash != a->b->hash || r->t0 != s_dc[a->ent].t0
+        || r->dv->g.nv != vin_n || r->dv->g.nused != pg->nused) {
+        DcVin *dv = dcv_take((const float *)pg->vin, vin_n, pg->nused);
+        if (r->dv) { r->dv->refs--; r->dv = NULL; }
+        if (!dv) { s_dcr_lost++; dcr_off(i); return NULL; }
+        r->dv = dv;
+    }
+    if (!dc_grow_u32(&r->gi, &r->gi_cap, gi_n)) { dcr_off(i); return NULL; }
+    memcpy(r->gi, gi, (size_t)gi_n * sizeof(uint32_t));
+    r->gi_n = gi_n;
+    r->a = *a; r->t0 = s_dc[a->ent].t0; r->prog = prog;
+    key->ent = (int16_t)a->ent; key->idx = (int8_t)idx; key->cap = (int8_t)cap; key->hash = a->b->hash; key->flip = s_gpu.flips;
+    s_dcr_new[a->ent][idx][cap] = s_gpu.flips;
+    r->st = *st; r->pg = *pg;
+    r->rc = *st->prog;
+    memcpy(r->live, live, sizeof r->live);
+    for (k = 0; k < 4; k++)
+        if (st->tex[k].valid && !st->tex[k].from_surface && st->tex[k].slot < TEXDEC_SLOTS) {
+            const TexDec *e = &s_texdec_tab[st->tex[k].slot];
+            r->tk[k].offset = e->offset; r->tk[k].color = e->color; r->tk[k].width = e->width; r->tk[k].height = e->height;
+            r->tk[k].palette = e->palette; r->tk[k].hash = e->hash;
+        }
+    return r;
+}
+
+/* the kept draw's pictures as the cache holds them now. 0 = one is gone: wait for the corpse */
+static int dcr_textures(DcRec *q)
+{
+    int k;
+    for (k = 0; k < 4; k++) {
+        Nv2aGpuTexture *g = &q->st.tex[k];
+        const DcTexKey *t = &q->tk[k];
+        TexDec *e;
+        if (!g->valid)
+            continue;
+        if (g->from_surface)
+            return 0;
+        if (g->slot >= TEXDEC_SLOTS)            /* a picture of ours (the cut's flesh) */
+            continue;
+        e = &s_texdec_tab[g->slot];
+        if (e->version != g->version) {         /* decoded again, or moved to another place: the same game picture is the right one */
+            int i, at = -1;
+            for (i = -1; i < TEXDEC_SLOTS && at < 0; i++) {
+                const TexDec *c = i < 0 ? e : &s_texdec_tab[i];
+                if (c->gen && c->hash == t->hash && c->offset == t->offset && c->color == t->color && c->width == t->width && c->height == t->height
+                    && c->palette == t->palette)
+                    at = (int)(c - s_texdec_tab);
+            }
+            if (at < 0)
+                return 0;
+            e = &s_texdec_tab[at];
+            g->slot = (uint32_t)at;
+            g->version = e->version;
+            g->argb = e->argb;
+            g->levels = e->nlv;
+            g->lv_off = e->lv_off; g->lv_w = e->lv_w; g->lv_h = e->lv_h;
+        }
+        e->used = s_texdec_tick;                /* it is in use: not the next one to be thrown out */
+    }
+    return 1;
+}
+
+/* 0 = a ball of radius rad round p is wholly outside the picture (m = world -> clip) */
+static int dcr_in_view(const float (*m)[4], const float p[3], float rad)
+{
+    int a, s;
+    for (a = 0; a < 2; a++)
+        for (s = -1; s <= 1; s += 2) {
+            float n[4], d;
+            int j;
+            for (j = 0; j < 4; j++)
+                n[j] = 1.05f * m[3][j] + (float)s * m[a][j];
+            d = n[0] * p[0] + n[1] * p[1] + n[2] * p[2] + n[3];
+            if (d < -rad * sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]))
+                return 0;
+        }
+    return 1;
+}
+
+/* the frame's world is drawn: every kept piece the game did not draw in it is drawn now */
+static void dc_orphan_replay(void)
+{
+    static float gp[192][4];
+    static uint32_t ver;
+    static unsigned n_re, n_fr;
+    static uint64_t log_ns;
+    Nv2aGpuState base;
+    float spv[4][4];
+    uint64_t now;
+    int i, j, r, ready = 0;
+    if (s_gpu_on <= 0 || !s_dcr || !s_dc_n || !s_dcr_spv_have)
+        return;
+    now = xbox_HostNowNs();
+    n_fr++;
+    for (i = 0; i < s_dcr_hi; i++) {
+        const DcrKey *key = &s_dcrk[i];
+        DcRec *q = &s_dcr[i];
+        Nv2aGpuState st;
+        Nv2aGpuProgram pg;
+        float K[4][4];
+        int ok;
+        if (key->ent < 0)
+            continue;
+        if (!s_dc[key->ent].on || s_dc[key->ent].t0 != q->t0 || q->a.b->hash != key->hash) { dcr_off(i); continue; }
+        if (key->flip == s_gpu.flips)
+            continue;
+        if (key->flip != s_dcr_new[key->ent][key->idx][key->cap]) {    /* a later draw of the same piece (another level of detail) replaced this one */
+            if (s_gpu.flips - key->flip > 600u)
+                dcr_off(i);
+            continue;
+        }
+        if (!ready) {
+            memset(&base, 0, sizeof base);
+            if (!gpu_surface_desc(&base.color))
+                return;
+            base.zeta_va = s_gpu.zeta_offset ? dma_resolve(s_gpu.zeta_offset) : 0;
+            base.zscale = ((s_gpu.format >> 4) & 0xF) == 1 ? 65535.0f : 16777215.0f;
+            base.clip_x = s_gpu.clip_x; base.clip_y = s_gpu.clip_y; base.clip_w = s_gpu.clip_w; base.clip_h = s_gpu.clip_h;
+            memcpy(spv, s_dcr_spv, sizeof spv);
+            if (s_dcr_spv_flip != s_gpu.flips) {    /* no soldier at all in this frame: the last one's matrix, moved by the camera */
+                /* P = spv * inverse(old view) is the projection alone; its x / y scale follows this frame's view width (the scope),
+                 * its centre stays; then spv = P * this frame's view */
+                static const float ident[3][4] = { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } };
+                float v[3][4], P[4][4], m[4][4], tn[2];
+                if (s_dcr_view_have && dcr_view_t(v, tn) && dcr_retarget(spv, (const float (*)[4])s_dcr_view, ident, P)) {
+                    if (tn[0] > 1e-4f && tn[1] > 1e-4f && s_dcr_tan[0] > 1e-4f && s_dcr_tan[1] > 1e-4f) {
+                        float kx = s_dcr_tan[0] / tn[0], ky = s_dcr_tan[1] / tn[1];
+                        P[0][0] *= kx; P[0][1] *= kx;
+                        P[1][0] *= ky; P[1][1] *= ky;
+                    }
+                    if (dcr_retarget((const float (*)[4])P, ident, (const float (*)[4])v, m))
+                        memcpy(spv, m, sizeof spv);
+                }
+            }
+            ready = 1;
+        }
+        {   /* wholly beside, above or below the picture, or behind the eye: nothing of it would show. A limb is well inside 2 m of its middle */
+            const DcLimb *lm = &s_dc[key->ent].lm[key->idx];
+            float R[9], ctr[3];
+            AcquireSRWLockShared(&s_dc_lock);
+            dc_limb_motion(lm, (float)((double)(now - lm->t0) * 1e-9), R, ctr);
+            ReleaseSRWLockShared(&s_dc_lock);
+            if (!dcr_in_view((const float (*)[4])spv, ctr, 2.0f)) {
+                s_dcr_out++;
+                if (((s_gpu.flips + (uint32_t)i) & 7u) == 0)
+                    dcr_textures(q);                /* its pictures stay in the cache for when he looks back */
+                continue;
+            }
+        }
+        if (!dcr_textures(q)) {                     /* the picture it was drawn with is gone from the cache: wait for the corpse */
+            s_dcr_wait++;
+            continue;
+        }
+        AcquireSRWLockExclusive(&s_dc_lock);
+        ok = dc_piece_x(&s_dc[key->ent], key->idx, q->a.b, q->a.dist, q->a.jb0, q->a.jc, (const float (*)[4])q->live, now, gp);
+        ReleaseSRWLockExclusive(&s_dc_lock);
+        if (!ok)
+            continue;
+        for (r = 0; r < 4; r++) {                   /* K = world -> clip of this frame * the piece's object -> world */
+            for (j = 0; j < 4; j++)
+                K[r][j] = spv[r][0] * gp[168][j] + spv[r][1] * gp[169][j] + spv[r][2] * gp[170][j];
+            K[r][3] += spv[r][3];
+        }
+        memcpy(gp[164], K, sizeof K);
+        st = q->st;
+        st.color = base.color; st.zeta_va = base.zeta_va; st.zscale = base.zscale;
+        st.clip_x = base.clip_x; st.clip_y = base.clip_y; st.clip_w = base.clip_w; st.clip_h = base.clip_h;
+        st.prog = &q->rc;
+        st.zpass = 0; st.trace = 0;
+        pg = q->pg;
+        pg.prog = (const uint32_t (*)[4])s_dcp[q->prog].prog;
+        pg.prog_version = 0xE6000000u + (uint32_t)q->prog;
+        pg.consts = (const float (*)[4])gp;
+        pg.const_version = 0xE5000000u + (++ver & 0x00FFFFFFu);
+        pg.vin = q->dv->g.vin;
+        nv2a_gpu_geo(&q->dv->g);
+        nv2a_gpu_draw_program(&st, &pg, q->dv->g.nv, q->gi, q->gi_n);
+        n_re++;
+    }
+    nv2a_gpu_geo(NULL);
+    if (n_re + s_dcr_out && now - log_ns > 2000000000ull) {
+        log_ns = now;
+        fprintf(stderr, "[LIMB] drawn without the corpse: %u piece draws in the last 2 s, %u left out (outside the picture), %u waiting for a texture, %u lost (list full); %d kept"
+                " (frames: at the border %u, at the depth clear %u, none %u)\n",
+                n_re, s_dcr_out, s_dcr_wait, s_dcr_lost, s_dcr_hi, s_dcr_where[0], s_dcr_where[1], s_dcr_where[2]);
+        n_re = n_fr = 0;
+        s_dcr_out = s_dcr_wait = s_dcr_lost = 0;
+        s_dcr_where[0] = s_dcr_where[1] = s_dcr_where[2] = 0;
+    }
+}
+
+/* WHERE THE PIECES ARE REDRAWN (2026-12-18, his video: limbs through walls at the screen's edges, blinking with the scope / a fast turn).
+ * The weapon marker came after the game's depth clear: the pieces of a corpse the game culled were drawn on an empty depth, over every wall.
+ * Now they go where the gibs go: at the border between the solid world draws (20 or more wrote depth) and the first draw that blends without
+ * writing depth (smoke, fire, glass), into the live depth, so walls hide them and smoke covers them. If a frame has no such border, the
+ * depth clear before the weapon draws them, while the world's depth is still in the plane. Once a frame. */
+static void dcr_frame(void)
+{
+    if (s_dcr_wd_flip != s_gpu.flips) {
+        s_dcr_wd_flip = s_gpu.flips;
+        s_dcr_wd_n = 0;
+    }
+}
+
+static void dcr_border(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
+{
+    if (!s_dcr || !s_dc_n || s_gpu_on <= 0)
+        return;
+    dcr_frame();
+    if (g_nv_wpn_pass || pg->weapon || pg->hud_k > 0.0f || !st->zeta_va || !st->rs.color_mask
+        || st->color.width < 600 || st->color.height < 400)
+        return;
+    if (st->rs.depth_write && st->rs.depth_test_enable) {
+        s_dcr_wd_n++;
+        return;
+    }
+    if (st->rs.blend_enable && s_dcr_wd_n >= 20u && s_dcr_in_flip != s_gpu.flips) {
+        s_dcr_in_flip = s_gpu.flips;
+        s_dcr_where[0]++;
+        dc_orphan_replay();                     /* inside the batch flush, before this draw: the draws before it are already sent */
+    }
+}
+
+static void gpu_batch_flush(void);
+static void cpb_border(const Nv2aGpuState *st, const Nv2aGpuProgram *pg);
+static void cpb_at_clear(void);
+static void cpb_co_border(const Nv2aGpuState *st, const Nv2aGpuProgram *pg);
+static void cpb_co_clear(void);
+/* ONLY 20 or more solid draws end the world here. 2026-12-23: "or the second clear of the frame" was tried for views with few draws. The game clears other
+ * things first, so that was the clear after the 7 backdrop draws: the limbs went in before the world, were painted over, and their draws made
+ * nv2a_gpu_clear take that clear for the world's end too (pools, AO, contact shadows, shine on an empty picture). Such views do not occur anyway
+ * ([LIMB] none 0 of 90 000 frames). tools_dbg/order_test.py checks it. */
+static void dcr_at_clear(void)
+{
+    if (!s_dcr || !s_dc_n || g_nv_wpn_pass)
+        return;
+    dcr_frame();
+    if (s_dcr_wd_n < 20u || s_dcr_in_flip == s_gpu.flips)
+        return;
+    gpu_batch_flush();
+    s_dcr_in_flip = s_gpu.flips;
+    s_dcr_where[1]++;
+    dc_orphan_replay();
+}
+
+/* the head's cut face for the piece: the neck stump turned over (its dome hangs under the head), riding a head bone */
+static void dc_head_cap(DcBat *b, const Nv2aGpuProgram *pg)
+{
+    uint32_t nuse = pg->nused, i;
+    int k, hb = -1;
+    float z0 = b->cen[2] - 0.01f, *cv;
+    uint32_t *ci;
+    if (!b->cv || b->ncv <= 0 || b->nci < 3 || b->cap_nuse != (int)nuse || b->lcv[4][1])
+        return;
+    for (k = 0; k < DC_NB; k++)
+        if (b->head & (1ull << k)) { hb = k; break; }
+    if (hb < 0)
+        return;
+    cv = (float *)malloc((size_t)b->ncv * nuse * 16u);
+    ci = (uint32_t *)malloc((size_t)b->nci * sizeof(uint32_t));
+    if (!cv || !ci) { free(cv); free(ci); return; }
+    memcpy(cv, b->cv, (size_t)b->ncv * nuse * 16u);
+    memcpy(ci, b->ci, (size_t)b->nci * sizeof(uint32_t));
+    for (i = 0; i < (uint32_t)b->ncv; i++) {
+        float *q = cv + (size_t)i * nuse * 4;
+        q[pg->slot[0] * 4 + 2] = 2.0f * z0 - q[pg->slot[0] * 4 + 2];
+        q[pg->slot[3] * 4 + 2] = -q[pg->slot[3] * 4 + 2];
+        q[pg->slot[4] * 4] = b->bonev[hb];
+    }
+    for (i = 0; i + 2 < (uint32_t)b->nci; i += 3) {
+        uint32_t t = ci[i + 1]; ci[i + 1] = ci[i + 2]; ci[i + 2] = t;
+    }
+    b->lcv[4][1] = cv; b->lci[4][1] = ci;
+    b->lncv[4][1] = b->ncv; b->lnci[4][1] = b->nci;
+    b->lcap_nuse = (int)nuse; b->lrad[4][1] = b->rad;
+}
+
+/* the head bones of one batch, from the bind pose: bones whose vertices (at least 4) have a mean height of 1.5 m or more. A batch with
+ * fewer than 6 bones (a weapon, a prop) or with more than 4 such bones has no head. */
+static DcBat *dc_bat(const Nv2aGpuProgram *pg, uint32_t vin_n, const uint32_t *gi, uint32_t gi_n)
+{
+    uint64_t hash = gh_hash(pg, vin_n, gi_n);
+    uint32_t v, nuse = pg->nused;
+    int i;
+    DcBat *b;
+    float zs[DC_NB];
+    int zn[DC_NB], k, nb = 0, nh = 0;
+    uint64_t mk = 0;
+    for (i = 0; i < s_dcb_n; i++)
+        if (s_dcb_h[i] == hash)
+            return &s_dcb[i];
+    if (s_dcb_n >= DC_BATCHES) {
+        static int told;
+        if (!told++)
+            fprintf(stderr, "[LIMB] the list of soldier batches is full (%d): cuts on new ones do not show\n", DC_BATCHES);
+        return NULL;
+    }
+    for (k = 0; k < DC_NB; k++) { zs[k] = 0.0f; zn[k] = 0; }
+    for (v = 0; v < vin_n; v++) {
+        const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+        const float *bw = pg->vin[(size_t)v * nuse + pg->slot[4]];
+        int row = (int)(bw[0] + 96.5f);
+        if (row < 0 || row > 4 * DC_NB - 4)
+            continue;
+        zs[row >> 2] += p[2];
+        zn[row >> 2]++;
+    }
+    for (k = 0; k < DC_NB; k++) {
+        if (zn[k] > 0)
+            nb++;
+        if (zn[k] >= 4 && zs[k] / (float)zn[k] >= 1.5f) {
+            mk |= 1ull << k;
+            nh++;
+        }
+    }
+    if (nb < 6 || nh > 12)
+        mk = 0;
+    if (!mk && nb >= 1 && nb < 6) {          /* the high-detail model draws the head, the face and the helmet as small batches of their own: a small batch that sits wholly at head height IS head */
+        float zt = 0.0f;
+        int nt = 0;
+        for (k = 0; k < DC_NB; k++) { zt += zs[k]; nt += zn[k]; }
+        if (nt >= 8 && zt / (float)nt >= 1.5f)
+            for (k = 0; k < DC_NB; k++)
+                if (zn[k] > 0) mk |= 1ull << k;
+    }
+    s_dcb_h[s_dcb_n] = hash;
+    b = &s_dcb[s_dcb_n++];
+    memset(b, 0, sizeof *b);
+    b->hash = hash;
+    b->head = mk;
+    for (k = 0; k < DC_NB && 4 * k + 3 < DC_CAMROW; k++)
+        if (zn[k] > 0)
+            b->used |= 1ull << k;
+    b->nbones = nb;
+    b->neckonly = (!mk && nb >= 6) ? 1 : 0;
+    if (s_dc_logon > 0)
+        fprintf(stderr, "[DECAP] batch %016llX: %d bones, head bones mask %llX (bind pose)\n", (unsigned long long)hash, nb, (unsigned long long)mk);
+    (void)gi; (void)gi_n;
+    if (mk ? nb >= 6 : b->neckonly)
+        dc_neck(b, pg, vin_n);
+    dc_limb_classify(b, pg, vin_n);
+    if (mk && b->neck)
+        dc_head_cap(b, pg);
+    return b;
+}
+
+/* LIMBS research (RECOMP_DECAP_LOG=1): every soldier-like batch once - how many vertices, which bones, and where each bone's vertices sit in the
+ * bind pose (mean, box), so the arms and legs can be told apart and the elbow / knee found. Printed as [LIMB] lines. */
+static uint64_t s_ld_seen[256];
+static int s_ld_n;
+static void dc_limb_diag(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint32_t vin_n, uint32_t gi_n)
+{
+    uint64_t hash = gh_hash(pg, vin_n, gi_n);
+    uint32_t v, nuse = pg->nused;
+    int i, k;
+    struct { int n; float s[3], lo[3], hi[3]; } b[DC_NB];
+    int bad = 0, badlo = 100000, badhi = -100000;
+    float bad_raw[3] = { 0.0f, 0.0f, 0.0f };
+    if (!vin_n || !nuse)
+        return;
+    for (i = 0; i < s_ld_n; i++)
+        if (s_ld_seen[i] == hash)
+            return;
+    if (s_ld_n >= 256)
+        return;
+    s_ld_seen[s_ld_n++] = hash;
+    memset(b, 0, sizeof b);
+    for (k = 0; k < DC_NB; k++)
+        for (i = 0; i < 3; i++) { b[k].lo[i] = 1e9f; b[k].hi[i] = -1e9f; }
+    for (v = 0; v < vin_n; v++) {
+        const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+        const float *bw = pg->vin[(size_t)v * nuse + pg->slot[4]];
+        int row = (int)(bw[0] + 96.5f);
+        if (row < 0 || row > 4 * DC_NB - 1) {
+            if (bad < 3) { bad_raw[bad] = bw[0]; }
+            bad++;
+            if (row < badlo) badlo = row;
+            if (row > badhi) badhi = row;
+            continue;
+        }
+        k = row >> 2;
+        b[k].n++;
+        for (i = 0; i < 3; i++) {
+            b[k].s[i] += p[i];
+            if (p[i] < b[k].lo[i]) b[k].lo[i] = p[i];
+            if (p[i] > b[k].hi[i]) b[k].hi[i] = p[i];
+        }
+    }
+    fprintf(stderr, "[LIMB] batch %016llX: %u vertices, %u indices, tex slot %u\n", (unsigned long long)hash, vin_n, gi_n, (unsigned)st->tex[0].slot);
+    if (bad)
+        fprintf(stderr, "[LIMB]   %d vertices outside the palette (rows %d..%d), raw bone values %.2f %.2f %.2f\n", bad, badlo, badhi, (double)bad_raw[0], (double)bad_raw[1], (double)bad_raw[2]);
+    for (k = 0; k < DC_NB; k++)
+        if (b[k].n)
+            fprintf(stderr, "[LIMB]   bone %2d: %4d vertices, mean %6.3f %6.3f %6.3f, x %6.3f..%6.3f, y %6.3f..%6.3f, z %6.3f..%6.3f\n", k, b[k].n,
+                    (double)(b[k].s[0] / b[k].n), (double)(b[k].s[1] / b[k].n), (double)(b[k].s[2] / b[k].n), (double)b[k].lo[0], (double)b[k].hi[0],
+                    (double)b[k].lo[1], (double)b[k].hi[1], (double)b[k].lo[2], (double)b[k].hi[2]);
+}
+
+/* a jet direction: the stump's axis `up` tilted by `spread` towards the angle `a` round it */
+static void dc_fan(const float up[3], float a, float spread, float out[3])
+{
+    float r[3] = {1.0f, 0.0f, 0.0f}, p1[3], p2[3], l;
+    if (fabsf(up[0]) > 0.8f) { r[0] = 0.0f; r[1] = 1.0f; }
+    p1[0] = up[1] * r[2] - up[2] * r[1]; p1[1] = up[2] * r[0] - up[0] * r[2]; p1[2] = up[0] * r[1] - up[1] * r[0];
+    l = sqrtf(p1[0] * p1[0] + p1[1] * p1[1] + p1[2] * p1[2]);
+    if (l < 1e-4f) l = 1.0f;
+    p1[0] /= l; p1[1] /= l; p1[2] /= l;
+    p2[0] = up[1] * p1[2] - up[2] * p1[1]; p2[1] = up[2] * p1[0] - up[0] * p1[2]; p2[2] = up[0] * p1[1] - up[1] * p1[0];
+    {
+        float ca = cosf(a) * spread, sa = sinf(a) * spread;
+        int k;
+        for (k = 0; k < 3; k++)
+            out[k] = up[k] * 0.9f + p1[k] * ca + p2[k] * sa;
+    }
+}
+
+/* RECOMP_DECAP_LOG=1: draws near a dismembered soldier that are NOT the soldier program (other vertex programs: a leg that is drawn another way?) */
+static void dc_other_diag(const Nv2aGpuProgram *pg, uint32_t vin_n)
+{
+    const float (*c)[4] = pg->consts;
+    static struct { uint32_t nins, used; } seen[32];
+    static int ns, on = -1;
+    float A[16];
+    int k, i;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_DECAP_LOG");
+        on = e && e[0] == '1';
+    }
+    if (on <= 0 || !c || !vin_n || ns >= 32)
+        return;
+    for (k = 0; k < 16; k++)
+        A[k] = c[168 + (k >> 2)][k & 3];
+    if (A[12] != 0.0f || A[13] != 0.0f || A[14] != 0.0f || A[15] != 1.0f)
+        return;
+    {
+        float l1 = A[0] * A[0] + A[1] * A[1] + A[2] * A[2];
+        if (l1 < 0.96f || l1 > 1.04f)
+            return;
+    }
+    for (i = 0; i < ns; i++)
+        if (seen[i].nins == pg->nins && seen[i].used == s_u_used)
+            return;
+    AcquireSRWLockShared(&s_dc_lock);
+    for (i = 0; i < DC_MAX; i++)
+        if (s_dc[i].on) {
+            float dx = A[3] - s_dc[i].pos[0], dy = A[7] - s_dc[i].pos[1];
+            if (sqrtf(dx * dx + dy * dy) < 0.6f && fabsf(A[11] - s_dc[i].pos[2]) < 1.0f) {
+                seen[ns].nins = pg->nins; seen[ns].used = s_u_used; ns++;
+                fprintf(stderr, "[DECAP-OTHER] a draw at the soldier's place with another vertex program: %u instructions, inputs %04X, %u vertices, nused %u, det %.2f\n", pg->nins, s_u_used, vin_n, pg->nused,
+                        (double)(A[0] * (A[5] * A[10] - A[6] * A[9]) - A[1] * (A[4] * A[10] - A[6] * A[8]) + A[2] * (A[4] * A[9] - A[5] * A[8])));
+                break;
+            }
+        }
+    ReleaseSRWLockShared(&s_dc_lock);
+}
+
+/* POOL ANCHOR (blood pools, 2026-12-10). A soldier who dies does not fall where he stood: the death animation walks his draw matrix away from his
+ * root (up to ~1.8 m) and the physics push him further. The game thread registers the dead soldier (id, his root); every body draw whose matrix is near
+ * the last matched one (continuity, so living men beside him do not steal it) is skinned on the CPU for the centre of his torso (the same bone-row
+ * maths as body_probe: M = c[row..row+2], o = M * bind, world = A * o). The game thread asks for that centre and for how long it has been
+ * still: the pool opens under the body where it came to rest. */
+#define PA_MAX 8
+typedef struct {
+    int on, have;
+    uint32_t id;
+    float trk[3], ctr[3], ref[3], aref[3];
+    uint64_t t0, trk_ns, move_ns, amove_ns;
+} PaEnt;
+static PaEnt s_pa[PA_MAX];
+static SRWLOCK s_pa_lock = SRWLOCK_INIT;
+static volatile LONG s_pa_n;
+
+static void pa_count(void)
+{
+    int i;
+    LONG n = 0;
+    for (i = 0; i < PA_MAX; i++)
+        n += s_pa[i].on;
+    s_pa_n = n;
+}
+
+void nv2a_pool_anchor_add(uint32_t id, float x, float y, float z)
+{
+    int i, slot = -1;
+    uint64_t now = xbox_HostNowNs(), old = ~0ull;
+    AcquireSRWLockExclusive(&s_pa_lock);
+    for (i = 0; i < PA_MAX; i++)
+        if (s_pa[i].on && s_pa[i].id == id) { slot = i; break; }
+    if (slot < 0)
+        for (i = 0; i < PA_MAX; i++)
+            if (!s_pa[i].on) { slot = i; break; }
+    if (slot < 0)
+        for (i = 0; i < PA_MAX; i++)
+            if (s_pa[i].t0 < old) { old = s_pa[i].t0; slot = i; }
+    memset(&s_pa[slot], 0, sizeof s_pa[slot]);
+    s_pa[slot].on = 1;
+    s_pa[slot].id = id;
+    s_pa[slot].trk[0] = s_pa[slot].aref[0] = x; s_pa[slot].trk[1] = s_pa[slot].aref[1] = y; s_pa[slot].trk[2] = s_pa[slot].aref[2] = z;
+    s_pa[slot].t0 = s_pa[slot].move_ns = s_pa[slot].amove_ns = now;
+    pa_count();
+    ReleaseSRWLockExclusive(&s_pa_lock);
+}
+
+void nv2a_pool_anchor_drop(uint32_t id)
+{
+    int i;
+    AcquireSRWLockExclusive(&s_pa_lock);
+    for (i = 0; i < PA_MAX; i++)
+        if (s_pa[i].on && s_pa[i].id == id)
+            s_pa[i].on = 0;
+    pa_count();
+    ReleaseSRWLockExclusive(&s_pa_lock);
+}
+
+void nv2a_pool_anchor_clear(void)
+{
+    AcquireSRWLockExclusive(&s_pa_lock);
+    memset(s_pa, 0, sizeof s_pa);
+    s_pa_n = 0;
+    ReleaseSRWLockExclusive(&s_pa_lock);
+}
+
+/* 0 = no such anchor. ctr = the torso centre (valid when *have), feet = the last matched draw's matrix translation (or the registered root),
+ * age = seconds since the registration, still = seconds the body has not moved (3 cm), seen = seconds since a draw matched (-1: never) */
+int nv2a_pool_anchor_get(uint32_t id, float ctr[3], int *have, float feet[3], float *age, float *still, float *seen)
+{
+    int i, r = 0;
+    uint64_t now = xbox_HostNowNs();
+    AcquireSRWLockShared(&s_pa_lock);
+    for (i = 0; i < PA_MAX; i++)
+        if (s_pa[i].on && s_pa[i].id == id) {
+            const PaEnt *e = &s_pa[i];
+            uint64_t m = e->move_ns > e->amove_ns ? e->move_ns : e->amove_ns;
+            memcpy(ctr, e->ctr, sizeof e->ctr);
+            memcpy(feet, e->trk, sizeof e->trk);
+            *have = e->have;
+            *age = (float)((double)(now - e->t0) * 1e-9);
+            *still = (float)((double)(now - m) * 1e-9);
+            *seen = e->trk_ns ? (float)((double)(now - e->trk_ns) * 1e-9) : -1.0f;
+            r = 1;
+            break;
+        }
+    ReleaseSRWLockShared(&s_pa_lock);
+    return r;
+}
+
+static void pa_hook(const Nv2aGpuProgram *pg, uint32_t vin_n)
+{
+    const float (*c)[4] = pg->consts;
+    float A[12], l1, bd = 99.0f, sum[3] = { 0.0f, 0.0f, 0.0f };
+    uint32_t v, nuse = pg->nused, cnt = 0;
+    int i, k, ent = -1;
+    uint64_t now;
+    if (!s_pa_n || pg->nins != 34 || s_u_used != 0x1Fu || !c || !vin_n || !nuse || nuse > 16 || !pg->vin)
+        return;
+    if (c[171][0] != 0.0f || c[171][1] != 0.0f || c[171][2] != 0.0f || c[171][3] != 1.0f)
+        return;
+    for (k = 0; k < 12; k++)
+        A[k] = c[168 + (k >> 2)][k & 3];
+    l1 = A[0] * A[0] + A[1] * A[1] + A[2] * A[2];
+    if (l1 < 0.96f || l1 > 1.04f)
+        return;
+    now = xbox_HostNowNs();
+    AcquireSRWLockExclusive(&s_pa_lock);
+    for (i = 0; i < PA_MAX; i++)
+        if (s_pa[i].on) {
+            PaEnt *e = &s_pa[i];
+            float dx = A[3] - e->trk[0], dy = A[7] - e->trk[1], d = sqrtf(dx * dx + dy * dy);
+            float gate = !e->trk_ns ? 0.9f : (now - e->trk_ns < 1500000000ull ? 0.5f : 1.2f);
+            if (d < gate && d < bd && fabsf(A[11] - e->trk[2]) < 1.2f) { bd = d; ent = i; }
+        }
+    if (ent >= 0) {
+        PaEnt *e = &s_pa[ent];
+        float dx, dy;
+        e->trk[0] = A[3]; e->trk[1] = A[7]; e->trk[2] = A[11];
+        e->trk_ns = now;
+        dx = A[3] - e->aref[0]; dy = A[7] - e->aref[1];
+        if (dx * dx + dy * dy > 0.03f * 0.03f || fabsf(A[11] - e->aref[2]) > 0.05f) {
+            e->aref[0] = A[3]; e->aref[1] = A[7]; e->aref[2] = A[11];
+            e->amove_ns = now;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_pa_lock);
+    if (ent < 0)
+        return;
+    for (v = 0; v < vin_n; v += 2) {                            /* the torso: bind pose height 0.8 .. 1.4 m, within 0.4 m of the spine */
+        const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+        const float *bi = pg->vin[(size_t)v * nuse + pg->slot[4]];
+        const float *m;
+        float o[3];
+        int row = (int)(bi[0] + 96.5f);
+        if (row < 0 || row > 53 || p[2] < 0.8f || p[2] > 1.4f || fabsf(p[0]) > 0.4f)
+            continue;
+        m = &c[0][0] + row * 4;
+        for (k = 0; k < 3; k++)
+            o[k] = m[k * 4] * p[0] + m[k * 4 + 1] * p[1] + m[k * 4 + 2] * p[2] + m[k * 4 + 3];
+        for (k = 0; k < 3; k++)
+            sum[k] += A[k * 4] * o[0] + A[k * 4 + 1] * o[1] + A[k * 4 + 2] * o[2] + A[k * 4 + 3];
+        cnt++;
+    }
+    if (cnt < 6)
+        return;
+    AcquireSRWLockExclusive(&s_pa_lock);
+    if (s_pa[ent].on) {
+        PaEnt *e = &s_pa[ent];
+        float n[3], dx, dy, dz;
+        for (k = 0; k < 3; k++)
+            n[k] = sum[k] / (float)cnt;
+        if (!e->have) {
+            memcpy(e->ctr, n, sizeof n);
+            memcpy(e->ref, n, sizeof n);
+            e->have = 1;
+        } else {
+            for (k = 0; k < 3; k++)
+                e->ctr[k] += (n[k] - e->ctr[k]) * 0.5f;
+        }
+        dx = e->ctr[0] - e->ref[0]; dy = e->ctr[1] - e->ref[1]; dz = e->ctr[2] - e->ref[2];
+        if (dx * dx + dy * dy + dz * dz > 0.03f * 0.03f) {
+            memcpy(e->ref, e->ctr, sizeof e->ctr);
+            e->move_ns = now;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_pa_lock);
+}
+
+/* SPIKE FILTER. The highest-detail soldier model, once a body lies dead, has bones whose matrices the game no longer drives: their vertices fly
+ * off and draw long needles ("spikes"). A body's edges are all well under half a metre, so every soldier triangle with an edge longer than
+ * 0.55 m (posed here as the vertex program does it, one bone's 3 rows per vertex) or with a non-finite corner is dropped from this draw's index
+ * list. RECOMP_SPIKE_FILTER=0 turns it off. Log: [SPIKE] */
+static uint32_t *s_spk_gi;
+static uint32_t s_spk_gcap;
+static float *s_spk_p;
+static uint32_t s_spk_pcap;
+static void spike_filter(const Nv2aGpuProgram *pg, uint32_t vin_n, const uint32_t **gip, uint32_t *gi_np)
+{
+    static int on = -1;
+    static unsigned logn;
+    const float (*c)[4] = pg->consts;
+    uint32_t nuse = pg->nused, v, t, gi_n = *gi_np, n = 0, dropped = 0;
+    const uint32_t *gi = *gip;
+    __m128 bone[DC_NB][4], lim = _mm_set1_ps(0.55f * 0.55f);
+    uint64_t have = 0;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_SPIKE_FILTER");
+        on = !(e && e[0] == '0');
+    }
+    if (!on || pg->nins != 34 || s_u_used != 0x1Fu || !c || !vin_n || !nuse || !pg->vin || !gi || gi_n < 3u)
+        return;
+    if (s_spk_pcap < vin_n) {
+        float *np = (float *)realloc(s_spk_p, (size_t)vin_n * 4 * sizeof(float));
+        if (!np) return;
+        s_spk_p = np; s_spk_pcap = vin_n;
+    }
+    for (v = 0; v < vin_n; v++) {
+        const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+        const float *bw = pg->vin[(size_t)v * nuse + pg->slot[4]];
+        int row = (int)(bw[0] + 96.5f);
+        float *o = s_spk_p + (size_t)v * 4;
+        if (row < 0 || row > 4 * DC_NB - 4)
+            o[0] = o[1] = o[2] = 1e30f, o[3] = 0.0f;                      /* not a bone of the palette: left alone (no filter on it) */
+        else {
+            /* dc_mat_apply, three rows at once: the same products added in the same order, so the same bits */
+            int k = row >> 2;
+            __m128 *m = bone[k], q;
+            if (!(have & (1ull << k))) {
+                m[0] = _mm_loadu_ps(c[4 * k]);
+                m[1] = _mm_loadu_ps(c[4 * k + 1]);
+                m[2] = _mm_loadu_ps(c[4 * k + 2]);
+                m[3] = _mm_setzero_ps();
+                _MM_TRANSPOSE4_PS(m[0], m[1], m[2], m[3]);
+                have |= 1ull << k;
+            }
+            q = _mm_add_ps(_mm_mul_ps(m[0], _mm_set1_ps(p[0])), _mm_mul_ps(m[1], _mm_set1_ps(p[1])));
+            q = _mm_add_ps(q, _mm_mul_ps(m[2], _mm_set1_ps(p[2])));
+            _mm_storeu_ps(o, _mm_add_ps(q, m[3]));
+        }
+    }
+    if (s_spk_gcap < gi_n) {
+        uint32_t *ng = (uint32_t *)realloc(s_spk_gi, (size_t)gi_n * sizeof(uint32_t));
+        if (!ng) return;
+        s_spk_gi = ng; s_spk_gcap = gi_n;
+    }
+    for (t = 0; t + 2 < gi_n; t += 3) {
+        uint32_t a = gi[t], b = gi[t + 1], d = gi[t + 2];
+        int bad = 0;
+        if (a < vin_n && b < vin_n && d < vin_n) {
+            const float *pa = s_spk_p + (size_t)a * 4, *pb = s_spk_p + (size_t)b * 4, *pd = s_spk_p + (size_t)d * 4;
+            /* every edge at or under 0.55 m (a NaN is not): nothing to look at, which is nearly every triangle */
+            __m128 va = _mm_loadu_ps(pa), vb = _mm_loadu_ps(pb), vd = _mm_loadu_ps(pd), e, z4 = _mm_setzero_ps();
+            __m128 x = _mm_sub_ps(va, vb), y = _mm_sub_ps(vb, vd), w = _mm_sub_ps(vd, va);
+            x = _mm_mul_ps(x, x); y = _mm_mul_ps(y, y); w = _mm_mul_ps(w, w);
+            _MM_TRANSPOSE4_PS(x, y, w, z4);
+            e = _mm_add_ps(_mm_add_ps(x, y), w);
+            if (_mm_movemask_ps(_mm_cmple_ps(e, lim)) == 15) {
+                if (dropped) { s_spk_gi[n] = a; s_spk_gi[n + 1] = b; s_spk_gi[n + 2] = d; }
+                n += 3;
+                continue;
+            }
+            if (pa[0] < 1e29f && pb[0] < 1e29f && pd[0] < 1e29f) {
+                float e0 = (pa[0] - pb[0]) * (pa[0] - pb[0]) + (pa[1] - pb[1]) * (pa[1] - pb[1]) + (pa[2] - pb[2]) * (pa[2] - pb[2]);
+                float e1 = (pb[0] - pd[0]) * (pb[0] - pd[0]) + (pb[1] - pd[1]) * (pb[1] - pd[1]) + (pb[2] - pd[2]) * (pb[2] - pd[2]);
+                float e2 = (pd[0] - pa[0]) * (pd[0] - pa[0]) + (pd[1] - pa[1]) * (pd[1] - pa[1]) + (pd[2] - pa[2]) * (pd[2] - pa[2]);
+                float m = e0 > e1 ? e0 : e1;
+                if (e2 > m) m = e2;
+                /* a needle is an edge both long AND stretched to over twice its bind length. This program also draws tanks and guns: their
+                 * long rigid edges keep their length and stay. */
+                if (!(m == m))
+                    bad = 1;
+                else if (m > 0.55f * 0.55f) {
+                    const float *qa = pg->vin[(size_t)a * nuse + pg->slot[0]], *qb = pg->vin[(size_t)b * nuse + pg->slot[0]],
+                                *qd = pg->vin[(size_t)d * nuse + pg->slot[0]];
+                    const float *P[3] = { pa, pb, pd }, *Q[3] = { qa, qb, qd };
+                    int k, j;
+                    for (k = 0; k < 3 && !bad; k++) {
+                        int k2 = (k + 1) % 3;
+                        float lp = 0.0f, lq = 0.0f;
+                        for (j = 0; j < 3; j++) {
+                            lp += (P[k][j] - P[k2][j]) * (P[k][j] - P[k2][j]);
+                            lq += (Q[k][j] - Q[k2][j]) * (Q[k][j] - Q[k2][j]);
+                        }
+                        if (lp > 0.55f * 0.55f && lp > 4.0f * lq)
+                            bad = 1;
+                    }
+                }
+            }
+        }
+        if (bad) {
+            if (!dropped++)                                  /* the first one: the list so far was the draw's own */
+                memcpy(s_spk_gi, gi, (size_t)n * sizeof(uint32_t));
+            continue;
+        }
+        if (dropped) { s_spk_gi[n] = a; s_spk_gi[n + 1] = b; s_spk_gi[n + 2] = d; }
+        n += 3;
+    }
+    if (!dropped)
+        return;
+    if (logn < 20u && (logn++ % 4u) == 0u)
+        fprintf(stderr, "[SPIKE] dropped %u of %u triangles (batch of %u vertices)\n", dropped, gi_n / 3u, vin_n);
+    *gip = s_spk_gi;
+    *gi_np = n;
+}
+
+/* an edited soldier draw: the body's own vertex and index lists with the cut limbs taken off, and each severed piece's triangles */
+static float *s_dc_bvin;
+static size_t s_dc_bvin_cap;
+static uint32_t *s_dc_bgi, *s_dc_pgi[5];
+static uint32_t s_dc_bgi_cap, s_dc_pgi_cap[5], s_dc_pgn[5];
+static const float (*s_dc_ovin)[4];             /* the draw's untouched vertices (what the pieces are drawn from) */
+static const uint32_t *s_dc_ogi;
+static uint32_t s_dc_ogn;
+static uint8_t *s_dc_mark;                      /* per vertex: bit li = beyond limb li's cut */
+static uint32_t s_dc_mark_cap;
+
+static int dc_grow_u32(uint32_t **p, uint32_t *cap, uint32_t n)
+{
+    uint32_t *q;
+    if (*cap >= n)
+        return 1;
+    q = (uint32_t *)realloc(*p, (size_t)n * sizeof(uint32_t));
+    if (!q)
+        return 0;
+    *p = q; *cap = n;
+    return 1;
+}
+
+/* cuts the limbs in `cut` (bit li) off this draw. Body: a triangle wholly beyond a cut goes; a triangle across it is kept with its far vertices
+ * flattened onto the cut (a round stump of the limb's width) and bound to the body-side bone, so nothing stretches. Also marks, per limb, which
+ * vertices are beyond (s_dc_mark) for the pieces. */
+static void dc_cut_body(Nv2aGpuProgram *pg, uint32_t vin_n, const uint32_t **gip, uint32_t *gi_np, const DcBat *b, unsigned cut)
+{
+    uint32_t nuse = pg->nused, gi_n = *gi_np, v, t, n = 0;
+    const uint32_t *gi = *gip;
+    size_t need = (size_t)vin_n * nuse * 4;
+    int li, j, any = 0;
+    if (s_dc_mark_cap < vin_n) {
+        uint8_t *q = (uint8_t *)realloc(s_dc_mark, vin_n);
+        if (!q) return;
+        s_dc_mark = q; s_dc_mark_cap = vin_n;
+    }
+    for (v = 0; v < vin_n; v++) {
+        const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+        int row = (int)(pg->vin[(size_t)v * nuse + pg->slot[4]][0] + 96.5f);
+        uint8_t m = 0;
+        for (li = 0; li < 4; li++) {
+            if (!(cut & (1u << li)))
+                continue;
+            float ax = (p[0] - b->jc[li][0]) * DC_AXB[li][0] + (p[1] - b->jc[li][1]) * DC_AXB[li][1] + (p[2] - b->jc[li][2]) * DC_AXB[li][2];
+            if (dc_beyond(p, li, b->jc[li]) || (ax > -0.03f && row >= 0 && row < 4 * DC_NB && (b->dist[li] & (1ull << (row >> 2))) && ((li & 1) ? p[0] > 0.0f : p[0] < 0.0f)))
+                m |= (uint8_t)(1u << li);
+        }
+        s_dc_mark[v] = m;
+        any |= m;
+    }
+    if (!any)
+        return;
+    if (s_dc_bvin_cap < need) {
+        float *q = (float *)realloc(s_dc_bvin, need * sizeof(float));
+        if (!q) return;
+        s_dc_bvin = q; s_dc_bvin_cap = need;
+    }
+    if (!dc_grow_u32(&s_dc_bgi, &s_dc_bgi_cap, gi_n))
+        return;
+    memcpy(s_dc_bvin, pg->vin, need * sizeof(float));
+    for (v = 0; v < vin_n; v++) {
+        float *q = s_dc_bvin + (size_t)v * nuse * 4, *p = q + pg->slot[0] * 4, d[3], ax, pl, rmax;
+        if (!s_dc_mark[v])
+            continue;
+        for (li = 0; li < 4 && !(s_dc_mark[v] & (1u << li)); li++) ;
+        for (j = 0; j < 3; j++) d[j] = p[j] - b->jc[li][j];
+        ax = d[0] * DC_AXB[li][0] + d[1] * DC_AXB[li][1] + d[2] * DC_AXB[li][2];
+        if (ax > 0.0f)
+            for (j = 0; j < 3; j++) d[j] -= ax * DC_AXB[li][j];
+        rmax = li < 2 ? 0.055f : 0.080f;
+        pl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (pl > rmax)
+            for (j = 0; j < 3; j++) d[j] *= rmax / pl;
+        for (j = 0; j < 3; j++) p[j] = b->jc[li][j] + d[j];
+        if (b->prox[li] >= 0)
+            q[pg->slot[4] * 4] = b->bonev[b->prox[li]];
+    }
+    for (t = 0; t + 2 < gi_n; t += 3) {
+        uint32_t a = gi[t], c1 = gi[t + 1], d1 = gi[t + 2];
+        uint8_t all, some;
+        if (a >= vin_n || c1 >= vin_n || d1 >= vin_n)
+            continue;
+        all = s_dc_mark[a] & s_dc_mark[c1] & s_dc_mark[d1];
+        some = s_dc_mark[a] | s_dc_mark[c1] | s_dc_mark[d1];
+        if (all)
+            continue;
+        if (some) {                             /* across the cut: without a body-side bone in this batch there is nothing to bind to */
+            for (li = 0; li < 4 && !(some & (1u << li)); li++) ;
+            if (b->prox[li] < 0)
+                continue;
+        }
+        s_dc_bgi[n++] = a; s_dc_bgi[n++] = c1; s_dc_bgi[n++] = d1;
+    }
+    {
+        static uint64_t seenk[128];
+        static int nseen;
+        uint64_t key = b->hash * 31u + cut;
+        int i;
+        for (i = 0; i < nseen && seenk[i] != key; i++) ;
+        if (i == nseen && nseen < 128) {
+            seenk[nseen++] = key;
+            for (li = 0; li < 4; li++) {
+                uint32_t nv = 0, whole = 0, across = 0;
+                uint64_t bones = 0;
+                if (!(cut & (1u << li)))
+                    continue;
+                for (v = 0; v < vin_n; v++)
+                    if (s_dc_mark[v] & (1u << li)) {
+                        int row = (int)(pg->vin[(size_t)v * nuse + pg->slot[4]][0] + 96.5f);
+                        nv++;
+                        if (row >= 0 && row < 4 * DC_NB)
+                            bones |= 1ull << (row >> 2);
+                    }
+                for (t = 0; t + 2 < gi_n; t += 3) {
+                    uint32_t a = gi[t], c1 = gi[t + 1], d1 = gi[t + 2], m3;
+                    if (a >= vin_n || c1 >= vin_n || d1 >= vin_n)
+                        continue;
+                    m3 = ((s_dc_mark[a] >> li) & 1u) + ((s_dc_mark[c1] >> li) & 1u) + ((s_dc_mark[d1] >> li) & 1u);
+                    whole += m3 == 3u;
+                    across += m3 == 1u || m3 == 2u;
+                }
+                fprintf(stderr, "[CUT] batch %016llX (%u v) limb %d: %u vertices beyond, bones %llX, %u triangles to the piece, %u across (%s)\n",
+                        (unsigned long long)b->hash, vin_n, li, nv, (unsigned long long)bones, whole, across, b->prox[li] >= 0 ? "stump" : "dropped");
+            }
+        }
+    }
+    pg->vin = (const float (*)[4])s_dc_bvin;
+    *gip = s_dc_bgi;
+    *gi_np = n;
+}
+
+/* the triangles of limb li's piece (all three vertices beyond its cut) into slot s; returns the index count */
+static uint32_t dc_piece_tris(int s, int li, uint32_t vin_n)
+{
+    uint32_t t, n = 0, a, c1, d1;
+    if (!dc_grow_u32(&s_dc_pgi[s], &s_dc_pgi_cap[s], s_dc_ogn ? s_dc_ogn : 1u))
+        return 0;
+    for (t = 0; t + 2 < s_dc_ogn; t += 3) {
+        a = s_dc_ogi[t]; c1 = s_dc_ogi[t + 1]; d1 = s_dc_ogi[t + 2];
+        if (a < vin_n && c1 < vin_n && d1 < vin_n && (s_dc_mark[a] & s_dc_mark[c1] & s_dc_mark[d1] & (1u << li))) {
+            s_dc_pgi[s][n++] = a; s_dc_pgi[s][n++] = c1; s_dc_pgi[s][n++] = d1;
+        }
+    }
+    s_dc_pgn[s] = n;
+    return n;
+}
+
+/* the gun in a soldier's hands (dc_human_batch turns it down on purpose) */
+static int dc_gun_batch(const Nv2aGpuProgram *pg, uint32_t vin_n)
+{
+    uint32_t v, nuse = pg->nused;
+    for (v = 0; v < vin_n; v++) {
+        const float *p = pg->vin[(size_t)v * nuse + pg->slot[0]];
+        if (!(fabsf(p[0]) < 0.07f && fabsf(p[1]) <= 0.85f && p[2] >= -0.40f && p[2] < 0.6f))
+            return 0;
+    }
+    return 1;
+}
+
+/* is this draw a soldier that was blown apart? (see nv2a_gib_set) */
+static int gib_hidden_draw(const Nv2aGpuProgram *pg, uint32_t vin_n)
+{
+    const float (*c)[4] = pg->consts;
+    float A[12], l1, bd = 1e9f;
+    int i, k, hit = -1, exact = 0;
+    uint64_t now;
+    if (pg->nins != 34 || s_u_used != 0x1Fu || !c || !vin_n || !pg->nused || !pg->vin || pg->weapon)
+        return 0;
+    for (k = 0; k < 12; k++)
+        A[k] = c[168 + (k >> 2)][k & 3];
+    l1 = A[0] * A[0] + A[1] * A[1] + A[2] * A[2];
+    if (l1 < 0.96f || l1 > 1.04f)
+        return 0;
+    now = xbox_HostNowNs();
+    AcquireSRWLockExclusive(&s_dc_lock);
+    for (i = 0; i < GIB_HIDE_MAX; i++) {
+        float dx, dy, d = 1e9f;
+        int loose, ex;
+        if (!s_gibh[i].on)
+            continue;
+        ex = s_gibh[i].have && mat12_same(A, s_gibh[i].M);
+        loose = !s_gibh[i].lock && (now - s_gibh[i].t0 < 3500000000ull || (s_gibh[i].move_ns && now - s_gibh[i].move_ns < 1000000000ull) ||
+                !s_gibh[i].have || now - s_gibh[i].seen_ns > 500000000ull);
+        if (s_gibh[i].have) {
+            dx = A[3] - s_gibh[i].trk[0]; dy = A[7] - s_gibh[i].trk[1];
+            d = sqrtf(dx * dx + dy * dy);
+            if (!(fabsf(A[11] - s_gibh[i].trk[2]) < (loose ? 1.0f : 0.1f)) || d > (loose ? 0.35f : 0.03f))
+                d = 1e9f;
+        }
+        if (loose && fabsf(A[11] - s_gibh[i].pos[2]) < 1.0f) {
+            float e;
+            dx = A[3] - s_gibh[i].pos[0]; dy = A[7] - s_gibh[i].pos[1];
+            e = sqrtf(dx * dx + dy * dy);
+            if (e < 0.35f && e < d) d = e;
+        }
+        if (d < bd) { bd = d; hit = i; exact = ex; }
+    }
+    ReleaseSRWLockExclusive(&s_dc_lock);
+    if (hit < 0 || bd > 0.35f)
+        return 0;
+    if (!exact) {                                           /* another man's place? then it is his body, not the corpse */
+        uint32_t who = 0;
+        float dl = sol_near(A[3], A[7], A[11], 1, &who);
+        if (dl < 0.12f || (dl < 0.5f && dl < bd) || sol_near(A[3], A[7], A[11], 0, NULL) < bd) {
+            static uint32_t last;
+            static unsigned nl;
+            if (dl < 0.5f && who != last && nl < 60) {      /* before this rule he would have vanished */
+                last = who; nl++;
+                fprintf(stderr, "[GIBS] living soldier %08X stays visible at body %d's place (%.2f m from his own, %.2f m from the body)\n", (unsigned)who, hit, (double)dl, (double)bd);
+            }
+            return 0;
+        }
+    }
+    if (!dc_human_batch(pg, vin_n, NULL) && !dc_gun_batch(pg, vin_n))
+        return 0;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    if (!exact || !s_gibh[hit].still_ns)
+        s_gibh[hit].still_ns = now;
+    s_gibh[hit].trk[0] = A[3]; s_gibh[hit].trk[1] = A[7]; s_gibh[hit].trk[2] = A[11];
+    memcpy(s_gibh[hit].M, A, sizeof A);
+    s_gibh[hit].have = 1;
+    s_gibh[hit].seen_ns = now;
+    /* the death animation is over and nothing moved for a second: from now on only this very place is his, however long he is out of view */
+    if (!s_gibh[hit].lock && now - s_gibh[hit].t0 > 3500000000ull && now - s_gibh[hit].still_ns > 700000000ull &&
+        (!s_gibh[hit].move_ns || now - s_gibh[hit].move_ns > 1000000000ull))
+        s_gibh[hit].lock = 1;
+    k = s_gibh[hit].logged;
+    s_gibh[hit].logged = 1;
+    ReleaseSRWLockExclusive(&s_dc_lock);
+    if (!k)
+        fprintf(stderr, "[GIBS] body %d hidden: its draw at %.2f %.2f %.2f, %.2f m from the object\n", hit, (double)A[3], (double)A[7], (double)A[11], (double)bd);
+    return 1;
+}
+
+/* A LIVING SOLDIER WITHOUT A BODY: every 16th frame the places of all soldier-program draws are noted; a living soldier with a draw at the
+ * height of his hands (the gun) but none at his feet (the body), three samples running, is written to the log with what the game says
+ * about him. It only watches. */
+static float s_nb_p[512][3];
+static int s_nb_n;
+static uint32_t s_nb_frame = 0xFFFFFFFFu;
+static void nobody_check(void)
+{
+    static struct { uint32_t obj; int cnt, said; } tab[24];
+    static unsigned total;
+    int i, j, k, h = s_sol_w;
+    if (!s_nb_n || total > 200)
+        return;
+    AcquireSRWLockShared(&s_sol_lock);
+    for (i = 0; i < s_sol_n[h]; i++) {
+        const SolPos *q = &s_sol[h][i];
+        int body = 0, gun = 0, slot = -1;
+        if (!q->alive)
+            continue;
+        for (j = 0; j < s_nb_n; j++) {
+            float dx = s_nb_p[j][0] - q->p[0], dy = s_nb_p[j][1] - q->p[1], dz = s_nb_p[j][2] - q->p[2], d2 = dx * dx + dy * dy;
+            if (d2 < 0.36f && fabsf(dz) < 0.45f) body = 1;
+            else if (d2 < 0.81f && dz >= 0.45f && dz < 1.9f) gun = 1;
+        }
+        for (k = 0; k < 24; k++)
+            if (tab[k].obj == q->obj) slot = k;
+        if (body || !gun) {
+            if (slot >= 0) { tab[slot].obj = 0; tab[slot].cnt = tab[slot].said = 0; }
+            continue;
+        }
+        if (slot < 0)
+            for (k = 0; k < 24; k++)
+                if (!tab[k].obj) { slot = k; tab[k].obj = q->obj; tab[k].cnt = tab[k].said = 0; break; }
+        if (slot < 0)
+            continue;
+        if (++tab[slot].cnt >= 3 && !tab[slot].said) {
+            tab[slot].said = 1;
+            total++;
+            fprintf(stderr, "[NOBODY] living soldier %08X at %.2f %.2f %.2f: his gun is drawn, his body is not (level %d, fade %.2f, frame %u)\n", (unsigned)q->obj,
+                    (double)q->p[0], (double)q->p[1], (double)q->p[2], q->lod, (double)q->fade, s_gpu.flips);
+        }
+    }
+    ReleaseSRWLockShared(&s_sol_lock);
+}
+static void nobody_note(const Nv2aGpuProgram *pg)
+{
+    const float (*c)[4] = pg->consts;
+    uint32_t f = s_gpu.flips;
+    if (s_nb_frame != f && s_nb_n) {                    /* the sampled frame is over: looked at right away, with the places the soldiers had in it */
+        nobody_check();
+        s_nb_n = 0;
+    }
+    if (pg->nins != 34 || s_u_used != 0x1Fu || !c || g_nv_wpn_pass || (f & 15u))
+        return;
+    s_nb_frame = f;
+    if (s_nb_n < 512) {
+        s_nb_p[s_nb_n][0] = c[168][3]; s_nb_p[s_nb_n][1] = c[169][3]; s_nb_p[s_nb_n][2] = c[170][3];
+        s_nb_n++;
+    }
+}
+
+static void dc_hook(const Nv2aGpuState *st, Nv2aGpuProgram *pg, uint32_t *vin_np, const uint32_t **gip, uint32_t *gi_np)
+{
+    const float (*c)[4] = pg->consts;
+    uint32_t vin_n = *vin_np, gi_n = *gi_np;
+    float A[16];
+    uint32_t v, nuse = pg->nused;
+    int i, k, ent = -1;
+    uint64_t hmask;
+    int limbany = 0, hneck = 0;
+    DcBat *bat;
+    float bd = 0.35f, dd = 99.0f;
+    uint64_t now;
+    int yaw;
+
+    if (s_gibh_n && gib_hidden_draw(pg, vin_n)) {
+        *gi_np = 0;                                         /* blown apart: nothing of him is drawn */
+        return;
+    }
+    if (pg->nins == 34 && s_u_used == 0x1Fu && vin_n && nuse && pg->vin && game_decap_get()) {
+        static int ld = -1;
+        if (ld < 0) {
+            const char *e = getenv("RECOMP_LIMB_LOG");
+            ld = e && e[0] == '1';
+        }
+        if (ld > 0)
+            dc_limb_diag(st, pg, vin_n, gi_n);
+    }
+    if (s_dc_n && (pg->nins != 34 || s_u_used != 0x1Fu) && game_decap_get())
+        dc_other_diag(pg, vin_n);
+    if (!s_dc_n || pg->nins != 34 || s_u_used != 0x1Fu || !c || !vin_n || !nuse || !game_decap_get())
+        return;
+    for (k = 0; k < 16; k++)
+        A[k] = c[168 + (k >> 2)][k & 3];
+    if (A[12] != 0.0f || A[13] != 0.0f || A[14] != 0.0f || A[15] != 1.0f)
+        return;
+    {
+        float l1 = A[0] * A[0] + A[1] * A[1] + A[2] * A[2];
+        if (l1 < 0.96f || l1 > 1.04f)
+            return;
+    }
+    if (!dc_human_batch(pg, vin_n, NULL))       /* a vehicle beside a corpse is not the corpse */
+        return;
+    s_dc_ovin = pg->vin; s_dc_ogi = *gip; s_dc_ogn = *gi_np;
+    if (!pg->weapon && st->rs.color_mask && st->zeta_va)
+        dcr_world(c);                           /* for the severed pieces whose corpse is not drawn this frame */
+    /* a soldier's body has a pure yaw A, a ragdoll may be tilted: any rigid A is accepted, the position decides */
+    yaw = !(fabsf(A[2]) > 1e-3f || fabsf(A[6]) > 1e-3f || fabsf(A[8]) > 1e-3f || fabsf(A[9]) > 1e-3f || fabsf(A[10] - 1.0f) > 1e-3f);
+    if (s_dc_logon < 0) {
+        const char *e = getenv("RECOMP_DECAP_LOG");
+        s_dc_logon = e && e[0] == '1';
+    }
+    now = xbox_HostNowNs();
+    AcquireSRWLockExclusive(&s_dc_lock);
+    /* A soldier killed by the shot plays a death animation with root motion: the draw's matrix walks away from the object's position (up to
+     * ~1.8 m) and the object only catches up when the animation ends, so the game's position alone matches late. The entry also follows the
+     * last matched draw (trk): a draw close to where the body was drawn a moment ago is the same body. */
+    for (i = 0; i < s_dc_hi; i++)
+        if (s_dc[i].on) {
+            float dx = A[3] - s_dc[i].pos[0], dy = A[7] - s_dc[i].pos[1], d = sqrtf(dx * dx + dy * dy), ez = s_dc[i].pos[2];
+            if (d < dd) dd = d;
+            if (s_dc[i].trk_ns && now - s_dc[i].trk_ns < 500000000ull) {
+                float tx = A[3] - s_dc[i].trk[0], ty = A[7] - s_dc[i].trk[1], dt = sqrtf(tx * tx + ty * ty);
+                if (dt < d) { d = dt; ez = s_dc[i].trk[2]; }
+            }
+            if (d < bd && fabsf(A[11] - ez) < 1.0f) { bd = d; ent = i; }
+        }
+    if (ent < 0) {
+        if (s_dc_logon > 0 && dd < 3.0f)                /* near a headless soldier but not matched */
+            for (i = 0; i < DC_MAX; i++)
+                if (s_dc[i].on) {
+                    float dx = A[3] - s_dc[i].pos[0], dy = A[7] - s_dc[i].pos[1];
+                    if (sqrtf(dx * dx + dy * dy) < 3.0f) {
+                        s_dc[i].n_far++;
+                        if (now - s_dc[i].miss_ns > 250000000ull && now - s_dc[i].t0 < 4000000000ull) {
+                            s_dc[i].miss_ns = now;
+                            fprintf(stderr, "[DECAP-MISS] entry %d %d ms old: game pos %.2f %.2f %.2f, a soldier draw at %.2f %.2f %.2f, off %.2f m, tracked %s\n", i,
+                                    (int)((now - s_dc[i].t0) / 1000000ull), (double)s_dc[i].pos[0], (double)s_dc[i].pos[1], (double)s_dc[i].pos[2],
+                                    (double)A[3], (double)A[7], (double)A[11], (double)sqrtf(dx * dx + dy * dy), s_dc[i].trk_ns ? "yes" : "no");
+                        }
+                    }
+                }
+        ReleaseSRWLockExclusive(&s_dc_lock);
+        return;
+    }
+    if (!(s_dc[ent].trk_ns && fabsf(A[3] - s_dc[ent].trk[0]) < 0.003f && fabsf(A[7] - s_dc[ent].trk[1]) < 0.003f && fabsf(A[11] - s_dc[ent].trk[2]) < 0.003f)) {
+        float dl = sol_near(A[3], A[7], A[11], 1, NULL);        /* a living man at that place keeps his head and limbs */
+        if (dl < 0.12f && dl < bd + 0.02f) {
+            ReleaseSRWLockExclusive(&s_dc_lock);
+            return;
+        }
+    }
+    s_dc[ent].trk[0] = A[3]; s_dc[ent].trk[1] = A[7]; s_dc[ent].trk[2] = A[11];
+    s_dc[ent].trk_ns = now;
+    ReleaseSRWLockExclusive(&s_dc_lock);
+    bat = dc_bat(pg, vin_n, *gip, gi_n);
+    if (!bat)
+        return;
+    AcquireSRWLockExclusive(&s_dc_lock);
+    if (!s_dc[ent].on) {                                /* dropped by the game thread meanwhile */
+        ReleaseSRWLockExclusive(&s_dc_lock);
+        return;
+    }
+    hmask = s_dc[ent].head ? bat->head : 0;
+    hneck = s_dc[ent].head && bat->neckonly;
+    dc_limb_resolve(&s_dc[ent], ent, bat, c, A, now);
+    for (i = 0; i < 4; i++)
+        if (s_dc[ent].lm[i].on)
+            limbany = 1;
+    if (s_dc_logon > 0) {
+        if (hmask) s_dc[ent].n_masked++; else { s_dc[ent].n_nomask++; s_dc[ent].hnear = bat->hash; }
+        if (now - s_dc[ent].log_ns > 2000000000ull) {
+            s_dc[ent].log_ns = now;
+            fprintf(stderr, "[DECAP] entry %d at %.2f %.2f %.2f: modified draws %u, untouched %u (last %016llX), near but unmatched %u, pure yaw now %d\n", ent,
+                    (double)s_dc[ent].pos[0], (double)s_dc[ent].pos[1], (double)s_dc[ent].pos[2], s_dc[ent].n_masked, s_dc[ent].n_nomask,
+                    (unsigned long long)s_dc[ent].hnear, s_dc[ent].n_far, yaw);
+            s_dc[ent].n_masked = s_dc[ent].n_nomask = s_dc[ent].n_far = 0;
+        }
+    }
+    for (i = 0; i < 5; i++) {                           /* how often each severed piece was drawn (if it vanishes, the count falls to 0 while the entry is on) */
+        DcLimb *pl = &s_dc[ent].lm[i];
+        if (!pl->on)
+            continue;
+        if (!pl->dlog_ns) pl->dlog_ns = now;
+        else if (now - pl->dlog_ns > 2000000000ull) {
+            fprintf(stderr, "[LIMB] piece %d of entry %d: %u draws in the last %.1f s (%.1f s after the cut)\n", i, ent, pl->ndraw, (double)(now - pl->dlog_ns) * 1e-9, (double)(now - pl->t0) * 1e-9);
+            pl->ndraw = 0; pl->dlog_ns = now;
+        }
+    }
+    if (hmask || limbany || hneck) {
+        static float gc[192][4];
+        int owncap = 0;
+        static uint32_t ver;
+        float w[3], up[3] = {0.0f, 0.0f, 1.0f};
+        int have_w = 0;
+        int hm2 = hmask || hneck;
+        int young = hm2 && now - s_dc[ent].head_ns < 3500000000ull;
+        int doburst = hm2 && !s_dc[ent].burst;
+        int dospurt = young && !doburst && now - s_dc[ent].spurt_ns > 110000000ull;
+        int dostream = hm2 && !doburst && now - s_dc[ent].head_ns < 3300000000ull && now - s_dc[ent].stream_ns > 28000000ull;
+        float hage = (float)((double)(now - s_dc[ent].head_ns) * 1e-9);
+        struct { float w[3], up[3]; int burst, idx, spurt, stream; float age; } lj[4];
+        int nlj = 0, li;
+        memcpy(gc, c, sizeof gc);
+        for (k = 0; k < DC_NB; k++)
+            if (hmask & (1ull << k))
+                memset(gc[k * 4], 0, 4 * sizeof gc[0]);
+        {
+            unsigned cut = 0;
+            for (li = 0; li < 4; li++)
+                if (s_dc[ent].lm[li].on)
+                    cut |= 1u << li;
+            if (cut) {
+                memset(s_dc_mark, 0, s_dc_mark_cap);
+                dc_cut_body(pg, vin_n, gip, gi_np, bat, cut);
+            }
+        }
+        for (li = 0; li < 4; li++) {                        /* the cut limbs: their pieces, stump caps and blood */
+            DcLimb *lm = &s_dc[ent].lm[li];
+            int pc;
+            if (!lm->on)
+                continue;
+            if (s_dc_npc < 5 && s_dc_mark_cap >= vin_n && dc_piece_tris(s_dc_npc, li, vin_n) && dc_limb_piece(&s_dc[ent], li, bat, c, now, s_dc_gp[s_dc_npc])) {
+                s_dc_pc[s_dc_npc] = li;
+                s_dc_pdist[s_dc_npc] = bat->used;
+                s_dc_pa[s_dc_npc].ent = ent; s_dc_pa[s_dc_npc].b = bat; s_dc_pa[s_dc_npc].dist = bat->dist[li];
+                s_dc_pa[s_dc_npc].jb0 = bat->near_d[li]; memcpy(s_dc_pa[s_dc_npc].jc, bat->jc[li], 3 * sizeof(float));
+                if (bat->lcv[li][1]) {
+                    uint64_t *oh = &s_dc[ent].lcap_hash[li][1], *on_ = &s_dc[ent].lcap_ns[li][1];
+                    if (s_dc_ncq < 8 && (!*oh || *oh == bat->hash || now - *on_ > 150000000ull)) {
+                        *oh = bat->hash; *on_ = now;
+                        s_dc_capq[s_dc_ncq].b = bat; s_dc_capq[s_dc_ncq].idx = li; s_dc_capq[s_dc_ncq].piece = 1;
+                        s_dc_capq[s_dc_ncq].consts = (const float (*)[4])s_dc_gp[s_dc_npc];
+                        s_dc_capq[s_dc_ncq].pi = s_dc_npc;
+                        s_dc_ncq++;
+                    }
+                }
+                s_dc_npc++;
+            }
+            pc = 0;
+            if (bat->lcv[li][0] && s_dc_ncq < 8) {            /* the stump's cap: one per limb, the first batch that has one owns it */
+                uint64_t *oh = &s_dc[ent].lcap_hash[li][0], *on_ = &s_dc[ent].lcap_ns[li][0];
+                if (!*oh || *oh == bat->hash || now - *on_ > 150000000ull) {
+                    *oh = bat->hash; *on_ = now;
+                    s_dc_capq[s_dc_ncq].b = bat; s_dc_capq[s_dc_ncq].idx = li; s_dc_capq[s_dc_ncq].piece = 0; s_dc_capq[s_dc_ncq].consts = NULL;
+                    s_dc_ncq++;
+                    pc = 1;
+                }
+            }
+            (void)pc;
+            if (bat->prox[li] >= 0 && nlj < 4 && (!lm->burst || (now - lm->t0 < 2500000000ull && (now - lm->spurt_ns > 140000000ull || now - lm->stream_ns > 28000000ull)))) {
+                float m[3], l;
+                int pb = bat->prox[li];
+                dc_world_pt(c, A, pb, bat->jc[li], lj[nlj].w);
+                for (k = 0; k < 3; k++)
+                    m[k] = c[4 * pb + k][0] * DC_AXB[li][0] + c[4 * pb + k][1] * DC_AXB[li][1] + c[4 * pb + k][2] * DC_AXB[li][2];
+                for (k = 0; k < 3; k++)
+                    lj[nlj].up[k] = A[k * 4] * m[0] + A[k * 4 + 1] * m[1] + A[k * 4 + 2] * m[2];
+                l = sqrtf(lj[nlj].up[0] * lj[nlj].up[0] + lj[nlj].up[1] * lj[nlj].up[1] + lj[nlj].up[2] * lj[nlj].up[2]);
+                if (l > 1e-4f) { lj[nlj].up[0] /= l; lj[nlj].up[1] /= l; lj[nlj].up[2] /= l; }
+                else { lj[nlj].up[0] = lj[nlj].up[1] = 0.0f; lj[nlj].up[2] = 1.0f; }
+                lj[nlj].burst = !lm->burst;
+                lj[nlj].idx = li;
+                lj[nlj].spurt = lj[nlj].burst || now - lm->spurt_ns > 140000000ull;
+                lj[nlj].stream = !lj[nlj].burst && now - lm->stream_ns > 28000000ull;
+                lj[nlj].age = (float)((double)(now - lm->t0) * 1e-9);
+                lm->burst = 1;
+                if (lj[nlj].spurt) lm->spurt_ns = now;
+                if (lj[nlj].stream) lm->stream_ns = now;
+                nlj++;
+            }
+        }
+        pg->consts = (const float (*)[4])gc;
+        pg->const_version = 0xE2000000u + (++ver & 0x00FFFFFFu);
+        if (hm2 && bat->neck && (!s_dc[ent].cap_hash || s_dc[ent].cap_hash == bat->hash || now - s_dc[ent].cap_ns > 150000000ull)) {
+            s_dc[ent].cap_hash = bat->hash;             /* one stump per soldier: the first batch with a neck owns it */
+            s_dc[ent].cap_ns = now;
+            owncap = 1;
+        }
+        if (hm2 && (doburst || dospurt || dostream) && bat->neck) {           /* where the neck is now: the rim's centre through its bone and the body's matrix */
+            int row = (int)(bat->cen_bone + 96.5f);
+            if (row >= 0 && row <= 53) {
+                float o[3];
+                for (k = 0; k < 3; k++) {
+                    const float *m = c[row + k];
+                    o[k] = m[0] * bat->cen[0] + m[1] * bat->cen[1] + m[2] * bat->cen[2] + m[3];
+                }
+                for (k = 0; k < 3; k++)
+                    w[k] = A[k * 4] * o[0] + A[k * 4 + 1] * o[1] + A[k * 4 + 2] * o[2] + A[k * 4 + 3];
+                {   /* the neck's own up (bind pose +z through the bone, then the body's matrix): the jets leave along it, however the body lies */
+                    float u[3], l;
+                    for (k = 0; k < 3; k++)
+                        u[k] = c[row + k][2];
+                    for (k = 0; k < 3; k++)
+                        up[k] = A[k * 4] * u[0] + A[k * 4 + 1] * u[1] + A[k * 4 + 2] * u[2];
+                    l = sqrtf(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+                    if (l > 1e-4f) { up[0] /= l; up[1] /= l; up[2] /= l; }
+                    else { up[0] = up[1] = 0.0f; up[2] = 1.0f; }
+                }
+                have_w = 1;
+                if (doburst) s_dc[ent].burst = 1;
+                if (doburst || dospurt) s_dc[ent].spurt_ns = now;
+                if (dostream) s_dc[ent].stream_ns = now;
+            }
+        }
+        if (hmask && s_dc_headpiece_on()) {                         /* the head itself: it falls and lies there as a piece of its own */
+            DcEnt *he = &s_dc[ent];
+            int hjb = -1, hq;
+            float hjc[3] = { 0.0f, 0.03f, 1.48f };
+            if (bat->neck) {
+                int hr = (int)(bat->cen_bone + 96.5f) >> 2;
+                if (hr >= 0 && hr < DC_NB) { hjb = hr; for (hq = 0; hq < 3; hq++) hjc[hq] = bat->cen[hq]; }
+            }
+            if (hjb < 0)
+                for (hq = 0; hq < DC_NB; hq++)
+                    if (hmask & (1ull << hq)) { hjb = hq; break; }
+            if (hjb >= 0) {
+                if (!he->lm[4].on) {
+                    float wp[3], u[3], aw[3], l;
+                    dc_world_pt(c, A, hjb, hjc, wp);
+                    for (hq = 0; hq < 3; hq++) u[hq] = c[4 * hjb + hq][2];
+                    for (hq = 0; hq < 3; hq++) aw[hq] = A[hq * 4] * u[0] + A[hq * 4 + 1] * u[1] + A[hq * 4 + 2] * u[2];
+                    l = sqrtf(aw[0] * aw[0] + aw[1] * aw[1] + aw[2] * aw[2]);
+                    if (l > 1e-4f) { aw[0] /= l; aw[1] /= l; aw[2] /= l; } else { aw[0] = aw[1] = 0.0f; aw[2] = 1.0f; }
+                    dc_limb_init(he, 4, aw, A, now, wp);
+                    fprintf(stderr, "[LIMB] head piece starts: neck at %.2f %.2f %.2f, axis %.2f %.2f %.2f, batch %016llX\n", (double)wp[0], (double)wp[1], (double)wp[2],
+                            (double)aw[0], (double)aw[1], (double)aw[2], (unsigned long long)bat->hash);
+                }
+                if (s_dc_npc < 5 && dc_grow_u32(&s_dc_pgi[s_dc_npc], &s_dc_pgi_cap[s_dc_npc], s_dc_ogn) && dc_piece_x(he, 4, bat, hmask, hjb, hjc, c, now, s_dc_gp[s_dc_npc])) {
+                    memcpy(s_dc_pgi[s_dc_npc], s_dc_ogi, (size_t)s_dc_ogn * sizeof(uint32_t));
+                    s_dc_pgn[s_dc_npc] = s_dc_ogn;
+                    s_dc_pc[s_dc_npc] = 4;
+                    s_dc_pdist[s_dc_npc] = hmask;
+                    s_dc_pa[s_dc_npc].ent = ent; s_dc_pa[s_dc_npc].b = bat; s_dc_pa[s_dc_npc].dist = hmask;
+                    s_dc_pa[s_dc_npc].jb0 = hjb; memcpy(s_dc_pa[s_dc_npc].jc, hjc, 3 * sizeof(float));
+                    if (bat->lcv[4][1]) {
+                        uint64_t *oh = &he->lcap_hash[4][1], *on_ = &he->lcap_ns[4][1];
+                        if (s_dc_ncq < 8 && (!*oh || *oh == bat->hash || now - *on_ > 150000000ull)) {
+                            *oh = bat->hash; *on_ = now;
+                            s_dc_capq[s_dc_ncq].b = bat; s_dc_capq[s_dc_ncq].idx = 4; s_dc_capq[s_dc_ncq].piece = 1;
+                            s_dc_capq[s_dc_ncq].consts = (const float (*)[4])s_dc_gp[s_dc_npc];
+                            s_dc_capq[s_dc_ncq].pi = s_dc_npc;
+                            s_dc_ncq++;
+                        }
+                    }
+                    s_dc_npc++;
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&s_dc_lock);
+
+        if (owncap)
+            s_dc_capbat = bat;                          /* the stump is drawn right after this batch (dc_cap_draw) */
+        (void)vin_np; (void)gi_n; (void)v;
+
+        if (have_w) {
+            float d[3];
+            static unsigned nb;
+            nb++;
+            if (doburst) {
+                if (s_dc_logon > 0 || nb < 6)
+                    fprintf(stderr, "[DECAP] head gone: batch %016llX, neck at %.2f %.2f %.2f\n", (unsigned long long)bat->hash, (double)w[0], (double)w[1], (double)w[2]);
+                for (i = 0; i < 6; i++) {                           /* jets, not a cloud: six streams fanned round the stump's axis */
+                    float a = (float)i * 1.0472f + (float)(nb & 7) * 0.4f;
+                    dc_fan(up, a, 0.45f, d);
+                    blood_puff_jet(w, d, 1.6f, 5);
+                }
+            } else if (dospurt) {                                   /* the neck keeps pumping: a jet every 0.11 s for 3.5 s */
+                float a = (float)(nb % 17) * 0.37f;
+                dc_fan(up, a, 0.25f, d);
+                blood_puff_jet(w, d, 1.3f, 3);
+            }
+            if (dostream && s_dc_stream_on()) {                     /* a hose: a thin continuous stream out of the middle of the cut face, pulsing with the heart, fading in 3.3 s */
+                float pr = 1.0f - hage / 3.3f;
+                if (pr > 0.0f) {
+                    pr = pr * pr * (0.70f + 0.30f * sinf(hage * 10.0f));
+                    blood_puff_stream(w, up, pr, 1.0f);
+                }
+            }
+        }
+        for (li = 0; li < nlj; li++) {                              /* the limbs' stumps: a burst once, then a thinner pumping for 2.5 s */
+            float d[3];
+            static unsigned nl2;
+            nl2++;
+            if (lj[li].burst) {
+                fprintf(stderr, "[LIMB] limb %d gone: stump at %.2f %.2f %.2f, axis %.2f %.2f %.2f\n", lj[li].idx, (double)lj[li].w[0], (double)lj[li].w[1], (double)lj[li].w[2],
+                        (double)lj[li].up[0], (double)lj[li].up[1], (double)lj[li].up[2]);
+                for (i = 0; i < 4; i++) {
+                    dc_fan(lj[li].up, (float)i * 1.5708f + (float)(nl2 & 7) * 0.4f, 0.40f, d);
+                    blood_puff_jet(lj[li].w, d, 1.2f, 4);
+                }
+            } else if (lj[li].spurt) {
+                dc_fan(lj[li].up, (float)(nl2 % 17) * 0.37f, 0.25f, d);
+                blood_puff_jet(lj[li].w, d, 1.0f, 2);
+            }
+            if (lj[li].stream && s_dc_stream_on()) {
+                float pr = 1.0f - lj[li].age / 2.5f;
+                if (pr > 0.0f) {
+                    pr = pr * pr * (0.70f + 0.30f * sinf(lj[li].age * 10.0f));
+                    blood_puff_stream(lj[li].w, lj[li].up, pr * 0.85f, 0.9f);
+                }
+            }
+        }
+        return;
+    }
+    ReleaseSRWLockExclusive(&s_dc_lock);
+}
+
+/* after the batch's own draw: the limb caps on the bodies' stumps, the severed pieces (this batch again, with the pieces' own matrices), and the
+ * caps on the cut faces of the pieces */
+static void dc_lcap_draw(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, uint32_t vin_n, const uint32_t *gi, uint32_t gi_n)
+{
+    int i, pass;
+    static uint32_t ver3;
+    if (!dc_flesh_get()) {
+        s_dc_ncq = 0;
+        s_dc_npc = 0;
+        return;
+    }
+    for (pass = 0; pass < 3; pass++) {
+        if (pass == 1) {
+            /* every extra draw that is seen (ghost bodies, caps, holes) gets vertex and index arrays of its own; only the severed pieces and the probes
+             * re-sent the executor's arrays of the draw just made, and they were the ones that never showed (2026-12-15): same data, private copies */
+            static float *pc_vin;
+            static size_t pc_vin_cap;
+            size_t vb = (size_t)vin_n * pg->nused * 16u;
+            int have_pc = 0;
+            static Nv2aGpuState s2;                     /* static: st points at it for the rest of this call */
+            if (!s_dc_ovin)
+                s_dc_npc = 0;
+            if (!st->rs.color_mask)                     /* a depth-only pass (shadow map, pre-pass): nothing to show there */
+                s_dc_npc = 0;
+            s2 = *st;
+            {   /* what state the corpse's draw left (first draws only), and the same state made plain: a piece must show whatever pass its draw came from */
+                static int slog, pfix = -1;
+                if (pfix < 0) { const char *pe = getenv("RECOMP_PIECE_STATE"); pfix = pe && pe[0] == '1'; }   /* off: a piece keeps the body's own state (the state was never the fault) */
+                if (s_dc_npc && slog < 24) {
+                    slog++;
+                    fprintf(stderr, "[LIMB] piece state: blend %u src %X dst %X eq %X, alpha_test %u/%u func %X ref %u, depth test %u func %X write %u, cmask %08X, cull %u, stencil %u func %X ref %u wmask %X, zeta %08X, color %08X %ux%u\n",
+                            st->rs.blend_enable, st->rs.blend_src, st->rs.blend_dst, st->rs.blend_eq, st->rs.alpha_test_enable, st->alpha_test, st->alpha_func, st->alpha_ref,
+                            st->rs.depth_test_enable, st->rs.depth_func, st->rs.depth_write, st->rs.color_mask, st->rs.cull_enable, st->rs.stencil_enable, st->rs.stencil_func,
+                            st->rs.stencil_ref, st->rs.stencil_write_mask, st->zeta_va, (unsigned)st->color.va, (unsigned)st->clip_w, (unsigned)st->clip_h);
+                }
+                if (pfix) {
+                    s2.rs.stencil_enable = 0;
+                    s2.rs.blend_enable = 0;                 /* like the caps (which always showed): opaque, whatever pass the corpse's draw came from */
+                    s2.alpha_test = 0;
+                    s2.rs.alpha_test_enable = 0;
+                    s2.rs.depth_test_enable = 1;
+                    s2.rs.depth_func = 0x203;
+                    s2.rs.depth_write = 1;
+                }
+            }
+            for (i = 0; i < s_dc_npc; i++) {
+                Nv2aGpuProgram g2 = *pg;
+                const DcPieceArg *pa = &s_dc_pa[i];
+                DcRec *rec;
+                int ri = s_dcr && pa->b ? dcr_find(pa->ent, s_dc_pc[i], 0, pa->b->hash) : -1;
+                if (ri >= 0 && s_dcr[ri].dv && s_dcr[ri].t0 == s_dc[pa->ent].t0 && s_dcr[ri].dv->g.nv == vin_n && s_dcr[ri].dv->g.nused == pg->nused)
+                    g2.vin = s_dcr[ri].dv->g.vin;           /* this very piece was drawn before: its kept vertices */
+                else {
+                    if (!have_pc) {
+                        if (vb > pc_vin_cap) {
+                            float *nvp = (float *)realloc(pc_vin, vb);
+                            if (!nvp)
+                                break;
+                            pc_vin = nvp; pc_vin_cap = vb;
+                        }
+                        memcpy(pc_vin, s_dc_ovin, vb);
+                        have_pc = 1;
+                    }
+                    g2.vin = (const float (*)[4])pc_vin;
+                }
+                g2.consts = (const float (*)[4])s_dc_gp[i];
+                g2.const_version = 0xE3000000u + (++ver3 & 0x00FFFFFFu);
+                st = &s2;
+                gi = s_dc_pgi[i];
+                gi_n = s_dc_pgn[i];
+                spike_filter(&g2, vin_n, &gi, &gi_n);                  /* a dead man's undriven bones make needles on the piece too */
+                if (!gi_n)
+                    continue;
+                rec = dcr_keep(st, &g2, pg->consts, vin_n, gi, gi_n, i, s_dc_pc[i], 0);
+                if (rec) {
+                    g2.vin = rec->dv->g.vin;
+                    nv2a_gpu_geo(&rec->dv->g);              /* from the card's memory */
+                }
+                nv2a_gpu_draw_program(st, &g2, vin_n, gi, gi_n);
+                nv2a_gpu_geo(s_geo_card);
+                {   extern int g_dbg_dret; static int nr; if (nr < 8) { nr++; fprintf(stderr, "[LIMB] piece draw result: draw_common return site %d (0 = drawn)\n", g_dbg_dret); } }
+                {   /* where the piece is ON THE SCREEN, through the matrix the program really uses (c[164..167]): its first vertex against the body's */
+                    static int nck; static double last[8];
+                    if (nck < 300 && gh_now() - last[s_dc_pc[i] & 7] > 0.4) {   /* by time: the first lines are the freeze (both equal), the later ones show whether it travels */
+                        uint32_t vv;
+                        for (vv = 0; vv < vin_n; vv++) {
+                            const float *p0 = pg->vin[(size_t)vv * pg->nused + pg->slot[0]];
+                            int row0 = (int)(pg->vin[(size_t)vv * pg->nused + pg->slot[4]][0] + 96.5f), r3;
+                            float o0[3], k0[4], k1[4];
+                            if (row0 < 0 || row0 + 3 >= DC_CAMROW || !(s_dc_pdist[i] & (1ull << (row0 >> 2))))
+                                continue;
+                            for (r3 = 0; r3 < 3; r3++)
+                                o0[r3] = s_dc_gp[i][row0 + r3][0] * p0[0] + s_dc_gp[i][row0 + r3][1] * p0[1] + s_dc_gp[i][row0 + r3][2] * p0[2] + s_dc_gp[i][row0 + r3][3];
+                            for (r3 = 0; r3 < 4; r3++) {
+                                k0[r3] = pg->consts[164 + r3][0] * o0[0] + pg->consts[164 + r3][1] * o0[1] + pg->consts[164 + r3][2] * o0[2] + pg->consts[164 + r3][3];
+                                k1[r3] = s_dc_gp[i][164 + r3][0] * o0[0] + s_dc_gp[i][164 + r3][1] * o0[1] + s_dc_gp[i][164 + r3][2] * o0[2] + s_dc_gp[i][164 + r3][3];
+                            }
+                            nck++; last[s_dc_pc[i] & 7] = gh_now();
+                            fprintf(stderr, "[LIMB] piece screen (limb %d): through the body's matrix %.2f %.2f w %.2f, moved piece %.2f %.2f w %.2f\n", s_dc_pc[i],
+                                    (double)(k0[3] ? k0[0] / k0[3] : 0.0f), (double)(k0[3] ? k0[1] / k0[3] : 0.0f), (double)k0[3],
+                                    (double)(k1[3] ? k1[0] / k1[3] : 0.0f), (double)(k1[3] ? k1[1] / k1[3] : 0.0f), (double)k1[3]);
+                            break;
+                        }
+                    }
+                }
+                {   /* RECOMP_LIMB_PROBE=1: the same piece once more, 0.8 m higher: if it shows there the draw works and the ground hides the other */
+                    static int probe = -1, nlog;
+                    if (probe < 0) {
+                        const char *pe = getenv("RECOMP_LIMB_PROBE");
+                        probe = pe && pe[0] == '1';
+                    }
+                    if (nlog < 8) {
+                        nlog++;
+                        {
+                            int rr, jj2, bad = 0;
+                            for (rr = 0; rr < 192; rr++)
+                                for (jj2 = 0; jj2 < 4; jj2++)
+                                    if (!(fabsf(s_dc_gp[i][rr][jj2]) < 1e6f)) bad++;
+                            fprintf(stderr, "[LIMB] piece draw %d (limb %d): %u vertices, %u indices, nused %u, world %.2f %.2f %.2f %.2f / %.2f %.2f %.2f %.2f / %.2f %.2f %.2f %.2f, non-finite consts %d, zpass %d, blend %d\n", i, s_dc_pc[i], (unsigned)vin_n,
+                                    (unsigned)gi_n, (unsigned)pg->nused, (double)s_dc_gp[i][168][0], (double)s_dc_gp[i][168][1], (double)s_dc_gp[i][168][2], (double)s_dc_gp[i][168][3],
+                                    (double)s_dc_gp[i][169][0], (double)s_dc_gp[i][169][1], (double)s_dc_gp[i][169][2], (double)s_dc_gp[i][169][3],
+                                    (double)s_dc_gp[i][170][0], (double)s_dc_gp[i][170][1], (double)s_dc_gp[i][170][2], (double)s_dc_gp[i][170][3], bad, (int)st->zpass, (int)st->rs.blend_enable);
+                        }
+                    }
+                    static int pvn;
+                    if (nlog < 9 && nlog > 0 && pvn < 12) {         /* where the piece's first beyond-joint vertex lands, worked out on the CPU with the piece's own constants */
+                        uint32_t vv;
+                        pvn++;
+                        for (vv = 0; vv < vin_n; vv++) {
+                            const float *p0 = pg->vin[(size_t)vv * pg->nused + pg->slot[0]];
+                            const float *bw0 = pg->vin[(size_t)vv * pg->nused + pg->slot[4]];
+                            int row0 = (int)(bw0[0] + 96.5f), jj3;
+                            float o0[3], w0[3];
+                            if (row0 < 0 || row0 > 4 * DC_NB - 1 || !(s_dc_pdist[i] & (1ull << (row0 >> 2))))
+                                continue;
+                            for (jj3 = 0; jj3 < 3; jj3++)
+                                o0[jj3] = s_dc_gp[i][row0 + jj3][0] * p0[0] + s_dc_gp[i][row0 + jj3][1] * p0[1] + s_dc_gp[i][row0 + jj3][2] * p0[2] + s_dc_gp[i][row0 + jj3][3];
+                            for (jj3 = 0; jj3 < 3; jj3++)
+                                w0[jj3] = s_dc_gp[i][168 + jj3][0] * o0[0] + s_dc_gp[i][168 + jj3][1] * o0[1] + s_dc_gp[i][168 + jj3][2] * o0[2] + s_dc_gp[i][168 + jj3][3];
+                            fprintf(stderr, "[LIMB] piece vertex %u (bone %d) bind %.2f %.2f %.2f -> bone space %.2f %.2f %.2f -> world %.2f %.2f %.2f\n", (unsigned)vv, row0 >> 2, (double)p0[0], (double)p0[1], (double)p0[2],
+                                    (double)o0[0], (double)o0[1], (double)o0[2], (double)w0[0], (double)w0[1], (double)w0[2]);
+                            break;
+                        }
+                    }
+                    if (probe > 0) {                    /* the body's own constants (its limbs collapsed), 1.6 m higher: a limbless copy of the soldier must float there if a second draw of this batch shows at all */
+                        static float gb[192][4];
+                        memcpy(gb, pg->consts, sizeof gb);
+                        gb[170][3] += 1.6f;
+                        g2.consts = (const float (*)[4])gb;
+                        g2.const_version = 0xE3000000u + (++ver3 & 0x00FFFFFFu);
+                        nv2a_gpu_draw_program(st, &g2, vin_n, gi, gi_n);
+                    }
+                    if (probe > 0) {
+                        static float gl[192][4];
+                        memcpy(gl, s_dc_gp[i], sizeof gl);
+                        gl[170][3] += 0.8f;
+                        g2.consts = (const float (*)[4])gl;
+                        g2.const_version = 0xE3000000u + (++ver3 & 0x00FFFFFFu);
+                        nv2a_gpu_draw_program(st, &g2, vin_n, gi, gi_n);
+                    }
+                }
+            }
+            continue;
+        }
+        for (i = 0; i < s_dc_ncq; i++) {
+            DcCapQ *q = &s_dc_capq[i];
+            DcBat *b = q->b;
+            Nv2aGpuState s2;
+            Nv2aGpuProgram g2;
+            if ((pass == 0) != (q->piece == 0))
+                continue;
+            if (!b->lcv[q->idx][q->piece] || b->lcap_nuse != (int)pg->nused)
+                continue;
+            s2 = *st;
+            g2 = *pg;
+            s2.tex[0].valid = 1;
+            {
+                DcTex *lt = q->idx == 4 ? NULL : dc_tex_limb(q->idx);            /* his cut-arm / cut-leg photo, or the neck's picture when it is missing */
+                s2.tex[0].version = 1;
+                if (lt) {
+                    s2.tex[0].slot = q->idx < 2 ? DC_ARM_SLOT : DC_LEG_SLOT;
+                    s2.tex[0].argb = lt->px;
+                    s2.tex[0].levels = lt->n;
+                    s2.tex[0].lv_off = lt->off;
+                    s2.tex[0].lv_w = lt->w;
+                    s2.tex[0].lv_h = lt->h;
+                } else {
+                    s2.tex[0].slot = DC_FLESH_SLOT;
+                    s2.tex[0].argb = s_dc_fl_px;
+                    s2.tex[0].levels = s_dc_fl_n;
+                    s2.tex[0].lv_off = s_dc_fl_off;
+                    s2.tex[0].lv_w = s_dc_fl_w;
+                    s2.tex[0].lv_h = s_dc_fl_h;
+                }
+            }
+            s2.tex[0].from_surface = 0;
+            s2.tex[0].force_alpha = 0;
+            s2.rs.blend_enable = 0;
+            s2.alpha_test = 0;
+            g2.vin = (const float (*)[4])b->lcv[q->idx][q->piece];
+            if (q->consts) {
+                g2.consts = q->consts;
+                g2.const_version = 0xE3000000u + (++ver3 & 0x00FFFFFFu);
+            }
+            nv2a_gpu_draw_program(&s2, &g2, (uint32_t)b->lncv[q->idx][q->piece], b->lci[q->idx][q->piece], (uint32_t)b->lnci[q->idx][q->piece]);
+            if (q->piece && q->consts && q->pi < s_dc_npc)
+                dcr_keep(&s2, &g2, pg->consts, (uint32_t)b->lncv[q->idx][q->piece], b->lci[q->idx][q->piece], (uint32_t)b->lnci[q->idx][q->piece], q->pi, q->idx, 1);
+            if (!b->llogged[q->idx][q->piece]) {
+                b->llogged[q->idx][q->piece] = 1;
+                fprintf(stderr, "[LIMB] %s cap drawn (first): batch %016llX limb %d, radius %.3f, %d vertices, %d indices\n", q->piece ? "piece" : "stump", (unsigned long long)b->hash, q->idx,
+                        (double)b->lrad[q->idx][q->piece], b->lncv[q->idx][q->piece], b->lnci[q->idx][q->piece]);
+            }
+        }
+    }
+    s_dc_ncq = 0;
+    s_dc_npc = 0;
+}
+
+#include "nv2a_hole.inc"
 
 /* mods\models\*.mdl: a stand-in for one character draw, made from the mesh dump by tools\mesh\char_pipeline.py
  * (subdivided in Blender, or edited by hand). A draw is recognised the way mesh_dump_batch names it: the hash of its
@@ -4930,8 +13596,12 @@ static void charmdl_replace(Nv2aGpuProgram *pg, uint32_t *vin_n, const uint32_t 
     if (s_cm_on <= 0)
         return;
     if (dev < 0) {
+#ifdef RECOMP_DEV_BUILD
         const char *e = getenv("RECOMP_DEV_KEYS");
         dev = e && e[0] == '1';
+#else
+        dev = 0;
+#endif
     }
     if (dev) {
         DWORD t = GetTickCount();
@@ -5132,6 +13802,27 @@ static void gpu_batch_flush(void)
         g->lv_h = td->lv_h;
     }
     FP_MARK(1);
+    /* World marker sprites, independent of texture replacement resolution. */
+    if (g_pickup_glint && st.tex[0].valid && st.tex[0].slot < TEXDEC_SLOTS) {
+        /* P8 dumps use decoded pixels, independent of unused palette entries. */
+        uint64_t h = s_texdec_tab[st.tex[0].slot].phash;
+        if (h == 0xc555781bf27d29c3ULL || h == 0xf1dcbab1ca5c95dfULL ||
+            h == 0xe40fc065af71e607ULL || h == 0xcd939ee99d9b0fc6ULL ||
+            h == 0x0e944d6741c7a97eULL || /* green grenade pickup */
+            h == 0x5182a3a1c3708df7ULL) { /* blue soldier (revive) */
+            s_gv_n = s_gi_n = s_gvs = 0;
+            return;
+        }
+    }
+    /* SQUAD MARKER: hidden, resized or recoloured */
+    if (st.tex[0].valid && st.tex[0].slot < TEXDEC_SLOTS && s_texdec_tab[st.tex[0].slot].phash == SQM_PHASH) {
+        if (!g_sqm_on) {
+            s_gv_n = s_gi_n = s_gvs = 0;
+            return;
+        }
+        if (!s_gvs && s_gv_n && (g_sqm_size != 100 || g_sqm_op != 100 || g_sqm_shape > 0))
+            sqm_edit_verts(&st);
+    }
     if (s_gvs) {
         Nv2aGpuProgram pg;
         mesh_dump_batch(&st);
@@ -5143,26 +13834,65 @@ static void gpu_batch_flush(void)
         }
         memset(&pg, 0, sizeof pg);
         pg.prog = nv2a_vsh_program(&pg.nins, &pg.prog_version);
+        sh_room_fix();
         pg.consts = nv2a_vsh_constants(&pg.const_version);
         pg.vin = (const float (*)[4])s_vin;
         pg.nused = s_vin_nused;
         memcpy(pg.slot, s_vin_slot, sizeof pg.slot);
         hud_probe(&st, &pg);
-        pg.hud_k = hud_batch_k(&st, &pg, &pg.hud_shift);
+        if (g_texcap_until || s_tc_on)
+            texcap_hook(&st);
+        pg.hud_k =hud_batch_k(&st, &pg, &pg.hud_shift, &pg.hud_ys, &pg.hud_yo);
         pg.weapon = wpn_batch(&st, &pg);
+        if (g_pickup_glint && !g_nv_wpn_pass && pg.nins == 32 && s_u_used == 0x0fu && pg.consts &&
+            st.rs.depth_test_enable && st.rs.depth_write && st.tex[0].valid && st.tex[0].slot < TEXDEC_SLOTS) {
+            extern int game_pickup_at(float, float, float);
+            /* Rigid prop shader: c4..6 hold the world transform. */
+            pg.pickup_glint = s_texdec_tab[st.tex[0].slot].hash == 0xa4ce8a54c397dbdbULL ||
+                game_pickup_at(pg.consts[4][3], pg.consts[5][3], pg.consts[6][3]);
+        }
+        pg.parallax = plx_batch(&st, &pg);
+        if ((pg.parallax || pg.weapon) && st.tex[0].slot < TEXDEC_SLOTS) { /* stage-0 material maps for world and first-person draws */
+            pg.plx_hash = s_texdec_tab[st.tex[0].slot].hash;
+            pg.plx_phash = s_texdec_tab[st.tex[0].slot].phash;
+        }
+        if (!s_gvs_check) {
+            dcr_border(&st, &pg);
+            cpb_border(&st, &pg);                                       /* his own body: at the same border, in the live depth */
+            cpb_co_border(&st, &pg);                                    /* co-op: each half's view, and the other player's body in it */
+        }                                       /* severed pieces whose corpse is not drawn: at the gibs' border, in the live depth */
+        s_hh.syr_pending = 0;
+        s_hh.bd_pending = 0;
+        s_hh.rad_pending = 0;
+        s_dc_capbat = NULL;
+        s_dc_ncq = 0;
+        s_dc_npc = 0;
+        if (s_hh.active)
+            heal_hand_edit(&st, &pg);                        /* HEAL HAND: the left arm's bone matrices while a heal plays */
         uint32_t d_vin_n = s_vin_n, d_gi_n = s_gi_n;
         const uint32_t *d_gi = s_gi;
         if (!s_gvs_check)
             charmdl_replace(&pg, &d_vin_n, &d_gi, &d_gi_n);
+        if (!s_gvs_check && s_pa_n)
+            pa_hook(&pg, d_vin_n);                                      /* BLOOD POOLS: where a dead soldier's body lies */
+        if (!s_gvs_check)
+            dc_hook(&st, &pg, &d_vin_n, &d_gi, &d_gi_n);
+        if (!s_gvs_check && d_gi_n)
+            nobody_note(&pg);
+        if (!s_gvs_check)
+            hole_hook(&pg, d_vin_n, d_gi, d_gi_n);                          /* BULLET HOLES: the marks this soldier draw carries */
+        if (!s_gvs_check)
+            spike_filter(&pg, d_vin_n, &d_gi, &d_gi_n);                     /* the needles of a dead body's high-detail model */                /* DISMEMBERMENT: a headless soldier's head bone is zeroed */
         pg.aa_sx = s_gpu.aa_sx;
         pg.aa_sy = s_gpu.aa_sy;
         pg.near_o2 = s_xf_o[2];
         pg.near_z = near_z;
-        pg.fog_enable = s_gpu.fog_enable != 0;
+        pg.fog_enable = s_gpu.fog_enable != 0 && !fog_degenerate();
         pg.fog_mode = s_gpu.fog_mode;
         pg.fog_param[0] = s_gpu.fog_param[0];
         fog_mult_poll();
         pg.fog_param[1] = s_gpu.fog_param[1] / fog_mult();
+        nv2a_gpu_geo(s_geo_card);
         if (s_gi_n && s_gvs_check) {
             static float *cap;
             static uint32_t cap_n, bad, checked;
@@ -5253,10 +13983,27 @@ static void gpu_batch_flush(void)
                             checked, bad);
             } else
                 nv2a_gpu_draw_program(&st, &pg, d_vin_n, d_gi, d_gi_n);
-        } else if (d_gi_n) {
-            nv2a_gpu_draw_program(&st, &pg, d_vin_n, d_gi, d_gi_n);
-            ghost_draw(&st, &pg, d_vin_n, d_gi, d_gi_n);
+        } else if (d_gi_n || s_dc_npc || s_dc_ncq) {
+            if (d_gi_n) {
+                tpg_capture(&st, &pg, d_vin_n, d_gi, d_gi_n);   /* THIRD PERSON: the gun of the weapon pass, kept for the soldier's hand */
+                if (!g_nv_wpn_pass || !mp28_draw(&st, &pg, d_vin_n))
+                    nv2a_gpu_draw_program(&st, &pg, d_vin_n, d_gi, d_gi_n);
+                ghost_draw(&st, &pg, d_vin_n, d_gi, d_gi_n);
+            }
+            if (s_hh.syr_pending)
+                heal_syringe_draw(&st, &pg);
+            if (s_hh.bd_pending)
+                heal_bandage_draw(&st, &pg);
+            if (s_hh.rad_pending)
+                heal_radio_draw(&st, &pg);
+            if (s_dc_capbat)
+                dc_cap_draw(&st, &pg);
+            if (s_dc_ncq || s_dc_npc)
+                dc_lcap_draw(&st, &pg, d_vin_n, d_gi, d_gi_n);
+            if (s_hm_nq)
+                hole_draw(&st, &pg);
         }
+        nv2a_gpu_geo(NULL);
         s_gvs = 0;
         s_gvs_check = 0;
     } else {
@@ -5291,6 +14038,300 @@ static void gpu_batch_flush(void)
     /* Decoded copies of what was just drawn over are stale now. */
     texdec_invalidate_surface();
     FP_MARK(3);
+}
+
+/* The weapon pass's BEGIN marker: the world of the main pass is queued, the weapon pass's depth clear and the HUD are still to come. His own
+ * body (kept by cpb_hook of this frame) is drawn here, into the colour and depth the world used, so walls hide it and nothing but the weapon
+ * and the HUD is over it. A body kept in an earlier frame is dropped (the view it was made for is gone). */
+static void cpb_draw_late(int where)
+{
+    uint32_t done = cpb_tp_done;
+    if (!cpb_pend_ok) {
+        cpb_tp_synth();                     /* third person, no true view this frame: the view made from the camera */
+        if (cpb_tp_done != done)
+            cpb_n_where[where]++;
+        return;
+    }
+    cpb_pend_ok = 0;
+    if (cpb_state != 1 || !cpb_pl[0].on || cpb_pl[1].on || cpb_pend_frame != s_gpu.flips) {
+        cpb_n_lost++;
+        cpb_tp_synth();
+        if (cpb_tp_done != done)
+            cpb_n_where[where]++;
+        return;
+    }
+    if (s_gpu_on > 0 && !cpb_in_flush)
+        gpu_batch_flush();
+    cpb_n_late++;
+    cpb_n_where[where]++;
+    cpb_tp_done = s_gpu.flips;
+    cpb_draw_player(cpb_pend_pv, cpb_pend_vp, &cpb_pl[0], &cpb_pend_st, &cpb_pend_pg, cpb_pend_mode);
+}
+
+/* ---- CO-OP: the other player's body in each half (see cpb_co) ---- */
+
+/* half h's world is there and its depth is in the plane: put the other player's body in */
+static void cpb_co_put(int h, int where)
+{
+    static float bc[192][4];
+    CpbCo *q = &cpb_co[h];
+    Nv2aGpuState s2;
+    Nv2aGpuProgram g2;
+    float hx, hy, x0, y0;
+    /* a second time only over a new world (20 draws, or more than there were before the clear): what little may follow the weapon's depth clear is not one */
+    if (!q->ok || q->drawn || q->n < (!q->ndrawn ? 1 : q->nb < 19 ? q->nb + 1 : 20) || !cpb_base_ok || !cpb_base_pg_ok)
+        return;
+    q->drawn = 1;
+    /* the half's own rectangle, from its viewport (scale c58, centre c59): 320 -119.5 / 320.5 120.0 -> 0 0 640 239 */
+    hx = fabsf(cpb_co_vp[h][2][0]); hy = fabsf(cpb_co_vp[h][2][1]);
+    x0 = cpb_co_vp[h][3][0] - hx; y0 = cpb_co_vp[h][3][1] - hy;
+    s2 = cpb_base_st;
+    s2.color = q->st.color;
+    s2.zeta_va = q->st.zeta_va;
+    s2.zscale = q->st.zscale;
+    s2.clip_x = x0 > 0.0f ? (uint32_t)x0 : 0u;
+    s2.clip_y = y0 > 0.0f ? (uint32_t)y0 : 0u;
+    s2.clip_w = (uint32_t)(2.0f * hx + 0.5f);
+    s2.clip_h = (uint32_t)(2.0f * hy + 0.5f);
+    g2 = cpb_base_pg;
+    memcpy(bc, cpb_base_c, sizeof bc);
+    g2.consts = (const float (*)[4])bc;
+    g2.hud_k = g2.hud_shift = g2.hud_ys = g2.hud_yo = 0.0f;
+    g2.hand = g2.weapon = g2.chrain = g2.pickup_glint = g2.parallax = 0;
+    cpb_draw_player(q->pv, cpb_co_vp[h], &cpb_pl[1 - h], &s2, &g2, 0);
+    if (!q->ndrawn++) {
+        cpb_n_views++;
+        if (cpb_culled)
+            cpb_co_lg[h].out++;
+        else
+            cpb_co_lg[h].where[where]++;
+    } else
+        cpb_co_lg[h].where[4]++;
+}
+
+/* a new renderer frame: the last one's halves are counted (a half whose world came without the body says why), and all is forgotten */
+static void cpb_co_new(void)
+{
+    static unsigned nlog;
+    static double last;
+    double now = gh_now();
+    int h, i;
+    for (h = 0; h < 2; h++) {
+        CpbCo *q = &cpb_co[h];
+        if (q->seen && q->frame == cpb_co_flip + 1u) {
+            cpb_co_lg[h].frames++;
+            if (!q->ndrawn) {
+                cpb_co_lg[h].miss++;
+                if (nlog < 60) {
+                    nlog++;
+                    fprintf(stderr, "[CPB] co-op: %s half WITHOUT the other body: %u solid draws, view %s, eyes refused %u (last %.1f m off), draws with a view since the last clear %d, render state %d %d\n",
+                            h ? "bottom" : "top", q->seen, q->ok ? "known" : q->cand_ok ? "seen once" : "NONE", q->refused, (double)q->eyed, q->n, cpb_base_ok, cpb_base_pg_ok);
+                }
+            }
+        }
+        q->ok = q->cand_ok = q->sk = q->n = q->nb = q->drawn = q->ndrawn = 0;
+        q->seen = q->refused = 0;
+        q->eyed = 0.0f;
+    }
+    if (now - last > 2.0) {
+        last = now;
+        for (h = 0; h < 2; h++)
+            if (cpb_co_lg[h].frames)
+                fprintf(stderr, "[CPB] co-op 2 s, %s half: %u frames, the other body in %u (before smoke %u, at the clear %u, at the weapon %u, at the end %u, again %u), outside the picture %u, MISSING %u | "
+                        "view from the world %u, compared with a soldier's %u: worst difference %.5f | eye %.2f m from the feet | draws of no half %u\n",
+                        h ? "bottom" : "top", cpb_co_lg[h].frames, cpb_co_lg[h].where[0] + cpb_co_lg[h].where[1] + cpb_co_lg[h].where[2] + cpb_co_lg[h].where[3],
+                        cpb_co_lg[h].where[0], cpb_co_lg[h].where[1], cpb_co_lg[h].where[2], cpb_co_lg[h].where[3], cpb_co_lg[h].where[4], cpb_co_lg[h].out, cpb_co_lg[h].miss,
+                        cpb_co_lg[h].nview, cpb_co_lg[h].nsold, (double)cpb_co_lg[h].maxd, (double)cpb_co_lg[h].hdist, cpb_co_nohalf);
+        for (i = 0; i < 2; i++)
+            memset(&cpb_co_lg[i], 0, sizeof cpb_co_lg[i]);
+        cpb_co_nohalf = 0;
+    }
+    cpb_co_h = -1;
+}
+
+static int cpb_co_on(void)
+{
+    if (cpb_state != 1 || s_gpu_on <= 0 || !cpb_pl[0].on || !cpb_pl[1].on || !cpb_main_w)
+        return 0;
+    if (cpb_co_flip != s_gpu.flips) {
+        cpb_co_new();
+        cpb_co_flip = s_gpu.flips;
+    }
+    return 1;
+}
+
+/* the half a draw belongs to, by its viewport: half as high as the picture, above or below its middle. -1 = neither */
+static int cpb_co_half(const float (*c)[4])
+{
+    if (!(fabsf(c[58][1]) < 0.3f * (float)cpb_main_h && fabsf(c[58][1]) > 0.2f * (float)cpb_main_h && fabsf(c[58][0]) > 0.3f * (float)cpb_main_w))
+        return -1;
+    return c[59][1] < 0.5f * (float)cpb_main_h ? 0 : 1;
+}
+
+/* a solid draw of half h: count it, and take the half's view from it until one is known */
+static void cpb_co_view(int h, const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
+{
+    const float (*c)[4] = pg->consts;
+    CpbCo *q = &cpb_co[h];
+    int skin = pg->nins == 34 && s_u_used == 0x1Fu, i, r;
+    float pv[16], eye[3], l, dx, dy, dz;
+    q->frame = s_gpu.flips + 1u;
+    q->seen++;
+    if (skin) {
+        if (c[171][0] != 0.0f || c[171][1] != 0.0f || c[171][2] != 0.0f || c[171][3] != 1.0f)
+            return;
+    } else if (pg->nins < 20)                                       /* the backdrop (12), quads (7), sprites (8, 9): not the world */
+        return;
+    else {                                                          /* world -> clip: the w row is the unit view direction (most props' c[0..3] is not one) */
+        l = c[3][0] * c[3][0] + c[3][1] * c[3][1] + c[3][2] * c[3][2];
+        if (!(l > 0.98f && l < 1.02f))
+            return;
+    }
+    q->n++;
+    q->st.color = st->color;
+    q->st.zeta_va = st->zeta_va;
+    q->st.zscale = st->zscale;
+    if (q->ok && (!skin || q->sk))
+        return;
+    if (skin) {
+        float A[16], Ai[16], K[16];
+        for (r = 0; r < 4; r++)
+            for (i = 0; i < 4; i++) {
+                A[r * 4 + i] = c[168 + r][i];
+                K[r * 4 + i] = c[164 + r][i];
+            }
+        if (!gh_m4inv(Ai, A))
+            return;
+        gh_m4mul(pv, K, Ai);
+        l = pv[12] * pv[12] + pv[13] * pv[13] + pv[14] * pv[14];
+        if (!(l > 0.98f && l < 1.02f))
+            return;
+        if (q->ok) {                                                /* the proof in the log: the world's view and the soldier's are one */
+            float d = 0.0f;
+            for (i = 0; i < 16; i++)
+                d = fmaxf(d, fabsf(pv[i] - q->pv[i]) / (1.0f + fabsf(pv[i])));
+            q->sk = 1;
+            cpb_co_lg[h].nsold++;
+            cpb_co_lg[h].maxd = fmaxf(cpb_co_lg[h].maxd, d);
+            return;
+        }
+    } else {
+        memcpy(pv, c[0], sizeof pv);
+        if (!q->cand_ok || memcmp(q->cand, pv, sizeof pv)) {        /* two draws running with the same matrix: the view, not one object's own */
+            memcpy(q->cand, pv, sizeof pv);
+            q->cand_ok = 1;
+            return;
+        }
+    }
+    if (!memcmp(cpb_co[1 - h].pv, pv, sizeof pv) || !cpb_eye(pv, eye))      /* (the other half's: constants somebody left there) */
+        return;
+    dx = eye[0] - cpb_pl[h].pos[0]; dy = eye[1] - cpb_pl[h].pos[1]; dz = eye[2] - cpb_pl[h].pos[2];
+    if (!(dx * dx + dy * dy < 6.25f && dz > -0.5f && dz < 4.0f)) {
+        q->refused++;
+        q->eyed = sqrtf(dx * dx + dy * dy + dz * dz);
+        return;
+    }
+    memcpy(q->pv, pv, sizeof q->pv);
+    memcpy(cpb_co_vp[h], c[56], sizeof cpb_co_vp[h]);
+    q->ok = 1;
+    if (!skin)
+        cpb_co_lg[h].nview++;
+    cpb_co_lg[h].hdist = sqrtf(dx * dx + dy * dy);
+    cpb_pl[h].eyeh = dz;                                            /* his stance, and where he aims, for his body in the other half */
+    cpb_pl[h].eyeh_t = gh_now();
+    coop_pitch[h] = asinf(fmaxf(-1.0f, fminf(1.0f, pv[14])));       /* (the w row has length 1) */
+}
+
+/* before each draw is sent (next to cpb_border) */
+static void cpb_co_border(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
+{
+    int h, solid;
+    if (!cpb_co_on() || g_nv_wpn_pass || pg->weapon || pg->hud_k > 0.0f || !pg->consts || !st->zeta_va || !st->rs.color_mask
+        || st->color.width < cpb_main_w || st->color.height * 20u < cpb_main_h * 9u)
+        return;
+    solid = st->rs.depth_write && st->rs.depth_test_enable;
+    if (!solid && !st->rs.blend_enable)
+        return;
+    h = cpb_co_half(pg->consts);
+    if (h < 0) {
+        cpb_co_nohalf++;
+        return;
+    }
+    if (h != cpb_co_h) {
+        if (cpb_co_h >= 0)
+            cpb_co_put(cpb_co_h, 3);                                /* the half before had no blended draw, no clear and no weapon */
+        cpb_co_h = h;
+    }
+    if (solid)
+        cpb_co_view(h, st, pg);
+    else
+        cpb_co_put(h, 0);                                           /* smoke, glass and sprites go over the body */
+}
+
+/* the main picture's depth is about to be cleared: the end of a world (or of the backdrop, whose draws have no view) */
+static void cpb_co_clear(void)
+{
+    int h;
+    if (!cpb_co_on() || g_nv_wpn_pass || s_gpu.clip_w < cpb_main_w || s_gpu.clip_h * 20u < cpb_main_h * 9u)
+        return;
+    gpu_batch_flush();
+    if (cpb_co_h < 0 || (cpb_co[cpb_co_h].n && cpb_co[cpb_co_h].st.zeta_va != (s_gpu.zeta_offset ? dma_resolve(s_gpu.zeta_offset) : 0)))
+        return;
+    cpb_co_put(cpb_co_h, 1);
+    for (h = 0; h < 2; h++) {
+        cpb_co[h].nb = cpb_co[h].n;
+        cpb_co[h].n = cpb_co[h].drawn = 0;
+    }
+}
+
+/* the BEGIN marker of player h's weapon pass (where 2), or the HUD follows (where 3): his world is over */
+static void cpb_co_marker(int h, int where)
+{
+    if (!cpb_co_on() || h < 0)
+        return;
+    gpu_batch_flush();
+    cpb_co_put(h, where);
+}
+
+static void cpb_pass_begin(void)
+{
+    cpb_draw_late(2);
+    cpb_co_marker(g_nv_wpn_seq & 1, 2);
+}
+
+/* called by gpu_batch_flush before each draw is sent (next to dcr_border): the border of the solid world */
+static void cpb_border(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
+{
+    if (!cpb_border_on || cpb_state != 1 || s_gpu_on <= 0)
+        return;
+    if (cpb_bd_wd_flip != s_gpu.flips) {
+        cpb_bd_wd_flip = s_gpu.flips;
+        cpb_bd_wd_n = 0;
+    }
+    if (cpb_bd_flip == s_gpu.flips || g_nv_wpn_pass || pg->weapon || pg->hud_k > 0.0f || !st->zeta_va || !st->rs.color_mask
+        || st->color.width < 600 || st->color.height < 400)
+        return;
+    if (st->rs.depth_write && st->rs.depth_test_enable) {
+        cpb_bd_wd_n++;
+        return;
+    }
+    if (st->rs.blend_enable && cpb_bd_wd_n >= 20u) {
+        cpb_bd_flip = s_gpu.flips;
+        cpb_in_flush = 1;                   /* inside the batch flush: the draws before this one are sent already */
+        cpb_draw_late(0);
+        cpb_in_flush = 0;
+    }
+}
+
+/* the depth clear of the main pass with no border met: draw now, while the world's depth is still in the plane */
+static void cpb_at_clear(void)
+{
+    if (!cpb_border_on || cpb_state != 1 || g_nv_wpn_pass || cpb_bd_flip == s_gpu.flips)
+        return;
+    if (cpb_bd_wd_flip != s_gpu.flips || cpb_bd_wd_n < 20u)
+        return;
+    cpb_bd_flip = s_gpu.flips;
+    cpb_draw_late(1);
 }
 
 static void xf_queue_flush(void)
@@ -5713,6 +14754,7 @@ static struct {
     volatile LONG gen;                  /* bumped once per par_for */
     volatile LONG pending;              /* workers still running this one */
     volatile LONG asleep[NV_RASTER_MAX_THREADS];
+    volatile LONG running[NV_RASTER_MAX_THREADS];   /* 1 while the worker is inside fn (for the hang report) */
     ParFn fn;
     uint32_t total;
 } s_par;
@@ -5746,8 +14788,11 @@ static DWORD WINAPI par_worker(LPVOID arg)
         {
             uint32_t b, e;
             par_range(k, &b, &e);
-            if (b < e)
+            if (b < e) {
+                s_par.running[k] = 1;
                 s_par.fn(b, e);
+                s_par.running[k] = 0;
+            }
         }
         InterlockedDecrement(&s_par.pending);
     }
@@ -5783,8 +14828,26 @@ static void par_for(uint32_t total, ParFn fn)
         if (b < e)
             fn(b, e);
     }
-    while (s_par.pending)
-        YieldProcessor();
+    {   /* a worker that never reports (2026-12-15: the game froze here, the executor spinning, every worker idle): after ~2 s say what the pool looks
+         * like and wake everyone once; after ~4 s give the batch up (some vertices unfetched for one frame) rather than freeze the game */
+        uint64_t t0 = __rdtsc();
+        int tries = 0;
+        while (s_par.pending) {
+            YieldProcessor();
+            if (__rdtsc() - t0 > 7000000000ull) {
+                t0 = __rdtsc();
+                tries++;
+                fprintf(stderr, "[PAR-HANG] try %d: pending %ld gen %ld n %d total %u asleep %ld %ld %ld running %ld %ld %ld\n", tries, (long)s_par.pending, (long)s_par.gen, s_par.n, (unsigned)s_par.total,
+                        (long)s_par.asleep[0], (long)s_par.asleep[1], (long)s_par.asleep[2], (long)s_par.running[0], (long)s_par.running[1], (long)s_par.running[2]);
+                for (k = 0; k < s_par.n - 1; k++)
+                    SetEvent(s_par.start[k]);
+                if (tries >= 2) {
+                    InterlockedExchange(&s_par.pending, 0);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static uint32_t *s_u_idx, *s_u_map;
@@ -5874,15 +14937,16 @@ static uint32_t s_u_n;
 
 static int gi_reserve(uint32_t n)
 {
+    s_gi = s_gi_own;
     if (s_gi_n + n > s_gi_cap) {
         uint32_t cap = s_gi_cap ? s_gi_cap : 3 * 8192;
         uint32_t *q;
         while (cap < s_gi_n + n)
             cap *= 2;
-        q = (uint32_t *)realloc(s_gi, (size_t)cap * sizeof *q);
+        q = (uint32_t *)realloc(s_gi_own, (size_t)cap * sizeof *q);
         if (!q)
             return 0;
-        s_gi = q;
+        s_gi = s_gi_own = q;
         s_gi_cap = cap;
     }
     return 1;
@@ -6113,10 +15177,97 @@ static void fast_attr_setup(void)
     }
 }
 
+/* The four floats of one element, the same bits as the loop in vin_range_c below gives (divps rounds as divss). The inputs come from
+ * tools_dbg/vin_range_test.c's comparison. */
+static void vin_range_c(uint32_t b, uint32_t e, uint32_t only);
 static void vin_range(uint32_t b, uint32_t e)
 {
-    uint32_t j, k, nu = s_vin_nused;
+    static int plain = -1;
+    const __m128 one = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);      /* 0, 0, 0, 1 */
+    const __m128 xyz = _mm_castsi128_ps(_mm_set_epi32(0, -1, -1, -1));
+    uint32_t j, k;
+    const size_t step = (size_t)s_vin_nused * 4;
+    if (plain < 0) {
+        const char *v = getenv("RECOMP_VIN_SIMD");
+        plain = v && v[0] == '0';
+    }
     for (k = 0; k < s_fa_n; k++) {
+        const FastAttr *f = &s_fa[k];
+        const uint8_t *base = f->base;
+        const uint32_t *ix = s_u_idx;
+        const uint32_t max_ix = f->max_ix, stride = f->stride;
+        float *d = f->dst + (size_t)b * step;
+        if (plain) {
+            vin_range_c(b, e, k);
+            continue;
+        }
+        if (!f->kind) {
+            const __m128 c = _mm_loadu_ps(f->imm);
+            for (j = b; j < e; j++, d += step)
+                _mm_storeu_ps(d, c);
+            continue;
+        }
+#define VIN_LOOP(expr) \
+        for (j = b; j < e; j++, d += step) { \
+            const uint8_t *q; \
+            if (ix[j] > max_ix) { _mm_storeu_ps(d, one); continue; } \
+            q = base + (size_t)ix[j] * stride; \
+            _mm_storeu_ps(d, expr); \
+        }
+        if (f->type == 2 && f->size == 3)
+            VIN_LOOP(_mm_movelh_ps(_mm_castpd_ps(_mm_load_sd((const double *)q)),
+                                   _mm_unpacklo_ps(_mm_load_ss((const float *)(q + 8)), _mm_set_ss(1.0f))))
+        else if (f->type == 2 && f->size == 4)
+            VIN_LOOP(_mm_loadu_ps((const float *)q))
+        else if (f->type == 2 && f->size == 2)
+            VIN_LOOP(_mm_movelh_ps(_mm_castpd_ps(_mm_load_sd((const double *)q)), _mm_movehl_ps(one, one)))
+        else if (f->type == 0 || (f->type == 4 && f->size == 4)) {
+            const __m128i z = _mm_setzero_si128();
+            const __m128 s = _mm_set1_ps(255.0f);
+            if (f->type == 0)
+                VIN_LOOP(_mm_div_ps(_mm_cvtepi32_ps(_mm_shuffle_epi32(_mm_unpacklo_epi16(_mm_unpacklo_epi8(
+                         _mm_cvtsi32_si128(*(const int32_t *)q), z), z), _MM_SHUFFLE(3, 0, 1, 2))), s))
+            else
+                VIN_LOOP(_mm_div_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(
+                         _mm_cvtsi32_si128(*(const int32_t *)q), z), z)), s))
+        } else if (f->type == 6) {
+            const __m128 s = _mm_set_ps(1.0f, 511.0f, 1023.0f, 1023.0f);
+            for (j = b; j < e; j++, d += step) {
+                uint32_t v;
+                if (ix[j] > max_ix) { _mm_storeu_ps(d, one); continue; }
+                v = *(const uint32_t *)(base + (size_t)ix[j] * stride);
+                _mm_storeu_ps(d, _mm_or_ps(_mm_and_ps(_mm_div_ps(_mm_cvtepi32_ps(_mm_set_epi32(0, (int32_t)v >> 22,
+                              (int32_t)(v << 10) >> 21, (int32_t)(v << 21) >> 21)), s), xyz), one));
+            }
+        } else if ((f->type == 5 || f->type == 1) && f->size >= 2) {
+            /* 16-bit integers, 2 to 4 of them; only the element's own bytes are read */
+            const uint32_t sz = f->size;
+            const __m128 s = _mm_set1_ps(f->type == 1 ? 32767.0f : 1.0f);
+            const __m128 keep = _mm_castsi128_ps(sz == 4 ? _mm_set1_epi32(-1) : sz == 3 ? _mm_set_epi32(0, -1, -1, -1) : _mm_set_epi32(0, 0, -1, -1));
+            for (j = b; j < e; j++, d += step) {
+                const uint8_t *q;
+                __m128i w;
+                __m128 v;
+                if (ix[j] > max_ix) { _mm_storeu_ps(d, one); continue; }
+                q = base + (size_t)ix[j] * stride;
+                w = sz == 4 ? _mm_loadl_epi64((const __m128i *)q) : _mm_cvtsi32_si128(*(const int32_t *)q);
+                if (sz == 3)
+                    w = _mm_insert_epi16(w, *(const int16_t *)(q + 4), 2);
+                v = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(w, w), 16));
+                if (f->type == 1)
+                    v = _mm_div_ps(v, s);
+                _mm_storeu_ps(d, _mm_or_ps(_mm_and_ps(v, keep), _mm_andnot_ps(keep, one)));
+            }
+        } else
+            vin_range_c(b, e, k);
+#undef VIN_LOOP
+    }
+}
+
+static void vin_range_c(uint32_t b, uint32_t e, uint32_t only)
+{
+    uint32_t j, k, nu = s_vin_nused;
+    for (k = only; k <= only; k++) {
         const FastAttr *f = &s_fa[k];
         float *d = f->dst + (size_t)b * nu * 4;
         if (f->kind && f->type == 2 && f->size >= 2) {
@@ -6185,25 +15336,31 @@ static void vin_range(uint32_t b, uint32_t e)
 
 /* The batch's triangles as indices into its distinct vertices, in the order
  * slow_assemble draws them. Clipping and the rest happen on the GPU. */
-static void gvs_assemble(uint32_t n)
+static uint32_t gvs_tris(uint32_t n)
 {
-    uint32_t i, tris = 0;
     switch (s_gpu.prim) {
-    case NV_PRIM_TRIANGLES:      tris = n / 3; break;
+    case NV_PRIM_TRIANGLES:      return n / 3;
     case NV_PRIM_TRIANGLE_STRIP:
     case NV_PRIM_TRIANGLE_FAN:
-    case NV_PRIM_POLYGON:        tris = n >= 3 ? n - 2 : 0; break;
-    case NV_PRIM_QUADS:          tris = (n / 4) * 2; break;
-    case NV_PRIM_QUAD_STRIP:     tris = n >= 4 ? ((n - 2) / 2) * 2 : 0; break;
-    default: break;
+    case NV_PRIM_POLYGON:        return n >= 3 ? n - 2 : 0;
+    case NV_PRIM_QUADS:          return (n / 4) * 2;
+    case NV_PRIM_QUAD_STRIP:     return n >= 4 ? ((n - 2) / 2) * 2 : 0;
+    default:                     return 0;
     }
+}
+static void gvs_assemble(uint32_t n)
+{
+    uint32_t i, tris = gvs_tris(n);
     if (!tris || !gi_reserve(tris * 3))
         return;
-#define GVS_TRI(x, y, z) do { s_gi[s_gi_n++] = s_u_map[x]; \
-        s_gi[s_gi_n++] = s_u_map[y]; s_gi[s_gi_n++] = s_u_map[z]; } while (0)
+    {
+        uint32_t *o = s_gi + s_gi_n;
+        const uint32_t *map = s_u_map;
+#define GVS_TRI(x, y, z) do { o[0] = map[x]; o[1] = map[y]; o[2] = map[z]; o += 3; } while (0)
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES:
-        for (i = 0; i + 2 < n; i += 3) GVS_TRI(i, i + 1, i + 2);
+        memcpy(o, map, (size_t)tris * 12);
+        o += (size_t)tris * 3;
         break;
     case NV_PRIM_TRIANGLE_STRIP:
         for (i = 0; i + 2 < n; i++) GVS_TRI(i, i + 1, i + 2);
@@ -6228,9 +15385,13 @@ static void gvs_assemble(uint32_t n)
         break;
     }
 #undef GVS_TRI
+        s_gi_n = (uint32_t)(o - s_gi);
+    }
     s_gpu.xf_drawn += tris;
     s_gpu.tris_drawn += tris;
 }
+
+#include "nv2a_geo.inc"
 
 /* RECOMP_FLUSH_PROF: where raster_batch_program spends its cycles. */
 static uint64_t s_gp[9], s_gp_t, s_gp_n, s_gp_nu, s_gp_nidx, s_gp_nattr;
@@ -6261,10 +15422,187 @@ void nv2a_pb_gather_prof_report(void)
     s_gp_n = s_gp_nu = s_gp_nidx = s_gp_nattr = 0;
 }
 
+/* Is the batch about to be drawn the marker, with a look that needs screen-space vertices? Asked only for small batches. */
+static int sqm_batch_edit(void)
+{
+    const TexDec *td;
+    const Texture *t = &s_gpu.texs[0];
+    if (!g_sqm_on || (g_sqm_size == 100 && g_sqm_op == 100 && g_sqm_shape <= 0)      /* Off and the star alone need no vertex edit; our shapes show health */
+        || t->color != 0x0B || t->width != 32 || t->height != 32 || s_gpu.idx_count > 256)
+        return 0;
+    td = texdec_lookup(t);
+    return td && td->phash == SQM_PHASH;
+}
+
+/* Health of one marker, read from the game's own tint: green 1, yellow 0.5, red 0. */
+float sqm_health_from_tint(float r, float g)
+{
+    if (r < 0.0f) r = 0.0f;
+    if (g < 0.0f) g = 0.0f;
+    float h;
+    if (r + g < 0.02f)
+        return 1.0f;
+    /* the game's tint at full health is about (0.13, 0.50, 0.13) (log of 2026-12-18): green when g is well above r, yellow where they
+     * meet, red when r is well above g. Calibrated on the full-health value; the log line shows other values as the health falls. */
+    h = 0.5f + 0.5f * (g - r) / 0.37f;
+    return h < 0.0f ? 0.0f : h > 1.0f ? 1.0f : h;
+}
+
+/* One of our shapes: the batch (triangles of the marker quad, tint still the game's) becomes the whole shape dimmed, then the part
+ * of it below a cut that falls with health, so the shape empties from the top. Returns how many leading vertices are the dim copy. */
+static uint32_t sqm_fill_pass(Nv2aGpuState *st)
+{
+    static const float yr[4][2] = { { 0, 0 }, { -0.40f, 0.60f }, { -0.55f, 0.75f }, { -0.65f, 0.55f } };   /* top, bottom of each shape in [-1, 1] */
+    static int said;
+    Nv2aGpuVertex fill[96];
+    uint32_t nf = 0, n0, grp, g0, i, j;
+    (void)st;
+    if (s_gi_n) {                                         /* an indexed batch: a plain triangle list first */
+        Nv2aGpuVertex *flat = (Nv2aGpuVertex *)malloc((size_t)s_gi_n * sizeof *flat);
+        if (!flat)
+            return 0;
+        for (i = 0; i < s_gi_n; i++)
+            flat[i] = s_gv[s_gi[i]];
+        if (!gv_reserve(s_gi_n)) {
+            free(flat);
+            return 0;
+        }
+        memcpy(s_gv, flat, (size_t)s_gi_n * sizeof *flat);
+        s_gv_n = s_gi_n;
+        s_gi_n = 0;
+        free(flat);
+    }
+    n0 = s_gv_n;
+    if (n0 < 3 || n0 > 48 || n0 % 3)
+        return 0;
+    grp = n0 % 6 == 0 ? 6 : n0;
+    for (g0 = 0; g0 + grp <= n0; g0 += grp) {
+        float vmin = 1e30f, vmax = -1e30f, h, cut, y0 = yr[g_sqm_shape & 3][0], y1 = yr[g_sqm_shape & 3][1];
+        for (i = g0; i < g0 + grp; i++) {
+            float q = s_gv[i].tex[0][3] != 0.0f ? s_gv[i].tex[0][3] : 1.0f, w = s_gv[i].tex[0][1] / q;
+            vmin = fminf(vmin, w); vmax = fmaxf(vmax, w);
+        }
+        h = sqm_health_from_tint(s_gv[g0].d0[0], s_gv[g0].d0[1]);
+        {   /* one line each time the tint changes by a visible step, so a play log shows the whole green -> red ramp */
+            static int last_q = -1, nlog;
+            int q = (int)(h * 20.0f + 0.5f) * 1000 + (int)(s_gv[g0].d0[0] * 50.0f) * 10 + (int)(s_gv[g0].d0[1] * 50.0f);
+            if (q != last_q && nlog < 60) {
+                last_q = q;
+                nlog++;
+                fprintf(stderr, "[SQMARK] tint %.3f %.3f %.3f alpha %.2f -> health %.2f\n", s_gv[g0].d0[0], s_gv[g0].d0[1], s_gv[g0].d0[2], s_gv[g0].d0[3], h);
+            }
+        }
+        if (said < 0) {
+            said++;
+            fprintf(stderr, "[SQMARK] health %.2f from tint %.2f %.2f %.2f, v %.3f..%.3f\n", h, s_gv[g0].d0[0], s_gv[g0].d0[1], s_gv[g0].d0[2], vmin, vmax);
+        }
+        if (h >= 0.995f || vmax - vmin < 1e-6f) {         /* full health: the whole shape again, over the dim copy */
+            for (i = g0; i < g0 + grp && nf + 1 <= 96; i++)
+                fill[nf++] = s_gv[i];
+            continue;
+        }
+        cut = vmin + (vmax - vmin) * (((y0 + (y1 - y0) * (1.0f - h)) + 1.0f) * 0.5f);
+        for (i = g0; i + 3 <= g0 + grp && nf + 6 <= 96; i += 3) {
+            Nv2aGpuVertex in[3], poly[4];
+            float wv[3];
+            int np = 0;
+            for (j = 0; j < 3; j++) {
+                float q = s_gv[i + j].tex[0][3] != 0.0f ? s_gv[i + j].tex[0][3] : 1.0f;
+                in[j] = s_gv[i + j];
+                wv[j] = s_gv[i + j].tex[0][1] / q - cut;
+            }
+            for (j = 0; j < 3; j++) {                      /* keep the side where v >= cut */
+                uint32_t nx = (j + 1) % 3;
+                if (wv[j] >= 0.0f)
+                    poly[np++] = in[j];
+                if ((wv[j] >= 0.0f) != (wv[nx] >= 0.0f)) {
+                    float t = wv[j] / (wv[j] - wv[nx]);
+                    const float *pa = (const float *)&in[j], *pb = (const float *)&in[nx];
+                    float *po = (float *)&poly[np++];
+                    uint32_t c;
+                    for (c = 0; c < sizeof(Nv2aGpuVertex) / sizeof(float); c++)
+                        po[c] = pa[c] + (pb[c] - pa[c]) * t;
+                }
+            }
+            for (j = 1; (int)j + 1 < np; j++) {
+                fill[nf++] = poly[0]; fill[nf++] = poly[j]; fill[nf++] = poly[j + 1];
+            }
+        }
+    }
+    if (!nf || !gv_reserve(nf))
+        return 0;
+    memcpy(&s_gv[s_gv_n], fill, (size_t)nf * sizeof fill[0]);
+    s_gv_n += nf;
+    return n0;
+}
+
+/* Size, colour and opacity, on the screen-space triangles: each triangle grows about the point where the picture's centre lands. */
+static void sqm_edit_verts(Nv2aGpuState *st)
+{
+    static int said;
+    float rgb[3], k = (float)g_sqm_size / 100.0f, op = (float)g_sqm_op / 100.0f;
+    uint32_t i, j, n_dim = 0;
+    sqm_rgb(rgb);
+    if (said < 3) {
+        said++;
+        fprintf(stderr, "[SQMARK] verts %u idx %u use_rc %d d0 %.2f %.2f %.2f %.2f pos %.1f %.1f uv %.2f %.2f depth %d\n",
+                s_gv_n, s_gi_n, st->use_rc, s_gv[0].d0[0], s_gv[0].d0[1], s_gv[0].d0[2], s_gv[0].d0[3],
+                s_gv[0].pos[0], s_gv[0].pos[1], s_gv[0].tex[0][0], s_gv[0].tex[0][1], (int)st->rs.depth_test_enable);
+    }
+    for (i = 0; k != 1.0f && i + 3 <= s_gv_n; i += 3) {
+        Nv2aGpuVertex *v = &s_gv[i];
+        float u[3], w[3], du1, dv1, du2, dv2, det, a, b, cx, cy, mu, mw;
+        for (j = 0; j < 3; j++) {
+            float q = v[j].tex[0][3] != 0.0f ? v[j].tex[0][3] : 1.0f;
+            u[j] = v[j].tex[0][0] / q;
+            w[j] = v[j].tex[0][1] / q;
+        }
+        du1 = u[1] - u[0]; dv1 = w[1] - w[0]; du2 = u[2] - u[0]; dv2 = w[2] - w[0];
+        det = du1 * dv2 - du2 * dv1;
+        if (fabsf(det) < 1e-6f)
+            continue;
+        mu = 0.5f * (fminf(fminf(u[0], u[1]), u[2]) + fmaxf(fmaxf(u[0], u[1]), u[2]));      /* the picture's centre, whatever the units */
+        mw = 0.5f * (fminf(fminf(w[0], w[1]), w[2]) + fmaxf(fmaxf(w[0], w[1]), w[2]));
+        a = ((mu - u[0]) * dv2 - du2 * (mw - w[0])) / det;
+        b = (du1 * (mw - w[0]) - (mu - u[0]) * dv1) / det;
+        cx = v[0].pos[0] + a * (v[1].pos[0] - v[0].pos[0]) + b * (v[2].pos[0] - v[0].pos[0]);
+        cy = v[0].pos[1] + a * (v[1].pos[1] - v[0].pos[1]) + b * (v[2].pos[1] - v[0].pos[1]);
+        for (j = 0; j < 3; j++) {
+            v[j].pos[0] = cx + (v[j].pos[0] - cx) * k;
+            v[j].pos[1] = cy + (v[j].pos[1] - cy) * k;
+        }
+    }
+    if (g_sqm_shape > 0) {
+        n_dim = sqm_fill_pass(st);
+        if (n_dim)
+            st->rs.depth_write = 0;                      /* the full copy sits at the same depth as the dim one: it must not fail the depth test against it */
+    }
+    if (g_sqm_op != 100 || g_sqm_shape > 0) {   /* the picture is white: texel x vertex colour is the whole look */
+        float amax = 0.0f;
+        for (i = 0; i < s_gv_n; i++)
+            amax = fmaxf(amax, s_gv[i].d0[3]);
+        for (i = 0; i < s_gv_n; i++) {
+            if (g_sqm_shape > 0) {                       /* our shapes wear the player's colour; only the star shows health by colour */
+                s_gv[i].d0[0] = rgb[0]; s_gv[i].d0[1] = rgb[1]; s_gv[i].d0[2] = rgb[2];
+            }
+            s_gv[i].d0[3] = (amax > 0.01f ? s_gv[i].d0[3] : 1.0f) * op;      /* a whole batch without alpha: the game blends it elsewhere */
+            if (i < n_dim)
+                s_gv[i].d0[3] *= 0.30f;                  /* the empty part of the shape */
+        }
+        st->use_rc = 0;
+        st->textured = 1;
+    }
+}
+
 static void raster_batch_program(void)
 {
     int fast = 0;
     s_gvs = 0;
+    s_vin = s_vin_own;
+    s_gi = s_gi_own;
+    s_geo_hit = NULL;
+    s_geo_card = NULL;
+    s_geo_key = 0;
     uint32_t i, n = s_gpu.idx_count;
     if (s_fp_on > 0) {
         s_gp_t = __rdtsc();
@@ -6298,6 +15636,40 @@ static void raster_batch_program(void)
         /* The distinct vertices, in first-use order; then all of them at
          * once on the pool; then every index takes its vertex's result. */
         uint32_t nu = 0;
+        /* The GPU runs the program (RECOMP_GPU_VS=0: the CPU does). */
+        static int gvs_env = -1;
+        uint32_t bpp = surface_bpp();
+        int gpu_runs;
+        if (gvs_env < 0) {
+            /* On unless RECOMP_GPU_VS=0 (played through on MoH: European
+             * Assault's heaviest scenes, 2026-10-23). */
+            const char *e = getenv("RECOMP_GPU_VS");
+            gvs_env = !(e && e[0] == '0');
+        }
+        nv2a_vsh_prepare();
+        s_u_used = nv2a_vsh_inputs_used();     /* decoded here, not on the pool */
+        s_u_failed = 0;
+        gpu_runs = gvs_env && gpu_on() && !backend_draws() && (bpp == 2 || bpp == 4)
+                   && nv2a_gpu_program_ok() && !sqm_batch_edit();
+        if (gpu_runs && s_ftrace != 2) {
+            uint32_t pn, pv;
+            nv2a_vsh_program(&pn, &pv);
+            if (pn > 9u)                       /* (the 3 and 9 instruction programs are the HUD's, which hud_batch_k edits) */
+                s_geo_hit = geo_find(n, s_u_used);
+        }
+        if (s_geo_hit) {
+            uint32_t a, k = 0;
+            for (a = 0; a < NV2A_VSH_INPUTS; a++)
+                s_vin_slot[a] = (s_u_used & (1u << a)) ? k++ : 0;
+            s_geo_card = &s_geo_hit->g;
+            s_vin_nused = s_geo_hit->g.nused;
+            s_vin = (float (*)[4])s_geo_hit->g.vin;
+            s_vin_n = s_u_n = nu = s_geo_hit->g.nv;
+            s_gvs = 1;
+            s_gvs_check = 0;
+            GP_MARK(0);
+            goto have_inputs;
+        }
         for (i = 0; i < n; i++) {
             uint32_t ix = s_gpu.idx[i], h = (ix ^ (ix >> 12)) & (VCACHE - 1);
             if (vc_batch[h] == batch_no && vc_idx[h] == ix) {
@@ -6311,30 +15683,18 @@ static void raster_batch_program(void)
             vc_slot[h] = nu++;
         }
         GP_MARK(0);
-        nv2a_vsh_prepare();
-        s_u_used = nv2a_vsh_inputs_used();     /* decoded here, not on the pool */
-        s_u_failed = 0;
         {
-            /* The GPU runs the program (RECOMP_GPU_VS=0: the CPU does). */
-            static int gvs_env = -1;
-            uint32_t bpp = surface_bpp(), a, k = 0;
-            if (gvs_env < 0) {
-                /* On unless RECOMP_GPU_VS=0 (played through on MoH: European
-                 * Assault's heaviest scenes, 2026-10-23). */
-                const char *e = getenv("RECOMP_GPU_VS");
-                gvs_env = !(e && e[0] == '0');
-            }
-            if (gvs_env && gpu_on() && !backend_draws() && (bpp == 2 || bpp == 4)
-                && nv2a_gpu_program_ok()) {
+            uint32_t a, k = 0;
+            if (gpu_runs) {
                 uint32_t pn, pv;
                 nv2a_vsh_program(&pn, &pv);
                 for (a = 0; a < NV2A_VSH_INPUTS; a++)
                     s_vin_slot[a] = (s_u_used & (1u << a)) ? k++ : 0;
                 s_vin_nused = k ? k : 1;
                 if ((size_t)nu * s_vin_nused > s_vin_cap) {
-                    free(s_vin);
+                    free(s_vin_own);
                     s_vin_cap = (uint32_t)((size_t)nu * s_vin_nused * 2);
-                    s_vin = (float (*)[4])malloc((size_t)s_vin_cap * 16);
+                    s_vin = s_vin_own = (float (*)[4])malloc((size_t)s_vin_cap * 16);
                     if (!s_vin)
                         s_vin_cap = 0;
                 }
@@ -6377,6 +15737,7 @@ static void raster_batch_program(void)
                 }
             }
         }
+        have_inputs:
         GP_MARK(1);
         if (!s_gvs) {
             if (nu >= NV_VS_MT_MIN && raster_pool_size() > 1)
@@ -6388,7 +15749,6 @@ static void raster_batch_program(void)
         }
         {
             static int huge = -1;
-            uint32_t bpp = surface_bpp();
             if (huge < 0)
                 huge = getenv("RECOMP_HUGE_TRI") != NULL;
             if (!s_uflag)
@@ -6540,9 +15900,18 @@ static void raster_batch_program(void)
         note_texture_use();
 
     GP_MARK(3);
-    if (s_gvs)
-        gvs_assemble(n);
-    else if (fast) {
+    if (s_gvs) {
+        if (s_geo_hit) {
+            s_gi = (uint32_t *)s_geo_hit->g.gi;
+            s_gi_n = s_geo_hit->g.ngi;
+            s_gpu.xf_drawn += s_geo_hit->tris;
+            s_gpu.tris_drawn += s_geo_hit->tris;
+        } else {
+            gvs_assemble(n);
+            geo_store(n);
+        }
+        geo_report();
+    } else if (fast) {
         /* RECOMP_GPU_CHECK_FAST: draw the batch the old way as well and
          * compare, vertex for vertex, what the GPU would be given. */
         static int check = -1;
@@ -6903,6 +16272,31 @@ static void draw_primitive(void)
         uint32_t t0 = s_gpu.tris_drawn;
         uint64_t p0 = s_px_count;
         raster_batch();
+        {   /* OBJECT PROBE (F1 row): one presented frame's draws, with the pixels each wrote (px 0 = drawn but nothing visible) */
+            extern volatile long g_draw_probe;
+            static uint32_t pstart, pn;
+            if (g_draw_probe) {
+                if (g_draw_probe == 1) {
+                    g_draw_probe = 2;
+                    pstart = s_gpu.flips + 1;
+                    pn = 0;
+                }
+                if (s_gpu.flips == pstart) {
+                    if (pn++ < 4000)
+                        fprintf(stderr, "[DRAWPROBE] #%u prim %u n %u tex %08X %ux%u z %u/%X/%u blend %u tris %u px %llu%s\n",
+                                pn, s_gpu.prim, s_gpu.idx_count, s_gpu.texs[0].valid ? s_gpu.texs[0].offset : 0u,
+                                s_gpu.texs[0].width, s_gpu.texs[0].height, s_gpu.depth_test, s_gpu.depth_func,
+                                s_gpu.depth_mask, s_gpu.blend_enable, s_gpu.tris_drawn - t0,
+                                (unsigned long long)(s_px_count - p0), (s_gpu.xf_mode & 3) == 2 ? " prg" : " ffp");
+                    if (pn <= 4000 && (s_gpu.xf_mode & 3) == 2 && s_xf && s_gpu.idx_count)
+                        fprintf(stderr, "[DRAWPROBE]     v0 %.1f %.1f %.1f %.1f\n", s_xf[0].pos[0], s_xf[0].pos[1], s_xf[0].pos[2],
+                                s_xf[0].pos[3]);
+                } else if (s_gpu.flips > pstart) {
+                    fprintf(stderr, "[DRAWPROBE] frame %u done: %u draws\n", pstart, pn);
+                    g_draw_probe = 0;
+                }
+            }
+        }
         if (s_ftrace == 2) {
             fprintf(stderr, "[FTRACE] %s prim %u n %u surf %08X %ux%u+%u+%u"
                     " pitch %u | tex %s %08X %ux%u fmt %02X | blend %u %X/%X"
@@ -7495,10 +16889,8 @@ uint32_t nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, int noninc,
         return count;
     }
     if (!noninc && method >= 0x0B80 && method + (count - 1) * 4 < 0x0C00) {
-        for (i = 0; i < count; i++) {
-            s_reg[(method + i * 4) / 4] = w[i];
-            nv2a_vsh_constant_word(w[i]);
-        }
+        memcpy(&s_reg[method / 4], w, (size_t)count * 4);
+        nv2a_vsh_constant_words(w, count);
         return count;
     }
     return 0;
@@ -7818,6 +17210,14 @@ static void exec_method_impl(uint32_t subch, uint32_t method, uint32_t param)
             fprintf(stderr, "[FTRACE] clear %X surf %08X %ux%u colour %08X%c",
                     param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                     s_gpu.clear_color, 10);
+        if ((param & 0x01) && s_gpu_on > 0 && nv2a_gpu_pd_on())
+            gpu_batch_flush();                  /* the world's last batch must be in the depth plane before the puff depth copy (nv2a_gpu_clear) */
+        if ((param & 0x01) && s_gpu_on > 0)
+            dcr_at_clear();
+        if ((param & 0x01) && s_gpu_on > 0)
+            cpb_at_clear();                     /* his own body, if the border was not met */                     /* severed pieces not drawn yet this frame: now, while the world's depth is still there */
+        if ((param & 0x01) && s_gpu_on > 0)
+            cpb_co_clear();                     /* co-op: the other player's body at the end of a half's world */
         clear_surface(param);
         /* The software depth buffer is only read by the CPU rasteriser; with
          * the host GPU drawing it was a 5 MB fill for nothing, 20 times a
@@ -7888,12 +17288,38 @@ static void exec_method_impl(uint32_t subch, uint32_t method, uint32_t param)
             s_gpu.idx[s_gpu.idx_count++] = param;
         break;
     case NV097_NO_OPERATION:
+        /* CO-OP split HUD markers (mygame coop.c, written like the weapon ones): 0x57504C14 player 1's HUD follows (top half),
+         * 0x57504C16 player 2's (bottom half), 0x57504C18 the end */
+        if (param == 0x57504C14u || param == 0x57504C16u || param == 0x57504C18u) {
+            if (param == 0x57504C14u)
+                cpb_co_marker(cpb_co_h, 3);         /* both worlds are over: a body that found no place in the bottom half yet goes in now */
+            g_nv_coop_hud = param == 0x57504C14u ? 1 : param == 0x57504C16u ? 2 : 0;
+            return;
+        }
         /* The weapon pass markers (recomp_manual.c wpn_mark): 0x57504C12 begin, 0x57504C10 end (the low five bits are never 1 or 5,
          * which D3D's own software methods use). Taken here, before the swap interval below would read them as one. */
         if ((param & 0xFFFFFF00u) == 0x57504C00u) {
             g_nv_wpn_pass = (int)((param >> 1) & 1u);
-            if (g_nv_wpn_pass)
+            if (g_nv_wpn_pass) {
+                g_nv_wpn_seq = (int)((param >> 5) & 7u);
                 g_wpn_marks++;
+                if (nv2a_gpu_ao_level() > 0) {
+                    if (s_gpu_on > 0)
+                        gpu_batch_flush();          /* the world's last batch must reach the GPU before the AO reads the depth */
+                    nv2a_gpu_ao_pass();             /* the world is drawn: ambient occlusion goes over it before the weapon and the HUD */
+                }
+                cpb_pass_begin();                   /* his own body (single player, "Player body"): after the world, before the weapon and the HUD */
+                if (s_dc_n && s_dcr && s_dcr_in_flip != s_gpu.flips)
+                    s_dcr_where[2]++;               /* severed pieces: NOT redrawn here any more - the depth is already cleared for the weapon, they showed through walls */
+            } else if (s_gpu_on > 0) {
+                int pd = nv2a_gpu_pd_on(), fl = nv2a_gpu_filter_active();
+                if (pd || fl)
+                    gpu_batch_flush();              /* the weapon is in the depth plane: keep a copy for the blood / smoke shaders, before the HUD writes there */
+                if (pd)
+                    nv2a_gpu_pd_late();
+                if (fl)
+                    nv2a_gpu_filter_pass();         /* the screen filter: over the finished world and gun, the HUD is drawn after it */
+            }
             return;
         }
         /* Non-zero, it is one of D3D's software methods, which the GPU traps

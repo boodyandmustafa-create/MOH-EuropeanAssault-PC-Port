@@ -13,6 +13,29 @@ Video|الصورة
 Gameplay|اللعب
 HUD|واجهة اللعب HUD
 Effects|المؤثرات
+ScreenFX|مؤثرات الشاشة
+Screen effects|مؤثرات الشاشة
+Image|جودة الصورة
+World|العالم
+Display|العرض
+Blood|الدم
+Weather|الطقس
+Explosions|الانفجارات
+Weapon|السلاح
+Combat|القتال
+Movement|الحركة
+Other|أخرى
+HUD elements|عناصر الواجهة
+Crosshair and hit marker|المصوّبة وعلامة الإصابة
+Customize HUD|تخصيص الواجهة
+Edge fog density|كثافة ضباب الحواف
+Edge fog width|امتداد ضباب الحواف
+Rain drop blur|تمويه داخل القطرات
+strength of condensation around the edges (0 = off)|كثافة التكثّف على حواف الشاشة (0 لإيقافه)
+how far the fog extends from the edges (0 = off)|مدى امتداد الضباب من الحواف (0 لإيقافه)
+softens the image inside each drop (0 = sharp)|درجة تمويه الصورة داخل كل قطرة (0 لصورة واضحة)
+Filters|الفلاتر
+Rain drops|قطرات المطر
 Audio|الصوت
 Mods and tools|التعديلات والأدوات
 Cheats|الغش
@@ -38,7 +61,27 @@ Highest|الأعلى
 Fog distance|مسافة الضباب
 Anisotropic filtering|الترشيح متباين الخواص
 FXAA anti-aliasing|تنعيم الحواف FXAA
-Super Accuracy|الدقة الفائقة
+Gamma|غاما (Gamma)
+Contrast|التباين (Contrast)
+Brightness|السطوع (Brightness)
+Saturation|قوة الألوان (Saturation)
+Ambient occlusion|الانسداد المحيطي (Ambient Occlusion)
+live; soft contact shadows where surfaces meet (corners, under crates, behind props), made from the game's own depth. Runs on the world only, not the weapon or the HUD. Low / Medium / High = more samples and a wider reach, each costs frames. Smoke and effects drawn before the weapon get a little shade too|فوري؛ ظلال ناعمة عند التقاء الأسطح (الزوايا، تحت الصناديق، خلف الأغراض) تُحسب من عمق اللعبة نفسه. تعمل على العالم فقط لا السلاح ولا الواجهة. منخفض / متوسط / عالٍ = عينات أكثر ومدى أوسع، وكلٌّ يكلف إطارات. الدخان والمؤثرات المرسومة قبل السلاح تأخذ ظلاً خفيفاً أيضاً
+Parallax|الإزاحة العمقية (Parallax)
+live; walls, floors and ground get real depth when seen at an angle (stones, bricks, cracks). Low = one shifted sample, Medium and High search through layers and cost more frames. First visit of a place compiles a shader, so the first moments can stutter|فوري؛ الجدران والأرض تظهر بعمق حقيقي عند النظر إليها بزاوية (حجارة، طوب، شقوق). منخفض = عينة واحدة مزاحة، متوسط وعالٍ يبحثان عبر طبقات ويكلفان إطارات أكثر. أول زيارة لمكان تُجمّع shader فقد يحدث تقطيع في اللحظات الأولى
+Specular surfaces|الأسطح اللامعة (Specular)
+Screen filter|فلتر الشاشة
+live; a film look over the world and the gun (the HUD stays clean): 35mm / 16mm film grain, 1940 newsreel (black and white, dust, flicker), bleach bypass, desaturated steel blue, vignette, chromatic aberration. One at a time. Pick one and a preview picture appears below, changing as you move through the choices. One extra full-screen pass while it is on|فوري؛ مظهر سينمائي فوق العالم والسلاح (الـ HUD يبقى نظيفاً): حبيبات فيلم 35mm / 16mm، جريدة اخبارية 1940 (أبيض وأسود مع غبار ووميض)، تجاوز التبييض، أزرق فولاذي باهت، تعتيم الأطراف، الزيغ اللوني. واحد فقط في كل مرة. اختر واحداً فتظهر صورة معاينة بالأسفل تتغير وانت تتنقل بين الخيارات. تمريرة اضافية واحدة بكامل الشاشة وهو مفعّل
+35mm film grain|حبيبات فيلم 35mm
+16mm film grain|حبيبات فيلم 16mm
+1940 newsreel|جريدة اخبارية 1940
+Bleach bypass|تجاوز التبييض (Bleach bypass)
+Steel blue|ازرق فولاذي
+Vignette|تعتيم الأطراف (Vignette)
+Chromatic aberration|الزيغ اللوني (Chromatic aberration)
+Filter strength|قوة الفلتر
+live; how strong the chosen filter is. Only listed while a filter is on|فوري؛ مدى قوة الفلتر المختار. يظهر فقط والفلتر مفعّل
+live; Sunlight glints on world surfaces. Higher levels make highlights brighter and sharper.|فوري؛ لمعان الشمس على أسطح البيئة. تزيد المستويات الأعلى شدة اللمعان وحدّته.
 Explosion size|حجم الانفجارات
 live; grenades, rockets, tank shells, barrels get a bigger fireball, smoke and debris. The blast damage is not changed|فوري؛ القنابل والصواريخ وقذائف الدبابات والبراميل تعطي كرة نار ودخاناً وحطاماً أكبر. ضرر الانفجار لا يتغير
 Blood amount|كمية الدم
@@ -51,10 +94,33 @@ Blood hue|درجة لون الدم
 Blood saturation|تشبّع لون الدم
 Blood brightness|سطوع لون الدم
 choose Custom first|اختر مخصص أولاً
+Blood style|شكل الدم
+3D = real animated blood puffs that drift and evaporate (replaces Blood amount)|دم ثلاثي الأبعاد متحرك يتطاير ويتبخر (يستبدل كمية الدم)
+Blood puff amount|كمية جزيئات الدم
+Blood puff size|حجم جزيئات الدم
+Blood pattern|نمط الرذاذ
+Blood jet|نفث الدم من الخلف
+choose Blood style 3D first|اختر شكل الدم 3D أولاً
+live; how many blood particles each hit throws (Blood style 3D / 3D smoke)|مباشر؛ عدد جزيئات الدم في كل إصابة (شكل الدم 3D)
+live; the size of the blood puffs (Blood style 3D / 3D smoke)|مباشر؛ حجم جزيئات الدم (شكل الدم 3D)
+live; the shape of the splash: Random mixes burst, jet and fan (Blood style 3D)|مباشر؛ شكل الرذاذ: عشوائي يخلط الانفجار والنفث والمروحة
+live; blood that leaves the far side of the body along the bullet's line: Off / Short / Normal / Long (Blood style 3D)|مباشر؛ دم يخرج من الجهة الأخرى من الجسم على خط الرصاصة: إيقاف / قصير / عادي / طويل
+Very low|منخفض جداً
+Lots|كثير
+Extreme|شديد
+Random|عشوائي
+Burst|انفجار
+Jet|نفث
+Fan|مروحة
+Short|قصير
+Long|طويل
+3D|ثلاثي الأبعاد
+3D smoke|ثلاثي الأبعاد (دخاني)
+Game|اللعبة
 Blood duration|مدة بقاء الدم
 seconds the spray stays; Auto = by amount|ثوانٍ يبقى فيها الرذاذ؛ تلقائي = حسب الكمية
 Auto|تلقائي
-Keep corpses (experimental)|إبقاء الجثث (تجريبي)
+Keep corpses|إبقاء الجثث
 bodies that stay on the ground|الجثث التي تبقى على الأرض
 Corpse fix (60 Hz physics)|إصلاح تطاير الجثث (فيزياء 60 هرتز)
 live; On stops dead bodies flying into the air at high frame rates, but it can freeze or crash the game. Off: bodies may fly, no freeze|فوري؛ التشغيل يمنع تطاير الجثث في الهواء عند الإطارات العالية لكنه قد يجمّد اللعبة أو يسبب كراش. الإيقاف: قد تتطاير الجثث بلا تجمد
@@ -63,11 +129,35 @@ Screen blood|دم على الشاشة
 splatters on your view when an enemy is hit close|بقع دم على شاشتك عند إصابة عدو قريب
 Blood stains|بقع الدم على الجدران والأرض
 live; blood on walls and floor when a soldier is hit, when one dies and when you are hurt. Low = deaths only|فوري؛ بقع دم على الجدران والأرض عند إصابة جندي أو موته أو إصابتك. منخفض = عند الموت فقط
+Blood pools|برك الدم
+live; a dead soldier's blood spreads into a pool under him (it fills slowly, runs round obstacles and downhill, and ends as a flat ragged pool), then dries into a thin reddish film that shows the floor through it. The blood that spurts from a severed head or limb leaves marks where it lands. Off = the old flat decal pool|فوري؛ دم الجندي القتيل ينتشر ببطء ويكوّن بركة تحته (تدور حول العوائق وتنزل مع الانحدار وتنتهي بحافة غير منتظمة)، ثم تجف وتصير طبقة حمراء خفيفة ترى الأرض من خلالها. والدم الذي ينفث من رأس أو طرف مقطوع يترك آثاراً في مكان وقوعه. إطفاؤه يرجع بقعة الدم المسطحة القديمة
 Stain limit|حد البقع
 how many blood stains and bullet holes stay on the walls and floor before the oldest start to vanish (the game itself keeps 100). More = longer-lasting blood but a little less speed when it fills up. Applies at the next level load|كم بقعة دم وثقب رصاص تبقى على الجدران والأرض قبل أن تبدأ الأقدم بالاختفاء (اللعبة نفسها تحتفظ بـ 100). الأكثر = دم يبقى أطول لكن سرعة أقل قليلاً عند الامتلاء. يُطبَّق عند تحميل المستوى التالي
 Screen dirt|غبار وأتربة على الشاشة
 dust and dirt on your view when an explosion is near|غبار وأتربة على شاشتك عند انفجار قريب
 Screen rain|قطرات المطر على الشاشة
+Screen rain style|شكل قطرات المطر
+Water lens = real drops that bend the picture, slide and merge; Classic = the old flat drops|عدسة مائية = قطرات حقيقية تكسر الصورة وتنزلق وتندمج؛ كلاسيكي = القطرات المسطحة القديمة
+Rain drop size|حجم قطرات المطر
+size of the water drops on your view (Water lens style)|حجم قطرات الماء على شاشتك (نمط العدسة المائية)
+Rain drop amount|كمية قطرات المطر
+how many drops gather on your view|كم قطرة تتجمع على شاشتك
+Rain drop speed|سرعة نزول القطرات
+how fast the big drops run down|سرعة انزلاق القطرات الكبيرة
+Rain drop bending|انكسار الصورة في القطرات
+how strongly a drop bends the picture behind it|مدى كسر القطرة للصورة خلفها
+Rain fine mist|الرذاذ الناعم
+the tiny droplets that sit between the big drops (0 = none)|القطيرات الصغيرة بين القطرات الكبيرة (0 = بدون)
+Rain highlight|لمعان القطرات
+how bright the shine on each drop is|مدى سطوع اللمعة على كل قطرة
+Rain edge dark|ظلمة حافة القطرة
+how dark the rim round each drop is|مدى عتمة الحافة حول كل قطرة
+Rain shadow|ظل القطرة
+how strong the shadow under each drop is (on the screen)|قوة الظل تحت كل قطرة (على الشاشة)
+Clear circle|دائرة صافية
+a circle in the middle of the screen that stays free of drops; the number is its size|دائرة في وسط الشاشة تبقى خالية من القطرات؛ الرقم هو حجمها
+Water lens|عدسة مائية
+Classic drops|قطرات كلاسيكية
 Rain|المطر
 the game's own rain; Off = none, and the rows below are greyed out|المطر الذي في اللعبة نفسها؛ إيقاف = لا مطر، والصفوف أدناه معطّلة
 turn Rain on first|شغّل المطر أولاً
@@ -91,6 +181,13 @@ next level load|عند تحميل المرحلة التالية
 Low|قليل
 High|كثير جداً
 Normal|عادي
+Dead Eye|ديد آي
+Adrenaline mode|وضع الأدرينالين
+Combat messages|رسائل القتال
+Pickup glow|لمعان العناصر
+Ground items pulse softly. Turn off to restore the original floating icons.|تلمع العناصر على الأرض بنبض خفيف. عطّل الخيار لاستعادة الأيقونات العائمة الأصلية.
+live; when an enemy right next to you stops to strike you with a melee attack, time slows to a crawl for 4 seconds and a prompt shows your melee key (PRESS [KEY] TO ENGAGE). Press it in time: his melee hits on you are cancelled and your next melee hit kills him at once. Miss it and the hit lands as usual. Bullets are never affected. The prompt shows for an enemy who stands within 2.6 m, so it can appear for one who is not going to strike. May have problems: if you hit one (the prompt at the wrong time, time stuck slow, a hit that still lands after you pressed), please describe what happened and report it|فوري؛ لما عدو قريب منك يتوقف ليضربك بضربة اشتباك، يتباطأ الوقت كثيراً لمدة 4 ثوانٍ وتظهر علامة زر الاشتباك عندك (PRESS [KEY] TO ENGAGE). اضغط في الوقت: تُلغى ضربات اشتباكه عليك وضربتك التالية بالاشتباك تقتله فوراً. إن تأخرت تنزل الضربة كالمعتاد. الرصاص لا يتأثر أبداً. العلامة تظهر لأي عدو على بعد 2.6 متر أو أقل، فقد تظهر لعدو لا ينوي الضرب. قد تواجه مشاكل: إذا صادفت واحدة (علامة في وقت غير مناسب، الوقت يبقى بطيئاً، ضربة تنزل بعد أن ضغطت) اشرح ما حدث وبلّغ عنها
+live; Normal = the game's own adrenaline. Dead Eye = with a full meter, activating it slows time to a crawl; every fire press puts a red X where you aim (as many as the magazine holds, up to 12); press the adrenaline button again and the camera turns to each X in order and fires one bullet at each. May have problems (heavy and one-shot guns are not reliable yet): if you hit one, please report it|فوري؛ عادي = أدرينالين اللعبة الأصلي. ديد آي = عند امتلاء المقياس وتفعيله يتباطأ الوقت كثيراً؛ كل ضغطة إطلاق تضع علامة X حمراء حيث تصوّب (بعدد طلقات المخزن، حتى 12)؛ اضغط زر الأدرينالين مرة أخرى فتدور الكاميرا إلى كل علامة بالترتيب وتطلق طلقة عليها. قد تواجه مشاكل (الأسلحة الثقيلة وأسلحة الطلقة الواحدة غير موثوقة بعد): إن واجهت واحدة فأبلغ عنها
 More|أكثر
 Lots|كثير
 Extreme|مفرط
@@ -110,6 +207,10 @@ live; a countdown on screen from the moment a grenade is armed until it goes off
 Grenade timer|عدّاد القنبلة
 Show|إظهار
 Hide|إخفاء
+Sprint only|عند الركض فقط
+Stamina bar style|شكل شريط التحمل
+Ring|حلقة
+Capsule|كبسولة
 Sprint duration|مدة الركض
 Rest to recover|الراحة للتعافي
 Language|لغة اللعبة
@@ -138,6 +239,9 @@ restarts the game|يعيد تشغيل اللعبة
 restart to apply|أعد التشغيل للتطبيق
 On|تشغيل
 Off|إيقاف
+First person|منظور أول
+Over the shoulder|فوق الكتف
+Unlimited|غير محدود
 Never show|عدم العرض
 Play, game's own skip|تشغيل، تخطي اللعبة نفسها
 Play, button skips|تشغيل، الزر يتخطى
@@ -202,8 +306,31 @@ Enemy count (heavy)|عدد الأعداء (ثقيل)
 applies at the next mission load; x2 to x5 times the enemies that spawn points create (max x5), on every difficulty. Heavy: costs frames, keep it low on a slower PC|يسري عند تحميل المهمة التالية؛ من x2 إلى x5 أضعاف الأعداء الذين تنتجهم نقاط الظهور (الحد x5)، على كل مستويات الصعوبة. ثقيل: يكلّف إطارات، فاجعله منخفضاً على الجهاز الأضعف
 Enemy grenades|قنابل الأعداء
 live; enemies that are shooting at you throw a grenade from time to time: Low about every 20 s, Medium 12 s, High 7 s, at most one in the air. No throw animation, the grenade appears at the soldier's hand|فوري؛ الأعداء الذين يطلقون النار عليك يرمون قنبلة بين فترة وأخرى: منخفض كل 20 ثانية تقريباً، متوسط 12 ثانية، عالٍ 7 ثوانٍ، وقنبلة واحدة فقط في الهواء. لا توجد حركة رمي، تظهر القنبلة عند يد الجندي
+Enemy grenade icon|أيقونة قنبلة العدو
+live; a warning triangle for every enemy grenade in the air (5 grenades = 5 icons) on a ring round the screen centre, in the direction of the grenade; yellow turning red as the fuse runs down. Works only while Enemy grenades is on|فوري؛ مثلث تحذير لكل قنبلة عدو في الهواء (5 قنابل = 5 أيقونات) على حلقة حول مركز الشاشة باتجاه القنبلة، ويتحول من الأصفر إلى الأحمر مع اقتراب الانفجار. يعمل فقط عندما تكون قنابل الأعداء مفعّلة
 Medium|متوسط
 Damage mode|نمط الضرر
+Armor|الدرع
+Manual reload|إعادة التحميل اليدوية
+live; On = an empty magazine is not reloaded by the game: you press the Reload button yourself. When Auto switch weapon is on, the switch then happens only when the weapon has no rounds left at all (magazine and reserve). Off = the game reloads by itself|فوري؛ تشغيل = اللعبة لا تعيد تعبئة المخزن الفارغ من تلقاء نفسها: تضغط زر إعادة التحميل بنفسك. وعند تفعيل تبديل السلاح التلقائي يحدث التبديل فقط عندما لا يبقى في السلاح أي طلقة (المخزن والاحتياطي). إيقاف = اللعبة تعيد التحميل تلقائياً
+Heal animation|حركة العلاج
+live; using a medkit plays a first-person animation and your health rises only when it ends. The animation follows your health: red (under a quarter) = a morphine syrette in the chest; yellow or green but not full = a bandage wrapped round the arm. Off = the instant medkit. Fire, aim and jump are held back while it plays; walking and looking stay|فوري؛ استخدام الحقيبة الطبية يشغّل حركة بمنظور اللاعب وترتفع صحتك فقط عند انتهائها. الحركة تتبع صحتك: أحمر (أقل من الربع) = إبرة مورفين في الصدر؛ أصفر أو أخضر وغير مكتمل = ضمادة تُلفّ حول الذراع. إيقاف = الحقيبة الفورية. يُمنع إطلاق النار والتصويب والقفز أثناءها؛ المشي والنظر يبقيان
+Alternate|بالتناوب
+Morphine|مورفين
+Bandage|ضمادة
+Smoke grenades|القنابل الدخانية
+Smoke grenade|قنبلة دخانية
+Mount weapon|تثبيت السلاح
+live; enemies sometimes drop a steel shield: walk into it and a grey layer covers your green health ring; hits wear the armor down before they touch your health. On = about 1 in 4 of the enemies you kill drops one, and a sure drop after 8 kills without one|فوري؛ الأعداء يُسقطون أحياناً درعاً فولاذياً: امشِ نحوه فتغطي طبقة رمادية حلقة صحتك الخضراء؛ والضربات تستهلك الدرع قبل أن تمس صحتك. مفعّل = يُسقط درعاً نحو واحد من كل 4 أعداء تقتلهم، ودرع مضمون بعد 8 قتلات بلا إسقاط
+Few|قليل
+Many|كثير
+Kill camera|كاميرا القتل
+live; when you kill an enemy (the red X) the camera flies beside him, time slows down, you watch him fall, then the camera comes back to you. Long shots = rifles and snipers at 25 m or more; Every kill = any gun at 5 m or more. Use Kill camera chance to make it rarer. Note: some props and ground details have no collision in the game, so the camera can pass through them|فوري؛ عندما تقتل عدواً (X الحمراء) تطير الكاميرا بجانبه ويتباطأ الوقت فترى العدو يسقط، ثم تعود الكاميرا إليك. طلقات بعيدة = البنادق والقناصات من 25 متراً فأكثر؛ كل قتلة = أي سلاح من 5 أمتار فأكثر. استعمل نسبة كاميرا القتل لتجعلها أقل. ملاحظة: بعض الأشياء وتفاصيل الأرض بلا تصادم في اللعبة، فقد تعبر الكاميرا من خلالها
+Long shots|طلقات بعيدة
+Every kill|كل قتلة
+Kill camera chance|نسبة كاميرا القتل
+live; how often a kill that qualifies really gets the kill camera: 10% to 100% (works only while Kill camera is on)|فوري؛ كم مرة تظهر كاميرا القتل فعلاً للقتلات المؤهلة: من 10% إلى 100% (تعمل فقط عندما تكون كاميرا القتل مفعّلة)
+turn Kill camera on first|شغّل كاميرا القتل أولاً
 Low damage|ضرر منخفض
 Normal: the game's own damage, and a Damage line in mods\weapons works. Low damage: 7 hits (head 3); heavy guns 1 head / 2 body; the mods\weapons Damage line is IGNORED. Live|عادي: ضرر اللعبة الأصلي، وسطر Damage في mods\weapons يعمل. ضرر منخفض: 7 إصابات (الرأس 3)؛ الثقيلة طلقة في الرأس أو طلقتان في الجسم؛ سطر Damage في mods\weapons يُتجاهَل. فوري
 Hit marker|علامة الإصابة
@@ -212,6 +339,9 @@ Auto switch weapon|تبديل السلاح تلقائياً
 live; Empty magazine = the other weapon comes up when the magazine runs empty, instead of the reload. Out of ammo = only when the weapon has no rounds left at all (magazine and reserve)|فوري؛ مخزن فارغ = يظهر السلاح الآخر عندما يفرغ المخزن بدل إعادة التعبئة. نفدت الذخيرة = فقط عندما لا يبقى في السلاح أي رصاص (المخزن والاحتياطي)
 Empty magazine|مخزن فارغ
 Out of ammo|نفدت الذخيرة
+Weight|الوزن
+live; what you carry makes you heavy: the more ammo, grenades and medkits you hold, the slower you walk and run and the faster the sprint tires you. You speed up again as you shoot, throw and heal. Light / Normal / Realistic = how much (at the full load up to 15% / 30% / 45% slower). Off = no weight|فوري؛ ما تحمله يثقّلك: كلما زادت الذخيرة والقنابل وحقائب العلاج معك صرت أبطأ في المشي والجري وتعبت بسرعة أكبر في العدو. وتعود أسرع كلما أطلقت الرصاص ورميت القنابل وتعالجت. خفيف / عادي / واقعي = مقدار التأثير (عند الحمل الكامل حتى 15% / 30% / 45% أبطأ). إيقاف = بلا وزن
+Realistic|واقعي
 Pain sounds|أصوات الألم
 live; a pain sound when a soldier or you are hit, a scream when a soldier dies. Needs your WAV files in the mods folder, sounds, pain (see README there)|فوري؛ صوت ألم عند إصابة جندي أو إصابتك، وصراخ عند موت الجندي. تحتاج ملفات WAV خاصة بك في مجلد mods ثم sounds ثم pain (راجع README هناك)
 Pain volume|مستوى أصوات الألم
@@ -227,13 +357,66 @@ live; in a scope the aim moves in a slow wave while your health is low (red)|ف�
 Scope sway strength|قوة الاهتزاز
 live; 1 = faint, 5 = strong|فوري؛ 1 = خفيف، 5 = قوي
 turn Scope sway on first|فعّل اهتزاز المنظار أولاً
-Weapon lighting|إضاءة السلاح
-live; the weapon you hold reflects the light around you (a street lamp's colour, the sky), shows dust after explosions, blood after close hits and drops in the rain|فوري؛ السلاح بيدك يعكس الضوء حولك (لون مصباح الشارع، السماء)، ويظهر عليه الغبار بعد الانفجارات والدم بعد الإصابات القريبة وقطرات المطر
+Weapon Lighting|إضاءة السلاح
+live; Nearby lights reflect on the weapon. Low, Normal and High allow up to 3, 9 and 15 lights at once. Independent of Specular surfaces.|فوري؛ تنعكس الأضواء القريبة على السلاح. الحد الأقصى 3 مصادر للمستوى المنخفض و9 للعادي و15 للعالي. مستقل عن لمعان الأسطح.
+Weapon blood|دم السلاح
+live; blood on the weapon and hands after you are hit or enemies die close to you|فوري؛ دم على السلاح واليدين بعد إصابتك أو موت أعداء قريبين منك
+Weapon dust|غبار السلاح
+live; dust on the weapon and hands after explosions near you|فوري؛ غبار على السلاح واليدين بعد الانفجارات القريبة منك
+Weapon rain|مطر السلاح
+live; rain drops on the weapon and hands while it rains|فوري؛ قطرات مطر على السلاح واليدين أثناء المطر
 Gun sway|وزن السلاح
 live; the weapon has weight: it lags behind when you turn the camera and catches up with a small swing|فوري؛ للسلاح وزن: يتأخر عن الكاميرا عند التدوير ثم يلحق بها بحركة خفيفة
 Gun sway strength|قوة وزن السلاح
 live; 1 = light and quick, 5 = heavy and slow|فوري؛ 1 = خفيف وسريع، 5 = ثقيل وبطيء
 turn Gun sway on first|فعّل وزن السلاح أولاً
+Camera shake|اهتزاز الكاميرا
+Player body|جسم اللاعب
+live; look down and you see your own chest and legs (first-person body). The body is copied from a squad mate the first time one stands still in view, so it appears after you have seen one; with no squad mates in the level (or none usable) any soldier is used after a few seconds. Static idle pose, hidden when crouched or prone. Costs one extra body draw per frame|فوري؛ انظر للأسفل فترى صدرك وساقيك (جسم اللاعب في المنظور الأول). الجسم ينسخ من أحد رفاق الفريق أول مرة يقف ساكنا أمامك، فيظهر بعد أن ترى واحدا منهم؛ وإن لم يوجد رفاق في المرحلة (أو لم يصلح أحدهم) يؤخذ أي جندي بعد ثوان. وضعية وقوف ثابتة، ويختفي عند الانحناء أو الاستلقاء. يكلف رسم جسم واحد إضافي في كل فريم
+Third person|المنظور الثالث
+live; the camera over your right shoulder, closer while you aim; a scope goes back to first person. F7 in game toggles it. Your own body is shown when Player body is On. The camera comes in when a wall is behind you.|فوري؛ الكاميرا فوق كتفك الأيمن، وتقترب عند التصويب؛ المنظار يرجع للمنظور الأول. زر F7 داخل اللعبة يشغله ويطفئه. يظهر جسمك إذا كان خيار جسم اللاعب مفعلا. تقترب الكاميرا عندما يكون خلفك جدار
+Third person aiming|التصويب في المنظور الثالث
+live; what the camera does when you aim in third person. First person = it goes to your eyes while Aim is held. Over the shoulder = it stays behind you, closer, and what you hit is what is under the crosshair. A scope always opens in first person. F8 in game switches|فوري؛ ماذا تفعل الكاميرا عند التصويب في المنظور الثالث. منظور أول = تنتقل إلى عينيك ما دمت تصوب. فوق الكتف = تبقى خلفك وأقرب، والإصابة تقع حيث علامة التصويب. المنظار يفتح دائما بالمنظور الأول. زر F8 داخل اللعبة يبدل بينهما
+Third person distance|بعد كاميرا المنظور الثالث
+live; how far the camera stays behind you. It still comes in by itself when a wall is behind you|فوري؛ كم تبعد الكاميرا خلفك. ما زالت تقترب وحدها عندما يكون خلفك جدار
+Third person distance (ADS)|بعد كاميرا المنظور الثالث (التصويب)
+live; how far the camera stays behind you while you aim|فوري؛ كم تبعد الكاميرا خلفك أثناء التصويب
+Third person sideways|كاميرا المنظور الثالث جانبا
+live; + = the camera over your right shoulder, 0 = straight behind you, - = over your left shoulder|فوري؛ + = الكاميرا فوق كتفك الأيمن، 0 = خلفك تماما، - = فوق كتفك الأيسر
+Third person height|ارتفاع كاميرا المنظور الثالث
+live; the camera higher (+) or lower (-) than your eyes|فوري؛ الكاميرا أعلى (+) أو أخفض (-) من عينيك
+Third person FOV|مجال رؤية المنظور الثالث
+live; the field of view in third person only. Until you change it, it is the same as FOV. Wider may cost frames|فوري؛ مجال الرؤية في المنظور الثالث فقط. يبقى مثل مجال الرؤية العادي حتى تغيره. الأوسع قد يكلف إطارات
+Third person FOV (ADS)|مجال رؤية المنظور الثالث (التصويب)
+live; the field of view while aiming in third person only. Until you change it, it is the same as FOV (ADS)|فوري؛ مجال الرؤية أثناء التصويب في المنظور الثالث فقط. يبقى مثل مجال رؤية التصويب العادي حتى تغيره
+Gun hold: pose|حمل السلاح: الوضعية
+live; only for the weapon you hold now, and kept for it. How the soldier holds it: Auto = chosen by the weapon, Rifle = two hands, Side magazine = as the Sten, Bazooka = on the shoulder, Pistol = one hand. Look from behind in third person while you change it. Saved in mods\recomp\fpbody\gun_hold.txt|فوري؛ للسلاح الذي تحمله الآن فقط ويحفظ له. كيف يمسكه الجندي: تلقائي = حسب السلاح، بندقية = بيدين، مخزن جانبي = مثل الستين، بازوكا = على الكتف، مسدس = بيد واحدة. انظر من الخلف في المنظور الثالث وأنت تغيره. يحفظ في mods\recomp\fpbody\gun_hold.txt
+Gun hold: sideways|حمل السلاح: جانبا
+live; only for the weapon you hold now, and kept for it. Moves the gun in the soldier's hands: + = to its right, - = to its left|فوري؛ للسلاح الذي تحمله الآن فقط ويحفظ له. يحرك السلاح في يدي الجندي: + = لليمين، - = لليسار
+Gun hold: forward|حمل السلاح: للأمام
+live; only for the weapon you hold now, and kept for it. Moves the gun in the soldier's hands: + = towards the muzzle, - = back towards the shoulder|فوري؛ للسلاح الذي تحمله الآن فقط ويحفظ له. يحرك السلاح في يدي الجندي: + = نحو الفوهة، - = للخلف نحو الكتف
+Gun hold: height|حمل السلاح: الارتفاع
+live; only for the weapon you hold now, and kept for it. Moves the gun in the soldier's hands: + = up, - = down|فوري؛ للسلاح الذي تحمله الآن فقط ويحفظ له. يحرك السلاح في يدي الجندي: + = للأعلى، - = للأسفل
+Gun hold: turn|حمل السلاح: الدوران
+live; only for the weapon you hold now, and kept for it. Turns the gun in the soldier's hands: + = the muzzle to the right, - = to the left|فوري؛ للسلاح الذي تحمله الآن فقط ويحفظ له. يدير السلاح في يدي الجندي: + = الفوهة لليمين، - = لليسار
+Gun hold: muzzle up|حمل السلاح: رفع الفوهة
+live; only for the weapon you hold now, and kept for it. Turns the gun in the soldier's hands: + = the muzzle up, - = the muzzle down|فوري؛ للسلاح الذي تحمله الآن فقط ويحفظ له. يدير السلاح في يدي الجندي: + = الفوهة للأعلى، - = للأسفل
+Gun hold: roll|حمل السلاح: الميلان
+live; only for the weapon you hold now, and kept for it. Rolls the gun about its barrel: + = clockwise as you see it from behind|فوري؛ للسلاح الذي تحمله الآن فقط ويحفظ له. يميل السلاح حول ماسورته: + = مع عقارب الساعة كما تراه من الخلف
+Side magazine|مخزن جانبي
+Rifle|بندقية
+Bazooka|بازوكا
+Pistol|مسدس
+Body back|الجسم للخلف
+live; your own body under the camera: more = the body further back (behind your view), less = further forward. Keypad 9 / 7 in game do the same|فوري؛ مكان جسمك تحت الكاميرا: أكثر = الجسم أبعد للخلف، أقل = أبعد للأمام. أزرار لوحة الأرقام 9 / 7 داخل اللعبة تفعل نفس الشيء
+Body sideways|الجسم للجانب
+live; your own body under the camera: + = to the right, - = to the left. Keypad 3 / 1 in game do the same|فوري؛ مكان جسمك تحت الكاميرا: + = لليمين، - = لليسار. أزرار لوحة الأرقام 3 / 1 داخل اللعبة تفعل نفس الشيء
+Body height|ارتفاع الجسم
+live; your own body under the camera: + = higher, - = lower. Keypad + / - in game do the same|فوري؛ مكان جسمك تحت الكاميرا: + = أعلى، - = أسفل. أزرار لوحة الأرقام + / - داخل اللعبة تفعل نفس الشيء
+Auto lean|الانحناء التلقائي
+Weapon recoil|ارتداد السلاح
+Weapon mounting|تثبيت السلاح
+live; the view shakes with your steps: a soft sway when walking, a stronger and faster shake when sprinting; nothing when standing|فوري؛ تهتز الكاميرا مع خطواتك: تمايل خفيف عند المشي، واهتزاز أقوى وأسرع عند الجري، ولا شيء عند الوقوف
 Freecam|الكاميرا الحرة
 live, in a mission; the camera flies free of your soldier (also the Insert key). WASD fly along the view, mouse turns, Space up, C down, Shift fast, Ctrl slow. Pad: left stick fly, right stick turn, triggers up / down. The weapon is hidden|فوري، داخل المهمة؛ الكاميرا تطير حرة بعيداً عن جنديك (ومفتاح Insert أيضاً). WASD للطيران باتجاه النظر، الماوس للتدوير، Space للأعلى، C للأسفل، Shift سريع، Ctrl بطيء. اليد: العصا اليسرى للطيران، اليمنى للتدوير، الزنادان للأعلى والأسفل. السلاح يختفي
 Freecam world|عالم الكاميرا الحرة
@@ -284,3 +467,49 @@ HUD: Mission timer text|الهود: مؤقت المهمة
 applies at the next mission load (restart the game if nothing changes); Hide moves this part of the HUD off the screen|يسري عند تحميل المهمة التالية (أعد تشغيل اللعبة إن لم يتغير شيء)؛ الإخفاء يبعد هذا الجزء من الواجهة خارج الشاشة
 HUD: Compass markers|الهود: علامات البوصلة
 live; hides the orange / blue / green arrows (objectives and squad mates) that the compass draws|مباشر؛ يخفي الأسهم البرتقالية والزرقاء والخضراء (الأهداف والرفاق) التي ترسمها البوصلة
+Sky|السماء (غيوم، قمر، نجوم)
+Shader preload|تحميل المظللات مسبقاً
+Makes every shader in shader_cache ready while the logos and menus play, so a new place does not slow down or pop in. Applies at the next start; turning it On now starts the work at once. Off = shaders are made when first seen (the old behaviour). Which shaders are known is saved in shader_cache\setups.bin as you play|يجهّز كل مظلل في shader_cache أثناء الشعارات والقوائم، فلا يحدث بطء أو ظهور مفاجئ عند دخول مكان جديد. يسري عند التشغيل التالي؛ تفعيله الآن يبدأ العمل فوراً. متوقف = يُجهَّز المظلل عند أول ظهور له (السلوك القديم). قائمة المظللات المعروفة تُحفظ في shader_cache\setups.bin أثناء اللعب
+live; drawn clouds that drift, a moon and stars over the sky. Stars and moon appear when the level's own sky is dark (night); in rain a grey cloud lid hides them. Pictures are in mods\recomp\sky (clouds.png, stars.png, moon.png) and can be replaced. Only sky pixels are touched|فوري؛ غيوم متحركة وقمر ونجوم تُرسم فوق السماء. النجوم والقمر يظهران حين تكون سماء المرحلة مظلمة (ليل)؛ في المطر يخفيها غطاء غيوم رمادي. الصور في mods\recomp\sky (clouds.png و stars.png و moon.png) ويمكن استبدالها. تُلمس بكسلات السماء فقط
+
+Dismemberment|تقطيع الأوصال
+live; a head shot that kills an enemy blows his head off: the head disappears in a burst of blood. Also works on a body that is shot in the head after death. The game learns which part of the model is the head while soldiers are on screen, so for the first seconds of a level a head may stay whole|فوري؛ الطلقة في الرأس التي تقتل العدو تفجّر رأسه: يختفي الرأس مع رذاذ دم. تعمل أيضا على الجثة إذا أصيبت في الرأس بعد الموت. اللعبة تتعلم أي جزء من النموذج هو الرأس أثناء ظهور الجنود، فقد يبقى الرأس سليما في الثواني الأولى من المرحلة
+Hit marker style|شكل علامة الإصابة
+Hit marker opacity|شفافية علامة الإصابة
+Mouse cursor|مؤشر الماوس
+Crosshair system|نظام المصوّب
+Crosshair style|شكل المصوّب
+Crosshair size|حجم المصوّب
+Crosshair opacity|شفافية المصوّب
+Crosshair colour|لون المصوّب
+Crosshair dot|نقطة المصوّب
+Crosshair dot colour|لون النقطة
+Weapon rain style|شكل قطرات المطر على السلاح
+Water lens = the same real drops as on the screen (bend the picture, slide, merge) on the weapon and hands; Classic = the old painted beads|عدسة مائية = نفس قطرات الشاشة الحقيقية (تكسر الصورة وتنزلق وتندمج) على السلاح واليدين؛ كلاسيكي = الخرز المرسوم القديم
+turn Weapon rain on first|فعّل مطر السلاح أولاً
+Holt voice|صوت هولت
+Holt voice volume|مستوى صوت هولت
+live; Holt shouts when you order the squad forward or back, with the echo of the place you stand in|مباشر؛ يصرخ هولت عندما تأمر الجنود بالتقدم أو العودة، مع صدى المكان الذي تقف فيه
+live; how loud Holt's orders are|مباشر؛ ارتفاع أوامر هولت
+turn Holt voice on first|فعّل صوت هولت أولاً
+Air strike|القصف الجوي
+live; aim at a place and press the Air strike key (V, can be changed in Controls): Holt calls headquarters and a plane bombs a line across the mark. One call, ready again after a minute and a half (and after a restart); not under a roof|مباشر؛ صوّب على مكان واضغط مفتاح القصف (V ويمكن تغييره): يتصل هولت بالقيادة وتقصف طائرة خطاً عبر الهدف. طلعة واحدة تتجدد بعد دقيقة ونصف (ومع إعادة المرحلة)، ولا تُطلب تحت سقف
+Air strike timer|عدّاد القصف الجوي
+live; a small countdown on the right side of the screen while the next air strike is not ready (it goes away once it is). Move or resize it in Customize HUD|مباشر؛ عدّاد صغير على يمين الشاشة ما دام القصف التالي غير جاهز (ويختفي عند الجاهزية). يمكنك نقله أو تكبيره من تخصيص الواجهة
+turn Air strike on first|شغّل القصف الجوي أولاً
+Squad marker|علامة الأصدقاء
+Squad marker shape|شكل علامة الأصدقاء
+Squad marker size|حجم علامة الأصدقاء
+Squad marker opacity|شفافية علامة الأصدقاء
+Squad marker colour|لون علامة الأصدقاء
+Triangle|مثلث
+Double arrow|سهم مزدوج
+Green|أخضر
+White|أبيض
+Blue|أزرق
+Yellow|أصفر
+Cyan|سماوي
+Pause when unfocused|إيقاف اللعبة عند الخروج منها
+live; On = the game stops (and goes quiet) while you are in Windows or another program, and goes on when you come back to it. Off = it keeps running in the background|فوري؛ تشغيل = تتوقف اللعبة (ويسكت الصوت) عندما تكون في ويندوز أو برنامج آخر، وتكمل عند رجوعك إليها. إيقاف = تستمر في العمل في الخلفية
+Wall blood size|حجم دم الجدران
+Blast blood stain|بقعة دم الانفجار

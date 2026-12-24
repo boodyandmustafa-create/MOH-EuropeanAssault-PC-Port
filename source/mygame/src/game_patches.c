@@ -8,6 +8,7 @@
  */
 #include <windows.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #define RECOMP_GENERATED_CODE
 #include "recomp/gen/recomp_funcs.h"
@@ -20,10 +21,26 @@ extern int game_dev_keys(void);                     /* recomp_manual.c: RECOMP_D
  * and go on with the load. The spin never ended under the emulated APU, so
  * the campaign never loaded. */
 #define PATCH_STREAM_STOP_MS 2000u
+#define PATCH_STREAM_QUIET_MS 150u          /* the APU plays none of its voices any more, and DirectSound still says busy */
+extern int apu_voices_active(const uint16_t *v, int n);
+extern void apu_voice_state_text(const uint16_t *v, int n, char *out, size_t cap);
+extern void game_ring_released(void);
+
+/* the APU voices of a DirectSound buffer or stream (interface pointer): the handles, and how many */
+static int patch_ds_voices(uint32_t iface, uint16_t *v, int max)
+{
+    uint32_t m = iface ? MEM32(iface - 0x1C + 0x20) : 0;
+    int n = m ? (int)MEM8(m + 0x64) : 0, i;
+    if (n > max)
+        n = max;
+    for (i = 0; i < n; i++)
+        v[i] = MEM16(m + 0x0C + 2 * i);
+    return n;
+}
 
 void game_patch_00196467(void)
 {
-    DWORD wait_start = 0;
+    DWORD wait_start = 0, quiet_since = 0;
     int still_playing = 0;
     uint32_t ebp = 0;
     ebp = g_ebp;  /* prologue saves caller's frame */
@@ -61,16 +78,28 @@ loc_0019648B: ;
     if (TEST_NZ(_fa, _fb)) {
         /* PATCH: bounded. The APU model does not always report the stream
          * stopped; on the console this takes a few milliseconds. */
-        if (GetTickCount() - wait_start < PATCH_STREAM_STOP_MS) {
+        uint16_t vs[4];
+        int nv = patch_ds_voices(MEM32(0x5239B8), vs, 4), quiet = nv > 0 && !apu_voices_active(vs, nv);
+        DWORD now = GetTickCount();
+        char st[320];
+        if (!quiet)
+            quiet_since = 0;
+        else if (!quiet_since)
+            quiet_since = now ? now : 1;
+        if (now - wait_start < PATCH_STREAM_STOP_MS
+            && !(quiet_since && now - quiet_since >= PATCH_STREAM_QUIET_MS)) {
             RECOMP_BACK_EDGE(0x0019648Fu);
             Sleep(1);
             goto loc_0019647C;
         }
         still_playing = 1;
-        fprintf(stderr, "[PATCH] music stream 0x%08X still playing %u ms after its flush;"
-                        " loading on without releasing it\n",
-                MEM32(0x5239B8), (unsigned)PATCH_STREAM_STOP_MS);
-    }
+        apu_voice_state_text(vs, nv, st, sizeof st);
+        fprintf(stderr, "[PATCH] music stream 0x%08X still busy %u ms after its flush (%s in the APU);"
+                        " loading on without releasing it.%s\n",
+                MEM32(0x5239B8), (unsigned)(now - wait_start), quiet ? "silent" : "playing", st);
+    } else
+        fprintf(stderr, "[PATCH] music stream 0x%08X stopped %u ms after its flush\n",
+                MEM32(0x5239B8), (unsigned)(GetTickCount() - wait_start));
 
 loc_00196491: ;
     /* PATCH: release the stream only once it has stopped. Freed while its
@@ -81,6 +110,7 @@ loc_00196491: ;
         g_ebp = ebp; /* frame stays current across calls */
         g_seh_ebp = ebp;
         PUSH32(esp, 0x0019649Cu); RECOMP_ABI_CALL(0x002EBFE1u, sub_002EBFE1); /* call 0x002EBFE1 */
+        game_ring_released();
     }
 
 loc_0019649C: ;
@@ -224,14 +254,101 @@ static uint64_t patch_tick(int n)
  * (scratchpad hitch.py finds it by name in the PDB). */
 volatile uint32_t g_game_frames;
 
+/* MENU ANIMATIONS (Recomp Settings "Menu animations", ini menu_anim, env RECOMP_MENU_ANIM): 0 Original, 1 Fast (x4), 2 Instant (x16).
+ * The multiplier is applied to the frame time in game_patch_000137C0 while a menu is up. Default Instant. */
+static int s_menuanim = -1;
+int game_menuanim_get(void)
+{
+    if (s_menuanim < 0) {
+        const char *e = getenv("RECOMP_MENU_ANIM");
+        s_menuanim = e && *e ? atoi(e) : 2;
+        if (s_menuanim < 0 || s_menuanim > 2)
+            s_menuanim = 2;
+    }
+    return s_menuanim;
+}
+void game_menuanim_set(int v) { game_menuanim_get(); s_menuanim = v < 0 ? 0 : v > 2 ? 2 : v; }
+int game_menuanim_mult(void)
+{
+    int m = game_menuanim_get();
+    return m == 2 ? 16 : m == 1 ? 4 : 1;
+}
+
+/* PAUSE WHEN THE WINDOW LOSES FOCUS (Recomp Settings "Pause when unfocused", ini pause_unfocus, env RECOMP_PAUSE_UNFOCUS): 0 Off, 1 On (default).
+ * The game thread waits here, once a frame, while another program's window is in front; sound is muted meanwhile; the first frame
+ * after the wait counts as one step so no time jump follows. */
+static int s_pauseunf = -1;
+int game_pauseunf_get(void)
+{
+    if (s_pauseunf < 0) {
+        const char *e = getenv("RECOMP_PAUSE_UNFOCUS");
+        s_pauseunf = e && *e ? (atoi(e) != 0) : 1;
+    }
+    return s_pauseunf;
+}
+void game_pauseunf_set(int v) { game_pauseunf_get(); s_pauseunf = v ? 1 : 0; }
+
+static int pause_other_app_in_front(void)
+{
+    DWORD pid = 0;
+    HWND fg = GetForegroundWindow();
+    if (!fg)
+        return 1;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid != GetCurrentProcessId();
+}
+
+/* waits while paused; returns 1 if it waited (the caller resets its frame step) */
+static int pause_unfocused_wait(void)
+{
+    extern volatile int g_audio_muted;
+    int waited = 0, prev_mute = 0;
+    if (!game_pauseunf_get() || !pause_other_app_in_front())
+        return 0;
+    Sleep(60);                                           /* a short alt-tab through another window is not a pause */
+    if (!pause_other_app_in_front())
+        return 0;
+    prev_mute = g_audio_muted;
+    g_audio_muted = 1;
+    fprintf(stderr, "[PAUSE] another window is in front: game paused\n");
+    while (game_pauseunf_get() && pause_other_app_in_front()) {
+        Sleep(30);
+        waited = 1;
+    }
+    g_audio_muted = prev_mute;
+    fprintf(stderr, "[PAUSE] back in front: game continues\n");
+    return waited;
+}
+
 void game_patch_000137C0(void)
 {
     static uint64_t last_tick;
     int fps = patch_fps();
     g_game_frames++;
+    if (pause_unfocused_wait()) {                        /* the wait must not show up as one huge frame */
+        if (fps)
+            last_tick = patch_tick(fps) - 1;
+        MEM32(0x38DC6C) = MEM32(0x38DC8C) - 1;
+    }
     {
         extern void game_sampler_note_thread(void);
         game_sampler_note_thread();              /* per frame, on the game loop's thread (main.c) */
+    }
+    {
+        extern void game_echo_tick(void);
+        game_echo_tick();                        /* ECHO: room rays, 3 a frame */
+        extern void game_sun_probe(void);
+        game_sun_probe();
+        extern void game_lamp_probe(void);
+        game_lamp_probe();
+    }
+    {
+        extern void game_planes_tick(void);
+        game_planes_tick();                      /* SKY PLANES: the world was not drawn for a moment (menu, loading) -> every plane voice stops */
+        {
+            extern void game_planes_probe(void);
+            game_planes_probe();                 /* SKY PLANES: occlusion rays (4 a frame) for the plane sounds */
+        }
     }
     int _flags = 0; /* fallback flag var */
     uint32_t _fa = 0, _fb = 0;
@@ -260,15 +377,50 @@ void game_patch_000137C0(void)
     {   /* FREECAM with the world frozen: the frame time the caller multiplies in is cut to almost nothing, so the game's
          * clock, physics, AI and scripts stand still while the camera flies (the same caller copy as above, any frame rate) */
         extern int game_freecam_frozen(void);
+        extern int game_deadeye_frozen(void);
+        extern float game_killcam_scale(void);
+        extern float game_deadeye_scale(void);
+        extern float game_qte_scale(void);
+        float kcs = game_killcam_scale() * game_deadeye_scale() * game_qte_scale();   /* KILL CAM / DEAD EYE volley slow motion: 1 normally */
         uint32_t off = 0xFFFFFFFFu, slot;
-        if (game_freecam_frozen()) {
+        int frz = game_freecam_frozen() || game_deadeye_frozen();   /* DEAD EYE marking freezes the world the same way */
+        if (frz || kcs < 0.999f) {
             switch (MEM32(esp)) {
             case 0x000804F3u: case 0x00080B7Cu: off = 0; break;
             case 0x0008073Bu: case 0x000809BEu: case 0x000817B2u: off = 0xC; break;
             }
             slot = esp + 4 + off;
             if (off != 0xFFFFFFFFu && MEMF(slot) > 0.0f && MEMF(slot) < 100.0f)
-                MEMF(slot) = MEMF(slot) * 0.0002f;
+                MEMF(slot) = MEMF(slot) * (frz ? 0.0002f : 1.0f) * (kcs < 0.999f ? kcs : 1.0f);
+        }
+    }
+    {   /* MENU ANIMATIONS (Recomp Settings "Menu animations"): while a menu is up the frame time the caller multiplies in is
+         * scaled up, so the screen-to-screen animations of the menus (Singleplayer -> campaign list ...) play fast or at once */
+        extern int game_menuanim_mult(void);
+        extern int recomp_menu_up(void);
+        int mult = game_menuanim_mult();
+        extern volatile uint32_t g_movie_last_tick;
+        uint32_t movie = g_movie_last_tick;
+        /* Keep normal timing through movie playback and the return to the menu. */
+        extern volatile int g_menu_content_screen;      /* recomp_settings.c: a briefing, results, credits ... keeps its own speed */
+        if (mult > 1 && !g_menu_content_screen && recomp_menu_up() && (!movie || GetTickCount() - movie > 1500u)) {
+            uint32_t off = 0xFFFFFFFFu, slot;
+            switch (MEM32(esp)) {
+            case 0x000804F3u: case 0x00080B7Cu: off = 0; break;
+            case 0x0008073Bu: case 0x000809BEu: case 0x000817B2u: off = 0xC; break;
+            }
+            slot = esp + 4 + off;
+            if (off != 0xFFFFFFFFu && MEMF(slot) > 0.0f && MEMF(slot) < 100.0f) {
+                static int logged;
+                float before = MEMF(slot), after = before * (float)mult;
+                if (after > 30.0f)
+                    after = 30.0f;
+                MEMF(slot) = after;
+                if (logged < 6) {
+                    logged++;
+                    fprintf(stderr, "[MENUANIM] menu frame time %.3f -> %.3f (caller %08X)\n", (double)before, (double)after, (unsigned)MEM32(esp));
+                }
+            }
         }
     }
 
@@ -568,7 +720,7 @@ void game_corpse_trace(uint32_t fn)
  * (sub_0012F220), so the body stays; at most RECOMP_KEEP_CORPSES_N (default 6) bodies are kept: the oldest one's
  * countdown is cut to 1 when a new one needs the room, and it is then deleted by the game's own command. (Keeping
  * every body starved the game's pools -- ragdolls: 10 -- and soldiers froze.) */
-#define KEEP_MAX 128
+#define KEEP_MAX 2048                        /* KEEP_MAX - 1 = the row's "Unlimited" (more bodies than any mission has) */
 static uint32_t s_kept[KEEP_MAX], s_rel[KEEP_MAX];
 static int s_nkept, s_nrel;
 static int s_keep_mask = -1;                 /* RECOMP_KEEP_CORPSES (mask) / the Recomp Settings row (0 off, 24 on) */
@@ -592,24 +744,215 @@ static void keep_init(void)
 
 /* The settings row: 0 = off (vanilla), n = keep the last n bodies (mask 24: no fade, bodies stay; dead soldiers also
  * use their coarse model, see game_lod_scale). */
+/* GHOST MODE (2026-12-04, off since 2026-12-06: RECOMP_CORPSE_GHOST_MODE=1 only): the game deletes the soldier as always (only the
+ * fade is skipped, mask 16) and the renderer draws a frozen copy of his body (CORPSE GHOST in nv2a_pb_exec.c). */
+static int s_ghost;
+int game_ghost_on(void)
+{
+    return s_ghost > 0;
+}
+extern void nv2a_cg_set_enabled(int on);
+extern void nv2a_cg_limit(int n);
+extern void nv2a_cg_clear(void);
+extern void nv2a_cg_track(uint32_t id, const float *root);
+extern void nv2a_cg_untrack(uint32_t id);
+extern int nv2a_cg_commit(uint32_t id, char *info, int infosz);
+extern void nv2a_cg_stats(int *ghosts, int *tracked, unsigned *cap, unsigned *commit, unsigned *nogood, unsigned *draw, unsigned *texbad);
+#define CGT_MAX 64
+static uint32_t s_cgt[CGT_MAX];                 /* the soldiers that died and are not deleted yet */
+static int s_ncgt;
+
 int game_keep_get(void)
 {
     keep_init();
-    return s_keep_mask ? s_keep_n : 0;
+    return (s_keep_mask || s_ghost) ? s_keep_n : 0;
 }
 
+/* SPAWN GUARD (recomp_manual.c game_spawn_guard_log): a spawner got no entity (the soldier pool is full, bodies kept alive count against it: seen with 22+ kept).
+ * Lower the number of kept bodies to a bit under what is kept now (never below 4); the cap logic then deletes the oldest ones. */
+void game_keep_pool_full(void)
+{
+    int n;
+    if (!s_keep_mask && !s_ghost)
+        return;
+    n = s_nkept > 10 ? s_nkept - 6 : 4;
+    if (n < s_keep_n) {
+        s_keep_n = n;
+        fprintf(stderr, "[KEEP] soldier pool full: kept bodies capped at %d (was %d kept)\n", n, s_nkept);
+    }
+}
+
+/* the row's "Unlimited" value (recomp_settings.c) */
+int game_keep_max(void)
+{
+    return KEEP_MAX - 1;
+}
+
+/* 2026-12-06: the row keeps the game's OWN bodies again (mask 24), now that only killed soldiers are kept (keep_was_killed: the
+ * frozen soldiers were living soldiers the game removed). The ghost renderer stays only behind RECOMP_CORPSE_GHOST_MODE=1. */
 void game_keep_set(int n)
 {
+    static int alive_env = -1;
     keep_init();
+    if (alive_env < 0) {
+        const char *e = getenv("RECOMP_CORPSE_GHOST_MODE");
+        alive_env = !(e && *e && *e != '0');
+    }
     if (n <= 0) {
         if (s_keep_mask)
             s_keep_release = 1;
         s_keep_mask = 0;
+        if (s_ghost) {
+            s_ghost = 0;
+            nv2a_cg_set_enabled(0);
+            nv2a_cg_clear();
+            s_ncgt = 0;
+        }
     } else {
         s_keep_n = n > KEEP_MAX - 1 ? KEEP_MAX - 1 : n;
-        s_keep_mask = 24;
+        if (alive_env) {
+            s_keep_mask = 24;
+        } else {
+            s_keep_mask = 16;                   /* no fade; the delete command is NOT postponed (bit 8 stays off) */
+            s_ghost = 1;
+            nv2a_cg_limit(s_keep_n);
+            nv2a_cg_set_enabled(1);
+        }
     }
-    fprintf(stderr, "[CORPSE] keep corpses: %d\n", game_keep_get());
+    fprintf(stderr, "[CORPSE] keep corpses: %d (%s)\n", game_keep_get(), s_ghost ? "ghost" : s_keep_mask ? "keep-alive" : "off");
+}
+
+/* SOLDIER MONITOR (RECOMP_SOLDIER_MON=1): lifecycle events (kill, delete) kept in a ring and written, with the renderer's data (frozen poses,
+ * timings, which trigger drew the ghosts), the soldier census and the pool levels, to soldier_report.txt every 10 s (cg_mon_tick, below the
+ * kill cam include). It also takes its own pictures: with the ghosts and, a moment later, without them (screenshots\cghost_NNN_*.png). */
+static int s_mon = -1;
+#define MON_LINES 120
+static char s_monlog[MON_LINES][280];
+static int s_nmon;
+static FILE *fm_hist(void)
+{
+    static FILE *f;
+    static int tried;
+    if (!f && !tried) {
+        tried = 1;
+        f = fopen("freeze_history.txt", "w");
+    }
+    if (f && ftell(f) > 6000000L)                               /* never grows past ~6 MB */
+        return NULL;
+    return f;
+}
+static void mon_event(const char *fmt, ...)
+{
+    va_list ap;
+    char *d = s_monlog[s_nmon % MON_LINES];
+    int n;
+    if (s_mon <= 0)
+        return;
+    n = snprintf(d, 40, "[%8.1f s] ", (double)GetTickCount64() / 1000.0);
+    va_start(ap, fmt);
+    vsnprintf(d + n, sizeof s_monlog[0] - (size_t)n, fmt, ap);
+    va_end(ap);
+    s_nmon++;
+    {                                                           /* every event is also appended to freeze_history.txt (the report file is rewritten every 10 s) */
+        FILE *h = fm_hist();
+        if (h) {
+            fprintf(h, "%s\n", d);
+            fflush(h);
+        }
+    }
+}
+static void cg_mon_tick(void);
+/* FREEZE MONITOR (keep-alive mode, bodies bodies kept as the game's own objects): per-soldier table + allocation traps, see fm_* below cg_mon_alive */
+static void fm_ctor(uint32_t self);
+static void fm_gone(uint32_t obj);
+static void fm_f9690(uint32_t obj);
+static void fm_lod(uint32_t owner, uint32_t in, uint32_t out);
+static void fm_pool_reg(uint32_t pool);
+static unsigned fm_hits(uint32_t obj);
+static unsigned fm_dmgs(uint32_t obj);
+static void fm_spawner_msg(uint32_t sp);
+void game_alloc_fail(uint32_t size, uint32_t sp, int kind);
+static uint32_t s_fm_poolcur;                   /* the pool that was full (set by game_pool_full just before game_alloc_fail kind 3) */
+
+/* kill: start following his root so the renderer can copy his body (game_lod_dead) */
+static void cg_note_death(uint32_t obj)
+{
+    int i;
+    mon_event("KILL soldier %08X at %.1f %.1f %.1f (frame %u)", (unsigned)obj, (double)MEMF(obj + 0x60u), (double)MEMF(obj + 0x64u),
+              (double)MEMF(obj + 0x68u), (unsigned)g_game_frames);
+    for (i = 0; i < s_ncgt; i++)
+        if (s_cgt[i] == obj)
+            return;
+    if (s_ncgt < CGT_MAX)
+        s_cgt[s_ncgt++] = obj;
+}
+/* deleted: stop following (game_lod_undead; the delete command commits first) */
+static void cg_note_gone(uint32_t obj)
+{
+    int i;
+    for (i = 0; i < s_ncgt; i++)
+        if (s_cgt[i] == obj) {
+            s_cgt[i] = s_cgt[--s_ncgt];
+            nv2a_cg_untrack(obj);
+            return;
+        }
+}
+/* once a frame: where each dead soldier's root is (+0x60), for the renderer */
+static void cg_poll(void)
+{
+    int i;
+    static unsigned long last_log;
+    static int env_done;
+    if (!env_done) {                            /* ini corpse_ghosts= / RECOMP_CORPSE_GHOSTS=<n>: ghost mode from the start */
+        const char *e = getenv("RECOMP_CORPSE_GHOSTS");
+        const char *m = getenv("RECOMP_SOLDIER_MON");
+        env_done = 1;
+        s_mon = m && *m && *m != '0';
+        extern void nv2a_cg_mon_set(int on);
+        nv2a_cg_mon_set(s_mon);
+        if (s_mon)
+            nv2a_cg_set_enabled(1);             /* the renderer's frozen-pose detector runs inside cg_hook: needed in keep-alive mode too (tracking stays idle) */
+        if (e && atoi(e) > 0)
+            game_keep_set(atoi(e));
+    }
+    cg_mon_tick();
+    if (!s_ghost)
+        return;
+    for (i = 0; i < s_ncgt; i++) {
+        uint32_t o = s_cgt[i];
+        float p[3];
+        if (o < 0x10000u || o >= 0x90000000u || MEM32(o) != 0x317008u)
+            continue;
+        p[0] = MEMF(o + 0x60u); p[1] = MEMF(o + 0x64u); p[2] = MEMF(o + 0x68u);
+        nv2a_cg_track(o, p);
+    }
+    if (GetTickCount() - last_log >= 5000u) {
+        int g, t;
+        unsigned cap, com, ng, dr, tb;
+        last_log = GetTickCount();
+        nv2a_cg_stats(&g, &t, &cap, &com, &ng, &dr, &tb);
+        if (g || t) {
+            extern void nv2a_cg_diag(float *eye2, unsigned *skin, unsigned *skin_eye, float *near_xy, float *a3, float *r3, unsigned *views);
+            float e2, nr, a3[3], r3[3];
+            unsigned sk, ske, vw;
+            fprintf(stderr, "[CGHOST] ghosts %d tracked %d | snapshots %u committed %u no-snapshot %u drawn %u texture-bad %u\n", g, t, cap, com, ng, dr, tb);
+            nv2a_cg_diag(&e2, &sk, &ske, &nr, a3, r3, &vw);
+            fprintf(stderr, "[CGHOST] diag: draws %u, closest view eye^2 %.3f m2, skinned bodies %u (in main pass %u), nearest tracked soldier %.2f m (A %.1f %.1f %.1f, root %.1f %.1f %.1f)\n",
+                    vw, (double)e2, sk, ske, (double)nr, (double)a3[0], (double)a3[1], (double)a3[2], (double)r3[0], (double)r3[1], (double)r3[2]);
+        }
+    }
+}
+static void keep_levelreset(void);
+static void airstrike_levelreset(void);             /* airstrike.c */
+void game_cg_levelload(void)
+{
+    { extern void game_mmg_levelreset(void); game_mmg_levelreset(); }   /* mounted MG42 belts: a restart refills every gun */
+    airstrike_levelreset();                     /* PATCH: air strike ready again */
+    keep_levelreset();                          /* the kept-body lists belong to the old level */
+    if (s_ghost) {
+        nv2a_cg_clear();
+        s_ncgt = 0;
+    }
 }
 
 static int cmd_find(const uint32_t *a, int n, uint32_t cmd)
@@ -717,12 +1060,8 @@ void game_corpse_watch_poll(void)
     static int nseen;
     int i, k;
     game_holders_poll();
-    if (s_keep_release) {                    /* "Keep corpses" switched off: every kept body gets its delete command now */
-        s_keep_release = 0;
-        for (i = 0; i < s_nkept; i++)
-            list_set_ticks(s_kept[i], 1);
-        s_nkept = 0;
-    }
+    cg_poll();
+    /* ("Keep corpses" switched off: keep_tick, on the game thread, gives every kept body its delete) */
     lod_dead_keys();
     if (!cw_on())
         return;
@@ -802,6 +1141,22 @@ void game_corpse_watch_poll(void)
     }
 }
 
+/* Corpses kept at boot? The pools below are made once at boot, before the settings row is applied (cg_poll), so the ini value
+ * (corpse_ghosts=, put into RECOMP_CORPSE_GHOSTS by rs_startup before the game starts) decides. Freeze run 2026-12-05 had x1 pools:
+ * Ragdoll 360/360, Animation and PlaybackTask full (the game falls back to its general heap then, slower). Costs memory only. */
+static int keep_boot_on(void)
+{
+    const char *g = getenv("RECOMP_CORPSE_GHOSTS");
+    keep_init();
+    return s_keep_mask || (g && atoi(g) > 0);
+}
+/* the row on "Unlimited" (or 100+ bodies) at boot: the pools below grow more (memory only; a full pool falls back to the slower general heap) */
+static int keep_boot_big(void)
+{
+    const char *g = getenv("RECOMP_CORPSE_GHOSTS");
+    return g && atoi(g) >= 100;
+}
+
 /* RECOMP_RAGDOLL_POOL=<k> (default 1): the game's "Pool (Ragdoll)" (sub_002CF870) is a 0x168-byte arena (nine 0x28-byte
  * blocks); this makes it k times bigger, so keeping many bodies cannot exhaust it. */
 uint32_t game_ragdoll_pool_bytes(void)
@@ -809,7 +1164,7 @@ uint32_t game_ragdoll_pool_bytes(void)
     static uint32_t bytes;
     if (!bytes) {
         const char *e = getenv("RECOMP_RAGDOLL_POOL");
-        int k = e ? atoi(e) : (keep_init(), s_keep_mask ? 16 : 1);   /* only while corpses are kept (vanilla otherwise: the game ran fine with its own sizes) */
+        int k = e ? atoi(e) : keep_boot_big() ? 64 : keep_boot_on() ? 16 : 1;   /* only while corpses are kept (vanilla otherwise: the game ran fine with its own sizes) */
         if (k < 1)
             k = 1;
         if (k > 64)
@@ -828,7 +1183,7 @@ uint32_t game_playback_pool_bytes(void)
     static uint32_t bytes;
     if (!bytes) {
         const char *e = getenv("RECOMP_PLAYBACK_POOL");
-        int k = e ? atoi(e) : (keep_init(), s_keep_mask ? 4 : 1);   /* 2026-11-17 log: 200 POOLFULL (196 of 196 tasks) with kept bodies, new soldiers starved = frozen */
+        int k = e ? atoi(e) : keep_boot_big() ? 12 : keep_boot_on() ? 4 : 1;   /* 2026-11-17 log: 200 POOLFULL (196 of 196 tasks) with kept bodies */
         if (k < 1)
             k = 1;
         if (k > 64)
@@ -844,9 +1199,10 @@ uint32_t game_playback_pool_bytes(void)
  * RECOMP_ANIM_POOL=<k> (default 6) multiplies it. */
 uint32_t game_pool_size(uint32_t pool, uint32_t size)
 {
+    fm_pool_reg(pool);
     if (pool == 0x3A7878u) {
         const char *e = getenv("RECOMP_ANIM_POOL");
-        int k = e ? atoi(e) : (keep_init(), s_keep_mask ? 8 : 1);   /* the animation pool was FULL (39884 of 40320) with 25 kept bodies */
+        int k = e ? atoi(e) : keep_boot_big() ? 24 : keep_boot_on() ? 8 : 1;   /* the animation pool was FULL (39884 of 40320) with 25 kept bodies */
         if (k < 1)
             k = 1;
         if (k > 64)
@@ -876,11 +1232,45 @@ void game_pool_full(uint32_t pool, uint32_t req)
         fprintf(stderr, "[POOLFULL] pool %08X \"%s\" request %u (arena %u used %u peak %u)\n", (unsigned)pool, name,
                 (unsigned)req, (unsigned)MEM32(pool + 8), (unsigned)MEM32(pool + 0x1C), (unsigned)MEM32(pool + 0x20));
     }
+    s_fm_poolcur = pool;
+    game_alloc_fail(req, esp, 3);               /* FREEZE-MON ring (kind 3 = a pool had no free block) */
 }
 
 /* RECOMP_SCHED_TRACE=1 (diagnostic): every command put on the game's delayed-command list (sub_0012F1C0: command, ticks)
  * with the command's class (vtable at +0, its first virtual), the object handle at +0x18 and its class, and the caller.
  * Used to find which delayed commands remove thrown helmets / dropped weapons. */
+#define SCHED_REC 1024
+static struct { uint32_t cmd, frame, ticks, vt, ret; char stk[160]; } s_sched[SCHED_REC];
+static unsigned s_sched_n;
+static uint32_t s_sched_run;
+
+/* sub_0012F0F0 (the per-frame tick of that list) is about to run this command */
+void game_sched_run(uint32_t cmd)
+{
+    s_sched_run = cmd;
+}
+
+/* The command the list is running right now and who put it there (newest record for it); "" when none. */
+const char *game_sched_who(char *out, size_t cap)
+{
+    unsigned i, n = s_sched_n < SCHED_REC ? s_sched_n : SCHED_REC;
+    out[0] = 0;
+    if (!s_sched_run)
+        return out;
+    for (i = 1; i <= n; i++) {
+        unsigned q = (s_sched_n - i) & (SCHED_REC - 1);
+        if (s_sched[q].cmd == s_sched_run) {
+            snprintf(out, cap, "cmd %08X vt %08X scheduled frame %u ticks %u ret %05X stack:%s", (unsigned)s_sched_run,
+                     (unsigned)s_sched[q].vt, (unsigned)s_sched[q].frame, (unsigned)s_sched[q].ticks,
+                     (unsigned)s_sched[q].ret, s_sched[q].stk);
+            return out;
+        }
+    }
+    snprintf(out, cap, "cmd %08X vt %08X (no schedule record)", (unsigned)s_sched_run,
+             (unsigned)(s_sched_run >= 0x10000u && s_sched_run < 0x90000000u ? MEM32(s_sched_run) : 0));
+    return out;
+}
+
 void game_sched_trace(uint32_t sp)
 {
     static int on = -1;
@@ -896,8 +1286,6 @@ void game_sched_trace(uint32_t sp)
     static int nkeys;
     static DWORD last_sum;
     int k;
-    if (!on)
-        return;
     ret = MEM32(sp);
     cmd = MEM32(sp + 4);
     ticks = MEM32(sp + 8);
@@ -912,6 +1300,18 @@ void game_sched_trace(uint32_t sp)
             len += snprintf(stk + len, sizeof stk - (size_t)len, " %05X", (unsigned)v);
     }
     stk[len] = 0;
+    /* always (cheap, rare): remember who put each command on the list, so the delete that runs later can say who asked */
+    {
+        unsigned q = s_sched_n++ & (SCHED_REC - 1);
+        s_sched[q].cmd = cmd;
+        s_sched[q].frame = g_game_frames;
+        s_sched[q].ticks = ticks;
+        s_sched[q].vt = vt;
+        s_sched[q].ret = ret;
+        memcpy(s_sched[q].stk, stk, (size_t)len + 1);
+    }
+    if (!on)
+        return;
     /* one line per distinct (command class, object class, caller chain start); counts every few seconds */
     {
         uint32_t c1 = 0;
@@ -1025,6 +1425,14 @@ void game_spawnreq_trace(uint32_t sp)
 }
 
 #include "map_editor.c"                                          /* IN-GAME EDITOR (soldiers placed with the free camera, saved per level) */
+#include "echo.c"                                                /* ECHO: room reverb, rays round the player tell the audio mixer how enclosed the place is */
+#include "auto_lean.c"                                           /* AUTO LEAN: wall-corner detection for the automatic lean (applied in cam_bob_view) */
+#include "kill_cam.c"                                          /* KILL CAM: slow motion and a camera beside the enemy a shot is about to kill */
+#include "friendly_fire.c"                                       /* FRIENDLY FIRE: the player's bullets hurt squad mates and theirs hurt the player (OnHit called by hand) */
+#include "dead_eye.c"                                           /* DEAD EYE: Adrenaline mode option, time stops, red X marks, a volley at the end */
+#include "melee_counter.c"                                      /* MELEE COUNTER: slow motion + a prompt when an enemy swings at the player, press melee to cancel the hit */
+#include "coop.c"                                               /* CO-OP RESEARCH: a second (multiplayer-class) player made in the campaign, RECOMP_COOP=1 */
+#include "comp_keep.c"                                          /* map cells stay loaded behind the player (no pop-in on a fast turn), RECOMP_COMPKEEP=0 = off */
 
 /* RECOMP_SPAWN_TRACE=1: every soldier constructor call (sub_000FA290) with the guest return chain: which function
  * brings a soldier back when the player returns to an area. */
@@ -1034,6 +1442,8 @@ void game_ctor_trace(uint32_t self, uint32_t sp)
     static unsigned n;
     int j;
     ed_note_soldier(self);
+    kc_note_soldier(self);
+    fm_ctor(self);
     ed_ctor_seen(self);
     if (on < 0) {
         const char *e = getenv("RECOMP_SPAWN_TRACE");
@@ -1129,6 +1539,8 @@ void game_holders_poll(void)
  * the byte at entry+0x11 (sub_00077EF0): the "this one was removed" mark, the likeliest thing that stops the spawner
  * from making it again. A kept body is destroyed late (area unload / cap) when that no longer works, so set the mark
  * at the moment the delete is postponed. Setting it twice is harmless. */
+static uint32_t s_fm_km[64][3];
+static int s_fm_nkm;
 static void keep_mark_record(uint32_t soldier)
 {
     static unsigned n;
@@ -1151,6 +1563,10 @@ static void keep_mark_record(uint32_t soldier)
                 ent ? (unsigned)MEM8(ent + 0x10) : 0u, ent ? (unsigned)MEM8(ent + 0x11) : 0u);
     if (ent)
         MEM8(ent + 0x11) = 1;
+    if (s_fm_nkm < 64) {                        /* FREEZE-MON: the ids marked "removed", for the collision check in the report */
+        s_fm_km[s_fm_nkm][0] = hi; s_fm_km[s_fm_nkm][1] = lo; s_fm_km[s_fm_nkm][2] = soldier;
+        s_fm_nkm++;
+    }
 }
 
 /* Kept bodies (soldier object pointers). When the player leaves an area the game tells every soldier's spawner
@@ -1180,12 +1596,326 @@ static void kobj_del(uint32_t h)
         }
 }
 
+/* KEEP ONLY THE KILLED (2026-12-06). The delete command sub_000388F0 is not only the end of a kill: the game also uses it to
+ * remove LIVING soldiers (area unload: refund msg 0x16FF1 reason 8 first; script clean-ups; the ally squad swapped at an area
+ * change). Keeping those left them standing in their last pose with no AI and no hit volumes: the "frozen soldiers" (blood on
+ * a hit, no hit marker, never die, some half faded), and their spawner, already refunded, made a new one beside them (the
+ * "doubled" enemies). Freeze run 2026-12-05: 30 bodies kept, only ~8 of them had a kill. So a body is kept only when the
+ * soldier was killed: the kill's fade start (game_lod_dead) or the spawner's kill message 0x2AE95 (sent ~1.7 s earlier, at the
+ * start of the death; covers a soldier whose area unloads before his fade starts). */
+#define KMSG_MAX 64
+static uint32_t s_kmsg[KMSG_MAX];
+static int s_nkmsg, s_kmsg_next;
+int game_lod_is_dead(uint32_t obj);
+void game_lod_mark_dead_quiet(uint32_t obj);
+static void rec_attach(uint32_t rec);
+static int kmsg_has(uint32_t obj)
+{
+    int i;
+    for (i = 0; i < s_nkmsg; i++)
+        if (s_kmsg[i] == obj)
+            return 1;
+    return 0;
+}
+static void kmsg_add(uint32_t obj)
+{
+    if (kmsg_has(obj))
+        return;
+    if (s_nkmsg < KMSG_MAX) {
+        s_kmsg[s_nkmsg++] = obj;
+    } else {
+        s_kmsg[s_kmsg_next] = obj;
+        s_kmsg_next = (s_kmsg_next + 1) % KMSG_MAX;
+    }
+}
+static int keep_was_killed(uint32_t obj)
+{
+    return game_lod_is_dead(obj) || kmsg_has(obj);
+}
+/* soldier destructor (game_lod_undead): forget him everywhere, so no held delete command keeps pointing at a freed soldier */
+static void keep_forget(uint32_t obj)
+{
+    int i;
+    for (i = 0; i < s_nkmsg; i++)
+        if (s_kmsg[i] == obj) {
+            s_kmsg[i] = s_kmsg[--s_nkmsg];
+            s_kmsg_next = 0;
+            break;
+        }
+    for (i = 0; i < s_nkobj; i++)
+        if (s_kobj[i] == obj) {
+            int k;
+            static unsigned nlog;
+            s_kobj[i] = s_kobj[--s_nkobj];
+            for (k = s_nkept - 1; k >= 0; k--)
+                if (MEM32(s_kept[k] + 0x18) == obj) {
+                    memmove(s_kept + k, s_kept + k + 1, (size_t)(s_nkept - k - 1) * sizeof s_kept[0]);
+                    s_nkept--;
+                }
+            for (k = s_nrel - 1; k >= 0; k--)
+                if (MEM32(s_rel[k] + 0x18) == obj) {
+                    rec_attach(s_rel[k]);   /* its delete is already scheduled: it must find its record in the list */
+                    s_rel[k] = s_rel[--s_nrel];
+                }
+            if (nlog++ < 20)
+                fprintf(stderr, "[KEEP] kept body %08X destroyed by another path: dropped from the keep lists (kept %d)\n", (unsigned)obj, s_nkept);
+            break;
+        }
+}
+
+/* a level was loaded / the mission restarted: the old level's bodies and delete commands are gone with it, so the keep lists must not carry their
+ * pointers into the new level (a new soldier at an old body's address would be taken for a kept body: its spawner message dropped) */
+static int dead_count(void);
+static void keep_levelreset(void)
+{
+    mon_event("LEVEL LOAD: kept bodies %d, held delete commands %d, release list %d (all cleared)", s_nkobj, s_nkept, s_nrel);
+    fprintf(stderr, "[KEEP] level load / restart: kept bodies %d, release list %d, dead set %d, soldier records used %u of %u, living %u (lists cleared)\n",
+            s_nkept, s_nrel, dead_count(), (unsigned)MEM32(0x3A04F0 + 0xC), (unsigned)MEM32(0x3A04F0 + 8), (unsigned)MEM32(0x3A0334));
+    s_nkobj = 0;
+    s_nkept = 0;
+    s_nrel = 0;
+    s_nkmsg = 0;
+    s_kmsg_next = 0;
+}
+
+/* SOLDIER RECORDS (2026-12-06, why far bodies vanished). The "delete command" the hook gets is the soldier's 0x24-byte RECORD (made by
+ * sub_00038B70 at the spawn from pool 0x3A04F0, ended by sub_000388F0). Every record sits in the list [0x3A0338] (+0xC next, +0x10 prev)
+ * counted by [0x3A0334], and the count is held under the level's soldier maximum [0x3A0330] (from commondata.xdd). When a spawn needs room,
+ * sub_00037990 ("The maximum number of soldiers in existance has been reached ... Attempting to remove %d soldiers") walks that list and
+ * NonVisDestructs the FARTHEST soldiers out of view (message 0x22). Kept bodies stayed in the count, so walking away made the game remove
+ * the far bodies, and while bodies filled the count it removed far LIVING soldiers too. Now a kept body's record leaves the list and the
+ * count (rec_detach) and goes back in just before its delete really runs (rec_attach), so bodies never count as soldiers in existence.
+ * The record pool (75 records) is enlarged by KEEP_MAX (game_rec_pool_n, recomp_0006.c) so the detached records fit. Invariant: every
+ * record in s_kept or s_rel is detached. */
+static void rec_detach(uint32_t rec)
+{
+    uint32_t next = MEM32(rec + 0xC), prev = MEM32(rec + 0x10);
+    if (prev)
+        MEM32(prev + 0xC) = next;
+    if (next)
+        MEM32(next + 0x10) = prev;
+    if (MEM32(0x3A0338) == rec)
+        MEM32(0x3A0338) = next;
+    MEM32(rec + 0xC) = 0;
+    MEM32(rec + 0x10) = 0;
+    MEM32(0x3A0334) = MEM32(0x3A0334) - 1;
+}
+static void rec_attach(uint32_t rec)
+{
+    uint32_t head = MEM32(0x3A0338);
+    MEM32(rec + 0x10) = 0;
+    MEM32(rec + 0xC) = head;
+    if (head)
+        MEM32(head + 0x10) = rec;
+    MEM32(0x3A0338) = rec;
+    MEM32(0x3A0334) = MEM32(0x3A0334) + 1;
+}
+/* 75 records + room for every kept body: the pool is sized once (sub_00037460 / sub_00039330 share one arena), so this never changes */
+uint32_t game_rec_pool_n(uint32_t n)
+{
+    return n + KEEP_MAX + 16;
+}
+/* SOLDIER OBJECT POOL (sub_000E8C10, recomp_0027.c): the manager's pool of 0x2DB0-byte soldier objects holds the level's own count (the level
+ * setting at +0xE4, else 45). A kept body keeps its object, so with Keep corpses on the pool ran dry after ~25 bodies and the next spawn got
+ * NULL (the Bulge 3 crash). Room for the kept bodies is added here; each object is 11.7 KB, so the extra is capped at 150 (1.7 MB). */
+uint32_t game_soldier_pool_n(uint32_t n)
+{
+    int extra;
+    keep_init();
+    if (!s_keep_mask && !s_ghost)
+        return n;
+    extra = s_keep_n < 150 ? s_keep_n : 150;
+    fprintf(stderr, "[KEEP] soldier object pool %u + %d for kept bodies\n", (unsigned)n, extra);
+    return n + (uint32_t)extra + 8u;
+}
+/* how many bodies the record pool can hold next to the living soldiers (the level's maximum). Counted from the pool's own use count, so a
+ * record lost on a mission restart (keep lists cleared, the body gone with the old world) still counts as taken. */
+static int rec_room(void)
+{
+    int cap = (int)MEM32(0x3A04F0 + 8), used = (int)MEM32(0x3A04F0 + 0xC), mx = (int)MEM32(0x3A0330);
+    int living = (int)MEM32(0x3A0334), unborn = mx - living;
+    if (cap <= 0 || mx <= 0 || mx > cap || used < 0 || used > cap)
+        return 0;
+    if (unborn < 0)
+        unborn = 0;
+    return s_nkept + (cap - used) - unborn - 4;
+}
+/* a kept body's delete must really run now: it moves to the release list and gets a fresh delayed-list entry (the hook then attaches
+ * its record and lets the game delete it). Game thread only (calls the game's scheduler). */
+static void keep_release_one(uint32_t rec)
+{
+    if (s_nrel < KEEP_MAX)
+        s_rel[s_nrel++] = rec;
+    list_schedule(rec, 1);
+}
+/* ---- THE GAME'S OBJECT POOLS (POOLS, 2026-12-23) --------------------------------------------------------------------------------------
+ * Every pool of game objects is made by sub_000EF360(pool, name, size, count, float) with a count from the level's data. The body of a
+ * soldier is one "SkinnedRenderNodes" entry (pool 0x3E8B90, soldier+0xF0): 80 in 1_24 / 1_21 / 1_2 / 1_15, 100 in 1_11 / 1_4 / 1_8 / 1_9.
+ * A kept body keeps its entry, so with about 55 bodies beside the living soldiers the pool was empty and every NEW soldier was made without
+ * a body: only his gun could be seen (his report 2026-12-23; that run: 58 bodies + 23 soldiers in a level of 80). His helmet and gear use
+ * "RigidRenderNodes", his guns "Weapons". Room for the kept bodies is added when the pools are made, and keep_pool_guard gives the oldest
+ * bodies back before a pool can run dry, so a living soldier always gets his body whatever the numbers are. */
+#define OP_MAX 24
+static struct { uint32_t p, name; int peak, full; } s_op[OP_MAX];
+static int s_nop;
+static uint32_t s_op_soldiers, s_items_peak, s_items_full;
+static unsigned s_nobody_n;
+
+static int op_bodies(void)
+{
+    keep_init();
+    if (!s_keep_mask && !s_ghost)
+        return 0;
+    return (s_keep_n < 150 ? s_keep_n : 150) + 8;               /* as game_soldier_pool_n: more bodies than that never exist */
+}
+static void op_name(uint32_t p, char *out, int cap)
+{
+    int i = 0;
+    if (p >= 0x10000u && p < 0x400000u)
+        for (; i < cap - 1 && MEM8(p + (uint32_t)i); i++)
+            out[i] = (char)MEM8(p + (uint32_t)i);
+    out[i] = 0;
+}
+/* gen/recomp_0028.c loc_000EF360: sp -> return address, name, object size, count, float */
+void game_objpool_init(uint32_t pool, uint32_t sp)
+{
+    uint32_t name = MEM32(sp + 4u), n = MEM32(sp + 0xCu);
+    int i, add = 0, b = op_bodies();
+    if (b && n) {
+        if (name == 0x31AE90u)                                  /* SkinnedRenderNodes: one per body */
+            add = b + 16;
+        else if (name == 0x31AEA4u)                             /* RigidRenderNodes: helmet and gear */
+            add = 2 * b;
+        else if (name == 0x3075B4u)                             /* Weapons */
+            add = b;
+    }
+    if (add) {
+        char t[40];
+        op_name(name, t, sizeof t);
+        fprintf(stderr, "[POOLS] %s: %u of the level + %d for kept bodies (%u KB more)\n", t, (unsigned)n, add,
+                (unsigned)(((MEM32(sp + 8u) + 0x10u) * (uint32_t)add) >> 10));
+        MEM32(sp + 0xCu) = n + (uint32_t)add;
+    }
+    if (name == 0x3155C0u)
+        s_op_soldiers = pool;
+    for (i = 0; i < s_nop && s_op[i].p != pool; i++) {}
+    if (i == s_nop) {
+        if (s_nop >= OP_MAX)
+            return;
+        s_nop++;
+    }
+    s_op[i].p = pool;
+    s_op[i].name = name;
+    s_op[i].peak = s_op[i].full = 0;
+}
+/* gen/recomp_0027.c sub_000E8680: the animated object got no body node */
+void game_no_body_node(uint32_t obj)
+{
+    if (s_nobody_n++ < 40)
+        fprintf(stderr, "[POOLS] object %08X made WITHOUT A BODY: SkinnedRenderNodes %u of %u used, bodies kept %d\n", (unsigned)obj,
+                (unsigned)MEM32(0x3E8B90u + 8u), (unsigned)MEM32(0x3E8B90u + 4u), s_nkept);
+}
+/* gen/recomp_0045.c sub_0018D280 (the draw list of a view starts again): n = the entries it held. The list had room for 512 things in one
+ * picture, and the bodies are put in last (world, then guns and props, then bodies): now 1280. */
+void game_items_peak(uint32_t n)
+{
+    if (n > s_items_peak)
+        s_items_peak = n;
+    if (n >= 0x500u)
+        s_items_full++;
+}
+/* once a world tick, game thread */
+static void op_tick(void)
+{
+    static DWORD last;
+    DWORD now = GetTickCount();
+    int i;
+    for (i = 0; i < s_nop; i++) {
+        int used = (int)MEM32(s_op[i].p + 8u), cap = (int)MEM32(s_op[i].p + 4u);
+        if (used > s_op[i].peak)
+            s_op[i].peak = used;
+        if (cap > 0 && used >= cap && !s_op[i].full) {
+            char t[40];
+            s_op[i].full = 1;
+            op_name(s_op[i].name, t, sizeof t);
+            fprintf(stderr, "[POOLS] %s FULL: %d of %d, bodies kept %d\n", t, used, cap, s_nkept);
+        }
+    }
+    if (now - last > 60000u && s_nop) {
+        char line[900];
+        int len = 0;
+        last = now;
+        for (i = 0; i < s_nop && len < (int)sizeof line - 80; i++) {
+            char t[40];
+            if (s_op[i].peak < 1)
+                continue;
+            op_name(s_op[i].name, t, sizeof t);
+            len += snprintf(line + len, sizeof line - (size_t)len, " | %s %u/%u peak %d", t, (unsigned)MEM32(s_op[i].p + 8u),
+                            (unsigned)MEM32(s_op[i].p + 4u), s_op[i].peak);
+        }
+        if (len)
+            fprintf(stderr, "[POOLS] bodies kept %d, draw list peak %u of 1280 (full %u times), made without a body %u%s\n", s_nkept,
+                    (unsigned)s_items_peak, (unsigned)s_items_full, s_nobody_n, line);
+        s_items_peak = 0;
+    }
+}
+/* a pool the living soldiers need is nearly empty: the oldest body goes (its delete runs a tick later: s_nrel are on their way) */
+static void keep_pool_guard(void)
+{
+    uint32_t pool[3] = { 0x3E8B90u, s_op_soldiers, MEM32(0x3DB614u) };
+    int unborn = (int)MEM32(0x3A0330u) - (int)MEM32(0x3A0334u), need, k;
+    static unsigned nlog;
+    if (unborn < 0) unborn = 0;
+    if (unborn > 12) unborn = 12;                                /* no level sends more at once */
+    need = unborn + 4;
+    for (k = 0; k < 3; k++) {
+        int cap, used;
+        if (pool[k] < 0x10000u || pool[k] >= 0xFD000000u)
+            continue;
+        /* the third one is the detail manager: its work array (+0x468 .. +0xAA8) holds 200 requests, one per soldier and body, and is not
+         * checked by the game: one more would write over the table behind it */
+        cap = k == 2 ? 200 : (int)MEM32(pool[k] + 4u);
+        used = (int)MEM32(pool[k] + (k == 2 ? 0x138u : 8u));
+        if (cap <= need || used < 0)
+            continue;
+        while (s_nkept > 0 && cap - used + s_nrel < need) {
+            uint32_t old = s_kept[0];
+            memmove(s_kept, s_kept + 1, (size_t)(s_nkept - 1) * sizeof s_kept[0]);
+            s_nkept--;
+            keep_release_one(old);
+            if (nlog++ < 20)
+                fprintf(stderr, "[POOLS] pool %08X %d of %d used: the oldest body gives its place (bodies %d)\n", (unsigned)pool[k], used, cap, s_nkept);
+        }
+    }
+}
+/* once a world tick, game thread (from game_hk_step_gate): "Keep corpses" switched off or its number lowered -> release the oldest */
+static void keep_tick(void)
+{
+    int lim;
+    s_keep_release = 0;                         /* (switched off: the mask alone says it; a stale flag must not empty a later setting) */
+    op_tick();
+    if (!s_nkept)
+        return;
+    keep_pool_guard();
+    lim = (s_keep_mask & 8) ? s_keep_n : 0;
+    if (s_nkept <= lim)
+        return;
+    while (s_nkept > lim) {
+        uint32_t old = s_kept[0];
+        memmove(s_kept, s_kept + 1, (size_t)(s_nkept - 1) * sizeof s_kept[0]);
+        s_nkept--;
+        keep_release_one(old);
+    }
+    fprintf(stderr, "[KEEP] bodies released to %d (setting %s)\n", lim, lim ? "lowered" : "off");
+}
+
 int game_spawnerrm_filter(uint32_t sp)
 {
     uint32_t a2 = MEM32(sp + 8), brain, soldier;
     int i;
     static unsigned skipped;
     game_spawnerrm_trace(sp);
+    fm_spawner_msg(sp);                          /* FREEZE-MON ledger */
     if (a2 < 0x10000u)
         return 0;
     if (game_editor_is_placed(MEM32(a2 + 4) - 0x2760u)) {   /* a map-editor soldier is invisible to the spawner's counts (spawned is restored after each of ours): neither its */
@@ -1195,10 +1925,20 @@ int game_spawnerrm_filter(uint32_t sp)
                     (unsigned)(MEM32(a2 + 8) >= 0x10000u ? MEM32(MEM32(a2 + 8) + 0x18) : 0u), (unsigned)(MEM32(a2 + 4) - 0x2760u));
         return 1;
     }
+    if (MEM32(a2 + 0xC) == 0x2AE95u && MEM32(a2 + 4) >= 0x10000u) {   /* kill message: this soldier was killed (keep_was_killed) */
+        kmsg_add(MEM32(a2 + 4) - 0x2760u);
+        return 0;
+    }
     if (MEM32(a2 + 0xC) != 0x16FF1u)
         return 0;
     brain = MEM32(a2 + 4);
     soldier = brain - 0x2760u;
+    if ((s_keep_mask & 8) && MEM32(a2 + 8) >= 0x10000u && MEM32(MEM32(a2 + 8) + 0x18) == 8u && keep_was_killed(soldier)) {
+        static unsigned nk;                     /* refund (reason 8) for a killed soldier whose body is not in the kept list yet: */
+        if (nk++ < 60)                          /* his body stays, so he must not come back on return */
+            fprintf(stderr, "[KEEPSPAWNER] dropped quota refund for killed soldier %08X (%u so far)\n", (unsigned)soldier, nk);
+        return 1;
+    }
     if (!s_nkobj)
         return 0;
     for (i = 0; i < s_nkobj; i++)
@@ -1216,11 +1956,29 @@ int game_keep_corpse_obj(uint32_t cmd)
     uint32_t h, vt = 0;
     extern int game_keep_corpses(int bit);
     extern int game_editor_deleting(void);
+    if (!MEM32(cmd + 0xC) && !MEM32(cmd + 0x10) && MEM32(0x3A0338) != cmd && cmd_find(s_kept, s_nkept, cmd) < 0 &&
+        cmd_find(s_rel, s_nrel, cmd) < 0) {
+        static unsigned nlost;                  /* a detached record the keep lists lost (a mission restart cleared them, or its body went by */
+        if (nlost++ < 20)                       /* another path): it goes back first, so the game's count-- and unlink stay right */
+            fprintf(stderr, "[KEEP] record %08X was out of the soldier list with no keep entry: put back (%u so far)\n", (unsigned)cmd, nlost);
+        rec_attach(cmd);
+    }
     if (game_editor_deleting())                 /* the map editor removes a soldier on purpose: no body is kept */
         return 0;
     h = MEM32(cmd + 0x18);
     if (h >= 0x10000u && h < 0x90000000u)
         vt = MEM32(h);
+    if (vt == 0x317008u && s_ghost) {           /* GHOST MODE: the renderer keeps a copy of the body, the game deletes the soldier now */
+        char info[300];
+        int made;
+        static unsigned nlog;
+        info[0] = 0;
+        made = nv2a_cg_commit(h, info, sizeof info);
+        if (nlog++ < 60)
+            fprintf(stderr, "[CGHOST] delete %08X: %s | %s\n", (unsigned)h, made ? "ghost made" : "NO snapshot", info);
+        mon_event("DELETE soldier %08X: %s | %s", (unsigned)h, made ? "GHOST MADE" : "no snapshot", info);
+        return 0;
+    }
     if (vt == 0x317008u && !game_keep_corpses(8))
         hold_before(h);
     {
@@ -1234,46 +1992,78 @@ int game_keep_corpse_obj(uint32_t cmd)
             fprintf(stderr, "[CORPSE-TRACE] t=%lu delete-command cmd=%08X obj=%08X vtable=%08X\n",
                     (unsigned long)GetTickCount(), (unsigned)cmd, (unsigned)h, (unsigned)vt);
     }
-    if (vt != 0x317008u || !game_keep_corpses(8))
-        return 0;
     {
-        int keep_n = s_keep_n;
         int i;
-        if ((i = cmd_find(s_rel, s_nrel, cmd)) >= 0) {          /* cut short to make room: let the game delete it */
+        if ((i = cmd_find(s_rel, s_nrel, cmd)) >= 0) {          /* released (cap, row lowered or off): its record goes back, the game deletes it */
             if (cw_on())
                 fprintf(stderr, "[CWATCH] release cmd=%08X obj=%08X: cap eviction (kept %d)\n", (unsigned)cmd, (unsigned)h,
                         s_nkept);
             s_rel[i] = s_rel[--s_nrel];
+            rec_attach(cmd);
             kobj_del(h);
             return 0;
         }
-        if ((i = cmd_find(s_kept, s_nkept, cmd)) >= 0) {        /* its long countdown ran out: delete it */
-            if (cw_on())
-                fprintf(stderr, "[CWATCH] release cmd=%08X obj=%08X: countdown ended or game ran it early (kept %d)\n",
-                        (unsigned)cmd, (unsigned)h, s_nkept);
+        if ((i = cmd_find(s_kept, s_nkept, cmd)) >= 0) {
+            if (vt == 0x317008u && game_keep_corpses(8)) {      /* the game itself wants a kept body gone again: it stays */
+                static unsigned nheld;
+                nheld++;
+                if (nheld <= 30 || nheld % 50 == 0)
+                    fprintf(stderr, "[KEEP] the game tried to delete kept body %08X again: held (%u times so far)\n", (unsigned)h, nheld);
+                mon_event("HELD AGAIN kept body %08X", (unsigned)h);
+                return 1;
+            }
             memmove(s_kept + i, s_kept + i + 1, (size_t)(s_nkept - i - 1) * sizeof s_kept[0]);
             s_nkept--;
+            rec_attach(cmd);
             kobj_del(h);
             return 0;
         }
+    }
+    if (vt != 0x317008u || !game_keep_corpses(8))
+        return 0;
+    {
+        int keep_n = s_keep_n, room;
+        {                                                       /* only a KILLED soldier's body stays (see keep_was_killed) */
+            static unsigned nkept, nremoved;
+            if (!keep_was_killed(h)) {
+                nremoved++;
+                if (nremoved <= 40 || nremoved % 50 == 0)
+                    fprintf(stderr, "[KEEP] not kept: soldier %08X removed by the game without a kill, deleted as normal (removed %u, kept %u so far)\n",
+                            (unsigned)h, nremoved, nkept);
+                mon_event("NOT KEPT soldier %08X: removed without a kill (d8 %u)", (unsigned)h, (unsigned)MEM32(h + 0xD8u));
+                return 0;
+            }
+            if (!game_lod_is_dead(h))
+                game_lod_mark_dead_quiet(h);    /* killed, but deleted before his fade start: still a body, coarse-LOD rules apply */
+            nkept++;
+            if (nkept <= 40 || nkept % 50 == 0)
+                fprintf(stderr, "[KEEP] kept body of killed soldier %08X (kept %u, removed-not-kept %u so far)\n", (unsigned)h, nkept, nremoved);
+        }
+        room = rec_room();                                      /* the record pool must keep room for the living soldiers */
+        if (keep_n > room) {
+            static unsigned nlog;
+            if (nlog++ < 5)
+                fprintf(stderr, "[KEEP] record pool allows %d bodies (pool %u, level maximum %u), setting %d\n", room,
+                        (unsigned)MEM32(0x3A04F0 + 8), (unsigned)MEM32(0x3A0330), keep_n);
+            keep_n = room;
+        }
+        if (keep_n <= 0)
+            return 0;
         while (s_nkept >= keep_n) {                              /* make room: the oldest body goes */
             uint32_t old = s_kept[0];
             memmove(s_kept, s_kept + 1, (size_t)(s_nkept - 1) * sizeof s_kept[0]);
             s_nkept--;
-            if (s_nrel < KEEP_MAX)
-                s_rel[s_nrel++] = old;
-            list_set_ticks(old, 1);
+            keep_release_one(old);
         }
         s_kept[s_nkept++] = cmd;
         kobj_add(h);
+        rec_detach(cmd);                                        /* no longer a "soldier in existence": never NonVisDestructed, no living soldier culled for it */
         if (cw_on())
             fprintf(stderr, "[CWATCH] keep cmd=%08X obj=%08X (kept %d of %d) anim pool %u/%u peak %u\n", (unsigned)cmd,
                     (unsigned)h, s_nkept, keep_n, (unsigned)MEM32(0x3A7878 + 0x1C), (unsigned)MEM32(0x3A7878 + 8),
                     (unsigned)MEM32(0x3A7878 + 0x20));
         corpse_watch_add(h, cmd);
-        list_schedule(cmd, 600000000);                         /* (6000 was only ~9 s in the game's tick unit: bodies vanished then);
-                                                                 * now effectively never, the cap ends it */
-        return 1;
+        return 1;                                               /* (no delayed-list entry: the body waits with no countdown at all) */
     }
 }
 
@@ -1877,6 +2667,8 @@ loc_001AD6E4: ;
 int mkb_native_aim_take(float *yaw, float *pitch);
 extern float game_zoom_scale(void);   /* recomp_manual.c: 1, or the scope zoom factor while zoomed (SCOPE ZOOM) */
 void game_sway_take(float *dyaw, float *dpitch);   /* game_sfx.c: change of the low-health scope wave since the last call */
+void game_hirecoil_take(float mdyaw, float mdpitch, float *dyaw, float *dpitch);   /* high_recoil.c: per-bullet climb of the aim */
+void game_mount_root(void);                                                       /* high_recoil.c: a mounted gun roots the body (the move sticks are zeroed) */
 
 int  game_freecam_active(void);       /* recomp_manual.c: FREECAM is flying */
 void game_freecam_mouse(float dyaw, float dpitch);
@@ -1937,6 +2729,44 @@ static int look_is_p1(uint32_t self)
     return self == s_p1;
 }
 
+/* AIM ASSIST off: sub_00115B90 (recomp_0032.c, marked AIM-ASSIST) eases a character's yaw (+0x110) and pitch (+0x108) toward a target
+ * object kept at +0x190 - the slow, light pull of the crosshair toward a nearby enemy (RECOMP_YAWWATCH showed it writing the player's
+ * yaw with tiny steps between the mouse steps). The gen code asks here per call; true = leave the angles alone. Only for characters that
+ * run the look update (the people playing), so the AI keeps turning toward its targets. */
+int game_aimassist_get(void);
+int game_aim_pull_blocked(uint32_t chr)
+{
+    DWORD now;
+    unsigned i;
+    static int shown;
+    if (game_aimassist_get())
+        return 0;
+    now = GetTickCount();
+    for (i = 0; i < 4; i++)
+        if (s_look_who[i] == chr && now - s_look_t[i] <= 1000) {
+            if (shown < 6) {
+                shown++;
+                fprintf(stderr, "[AIMASSIST] pull blocked on %08X (target %08X)\n", chr, MEM32(chr + 0x190));
+            }
+            return 1;
+        }
+    return 0;
+}
+
+/* AIM ASSIST Strong: the easing rates of sub_00115B90 are multiplied for the people playing (1 = the game's own). */
+float game_aim_pull_boost(uint32_t chr)
+{
+    DWORD now;
+    unsigned i;
+    if (game_aimassist_get() < 2)
+        return 1.0f;
+    now = GetTickCount();
+    for (i = 0; i < 4; i++)
+        if (s_look_who[i] == chr && now - s_look_t[i] <= 1000)
+            return (float)(game_aimassist_get() + 1);   /* state 2 = x3 ... state 9 = x10 */
+    return 1.0f;
+}
+
 static void aim_inject_yaw(void)
 {
     float dyaw, dpitch, k;
@@ -1946,11 +2776,44 @@ static void aim_inject_yaw(void)
         return;
     s_player = ecx;
     s_aim_pitch = 0.0f;
+    {   /* AIM-DRIFT PROBE (RECOMP_YAWWATCH=1, off by default): who writes the player's yaw (+0x110)? The game's own look update
+         * (sub_001149E0) is the normal writer; anything else in the [WATCH] chains is what turns the view without the mouse. */
+        static int armed = -1, argl = 0;
+        if (armed < 0) {
+            const char *w = getenv("RECOMP_YAWWATCH");
+            armed = w && w[0] == '1' ? 0 : 2;
+            argl = w && w[0] == '2';    /* mode 2: log the game's own look arg whenever it is not zero (mouse only, no pad touched => auto-aim) */
+        }
+        if (argl) {
+            static int n;
+            float a = MEMF(esp + 4);
+            if ((a > 1e-5f || a < -1e-5f) && n < 3000) {
+                n++;
+                fprintf(stderr, "[YAWARG] %.6f pitch=%.5f yaw=%.5f\n", a, MEMF(ecx + 0x108), MEMF(ecx + 0x110));
+            }
+        }
+        if (armed == 0) {
+            extern int xbox_WatchArmAt(uint32_t va, unsigned max_reports, int reads);
+            armed = 1;
+            fprintf(stderr, "[YAWWATCH] player %08X: watching yaw at %08X\n", ecx, ecx + 0x110);
+            xbox_WatchArmAt(ecx + 0x110, 4000, 0);
+        }
+    }
+    game_coop_frame(ecx);
+    {
+        extern void recomp_screenfx_set_split(int active);
+        recomp_screenfx_set_split(game_split_mode());
+    }
     if (game_freecam_active()) {        /* FREECAM: the mouse flies the camera, the soldier stays */
         float fy, fp;
         extern int game_editor_look_ok(void);
         if (mkb_native_aim_take(&fy, &fp) && game_editor_look_ok())     /* with the editor window up, only the right button turns the camera */
             game_freecam_mouse(fy, fp);
+        return;
+    }
+    if (game_killcam_active() || game_deadeye_volley()) {   /* KILL CAM / DEAD EYE volley: the camera is not yours for now; the mouse movement is thrown away */
+        float fy, fp;
+        mkb_native_aim_take(&fy, &fp);
         return;
     }
     dyaw = dpitch = 0.0f;
@@ -1967,6 +2830,12 @@ static void aim_inject_yaw(void)
         game_sway_take(&sy, &sp);
         dyaw += sy;
         dpitch += sp;
+        {   /* HIGH RECOIL (high_recoil.c): the per-bullet climb; what the mouse did this frame is passed so a pull-down is taken off the climb */
+            float ry, rp;
+            game_hirecoil_take(dyaw - sy, dpitch - sp, &ry, &rp);
+            dyaw += ry;
+            dpitch += rp;
+        }
         if (dyaw == 0.0f && dpitch == 0.0f)
             return;
     }
@@ -2349,37 +3218,71 @@ int mkb_sprint_query(float *speed, float *secs, float *recover);
 void mkb_sprint_pad_moving(int moving, int tired);   /* ends the pad's toggled sprint */
 extern void nv2a_gpu_hud_bar(float x, float y, float h, float aspect, float fill);
 extern int recomp_menu_up(void);
+/* Customize HUD (hud_layout.c): our overlays follow the layout. hl: 0 compass, 11 stamina capsule, 12 fire mode badge, 13 grenade countdown */
+extern int hudlay_apply(int hl, float *fx, float *fy, float *fh, float *alpha);
 
 /* Stamina bar show/hide (Recomp Settings row "Stamina bar", ini stamina_bar, env RECOMP_STAMINA_BAR; default on).
  * The bar expires 200 ms after the last draw call, so not calling it hides the bar. */
+/* Three states: 0 = hide, 1 = always show, 2 = only while sprinting (and a moment after). */
 static int s_stambar = -1;
 int game_stambar_get(void)
 {
     if (s_stambar < 0) {
         const char *e = getenv("RECOMP_STAMINA_BAR");
-        s_stambar = !(e && *e == '0');
+        s_stambar = e && *e ? atoi(e) : 1;
+        if (s_stambar < 0 || s_stambar > 2)
+            s_stambar = 1;
     }
     return s_stambar;
 }
 void game_stambar_set(int on)
 {
-    s_stambar = on ? 1 : 0;
+    s_stambar = on < 0 || on > 2 ? 1 : on;
+}
+
+/* Stamina bar look (row "Stamina bar style", ini stamina_style, env RECOMP_STAMINA_STYLE): 0 = vertical capsule, 1 = ring around the compass. */
+static int s_stamstyle = -1;
+int game_stamstyle_get(void)
+{
+    if (s_stamstyle < 0) {
+        const char *e = getenv("RECOMP_STAMINA_STYLE");
+        s_stamstyle = e && *e ? atoi(e) : 1;
+        if (s_stamstyle < 0 || s_stamstyle > 1)
+            s_stamstyle = 1;
+    }
+    return s_stamstyle;
+}
+void game_stamstyle_set(int v)
+{
+    s_stamstyle = v ? 1 : 0;
+}
+
+static int s_health_regen = -1;
+int game_health_regen_get(void)
+{
+    if (s_health_regen < 0) {
+        const char *e = getenv("RECOMP_HEALTH_REGEN");
+        s_health_regen = (e && *e && *e != '0');   /* default OFF (0.9.4): turn it on in the F1 menu (Cheats) or the launcher */
+    }
+    return s_health_regen;
+}
+void game_health_regen_set(int on)
+{
+    s_health_regen = on ? 1 : 0;
 }
 
 /* Grenade countdown (Recomp Settings row "Grenade timer", ini grenade_timer, env RECOMP_GRENADE_TIMER; default on). The player's
  * thrown grenade goes through the projectile spawner sub_00182050 (def CRC DD8CB982/ED497BEA, type 9, fuse 5.0 in arg 5, owner =
  * the player). The fuse starts when the fire button goes down (pin pulled; measured: blast 4.5 s after the throw for a quick
  * throw, 1.8 s after a long hold), so the end is the last fire press + 5 s. */
-/* Split-screen (Recomp Settings "Split-screen pads", RECOMP_SPLIT_PADS): the added single-player features (sprint with its stamina
- * bar, the grenade countdown, the screen overlays) are off, so multiplayer plays as the game made it. */
+/* Controller routing is independent of the current mission's player count. */
+
+/* Health regeneration (RECOMP_HEALTH_REGEN): if enabled, player health regenerates after 10 s of no damage. */
+#define RECOMP_HEALTH_REGEN 1
 static int game_split_mode(void)
 {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("RECOMP_SPLIT_PADS");
-        on = e && *e && *e != '0';
-    }
-    return on;
+    uint32_t players = MEM32(0x3E8D54);
+    return players >= 2u && players <= 4u;
 }
 extern volatile int g_recomp_rt_last;
 extern void recomp_screenfx_timer(float x, float y, float h, int tenths);
@@ -2396,6 +3299,104 @@ void game_grentm_set(int on)
 {
     s_grentm = on ? 1 : 0;
 }
+
+/* Walk in the scope (Recomp Settings row "Walk in scope", ini scope_walk, env RECOMP_SCOPE_WALK; default on). The move dispatcher
+ * sub_00121530 (gen, recomp_0033.c) skips the move update while the soldier's bytes +0x1541 / +0x1542 are set; that is what
+ * roots the player in a scope. With the option on, the dispatcher asks game_scope_walk_ok first and walks on while the local
+ * player's scope is up. [SCOPEWALK] log lines show the flags the first times, so a test run tells if another gate remains. */
+static int s_scopewalk = -1;
+int game_scopewalk_get(void)
+{
+    if (s_scopewalk < 0) {
+        const char *e = getenv("RECOMP_SCOPE_WALK");
+        s_scopewalk = !(e && *e == '0');
+    }
+    return s_scopewalk;
+}
+void game_scopewalk_set(int on)
+{
+    s_scopewalk = on ? 1 : 0;
+}
+void game_scope_probe(uint32_t soldier, uint32_t sp)
+{
+    extern int game_scope_up(void);
+    static unsigned n;
+    static uint32_t last;
+    float a, b, c;
+    uint32_t st;
+    if (!soldier || soldier != s_player || n >= 60 || !game_scope_up())
+        return;
+    a = MEMF(sp + 4); b = MEMF(sp + 8); c = MEMF(sp + 12);
+    st = MEM32(soldier + 0x1C0) ^ (MEM8(soldier + 0x1541) << 24) ^ (MEM8(soldier + 0x1542) << 25) ^ ((a != 0.0f) << 3) ^ ((b != 0.0f) << 4);
+    if (st == last)
+        return;
+    last = st;
+    n++;
+    fprintf(stderr, "[SCOPEPROBE] dispatcher: flags %08X b1541 %u b1542 %u stick %.2f %.2f %.2f bit11 %u bit13 %u\n", MEM32(soldier + 0x1C0),
+            (unsigned)MEM8(soldier + 0x1541), (unsigned)MEM8(soldier + 0x1542), (double)a, (double)b, (double)c,
+            (MEM32(soldier + 0x1C0) >> 11) & 1u, (MEM32(soldier + 0x1C0) >> 13) & 1u);
+}
+/* The move update asks the soldier (vtable +0x10C) for a speed factor and multiplies the stick by it. Probe: while Aim is held
+ * the stick arrives but the soldier does not walk, and no direction flag is raised, so this factor is the suspect. The factor
+ * seen while walking un-aimed is remembered; with "Walk in scope" on and Aim held, a much smaller factor is raised to it. */
+/* Found by the probe: with Aim held (flag bit 18 of +0x1C0) the move update hands the stick to the aim handler (vtable +0x150)
+ * and then zeroes it, so nothing walks. With "Walk in scope" on, the local player's stick is left in place. */
+volatile DWORD g_aim_walk_ms;           /* tick of the last frame the player walked with Aim held (stick kept) */
+int game_aim_walk_keep(uint32_t soldier)
+{
+    extern volatile int g_mkb_aim_held;
+    static unsigned n;
+    extern int game_mount_walking(void);                /* high_recoil.c: the weapon mount's walk-in is running (its sticks must reach the walk, aiming or not) */
+    if (soldier && soldier == s_player && game_mount_walking() && !game_split_mode())
+        return 1;
+    if (!soldier || soldier != s_player || !g_mkb_aim_held || !game_scopewalk_get() || game_split_mode())
+        return 0;
+    if (n < 5) {
+        n++;
+        fprintf(stderr, "[SCOPEWALK] aim held: stick kept for walking\n");
+    }
+    return 1;
+}
+float game_aim_walk_factor(uint32_t soldier, float f, float fwd, float side)
+{
+    extern volatile int g_mkb_aim_held;
+    static float norm;
+    static unsigned n;
+    int moving = fwd != 0.0f || side != 0.0f;
+    if (!soldier || soldier != s_player || game_split_mode())
+        return f;
+    if (moving && n < 40 && (g_mkb_aim_held || norm == 0.0f || f != norm)) {
+        n++;
+        fprintf(stderr, "[SCOPEPROBE] speed factor %.3f aim %d (un-aimed seen %.3f) in %.2f %.2f\n", (double)f, g_mkb_aim_held,
+                (double)norm, (double)fwd, (double)side);
+    }
+    if (!g_mkb_aim_held) {
+        if (moving && f > norm)
+            norm = f;
+        return f;
+    }
+    if (game_scopewalk_get() && moving && norm > 0.0f && f < norm * 0.5f)
+        return norm;
+    return f;
+}
+int game_scope_walk_ok(uint32_t soldier)
+{
+    extern int game_scope_up(void);                 /* recomp_manual.c */
+    static unsigned n;
+    static uint32_t last;
+    if (!soldier || soldier != s_player || !game_scopewalk_get() || game_split_mode() || !game_scope_up())
+        return 0;
+    {
+        uint32_t st = MEM32(soldier + 0x1C0) ^ (MEM8(soldier + 0x1541) << 24) ^ (MEM8(soldier + 0x1542) << 25);
+        if (st != last && n < 40) {
+            n++;
+            last = st;
+            fprintf(stderr, "[SCOPEWALK] scope up: flags %08X b1541 %u b1542 %u (walking allowed)\n", MEM32(soldier + 0x1C0),
+                    (unsigned)MEM8(soldier + 0x1541), (unsigned)MEM8(soldier + 0x1542));
+        }
+    }
+    return 1;
+}
 uint32_t game_pc_get(void);
 extern volatile int g_recomp_dup_down;
 extern volatile unsigned g_recomp_dup_press;
@@ -2409,6 +3410,11 @@ static int s_gren_inhand;
 static float s_rt_down_t, s_gun_t = -100.0f;   /* clock: fire went down / the last gun bullet spawned */
 static int g_equipped;          /* the grenade control was pressed and no weapon change / throw since */
 static int s_gren_thrown;       /* the spawner has seen the throw */
+
+/* HUD Auto (Recomp Settings "HUD: Whole HUD" = Auto): the HUD stays away until the player throws, reloads or changes weapon, then it
+ * shows for 3 s (game_hud_wake restarts the 3 s). */
+static volatile DWORD s_hud_until;
+void game_hud_wake(void) { s_hud_until = GetTickCount() + 3000u; }
 
 int game_held_weapon_grenade(void);     /* recomp_manual.c: 1 a grenade is in the player's hands, 0 a gun, -1 not known */
 static void grenade_cd_tick(float dt)
@@ -2475,8 +3481,11 @@ static void grenade_cd_tick(float dt)
             s_gren_end = 0.0f;          /* it was a gun shot, not a grenade */
             g_equipped = 0;
         }
-        else if (game_grentm_get())
-            recomp_screenfx_timer(0.955f, 0.45f, 0.075f, (int)(left * 10.0f + 0.99f));
+        else if (game_grentm_get()) {
+            float tx = 0.955f, ty = 0.45f, th = 0.075f;
+            if (hudlay_apply(13, &tx, &ty, &th, NULL))
+                recomp_screenfx_timer(tx, ty, th, (int)(left * 10.0f + 0.99f));
+        }
     }
 }
 
@@ -2541,6 +3550,8 @@ static int eg_player_pos(float *p)
     return fabsf(p[0]) > 0.001f || fabsf(p[1]) > 0.001f;
 }
 
+int game_shadow_feet(float *p) { return eg_player_pos(p); }
+
 static int eg_alive(uint32_t obj)
 {
     uint32_t meter = obj + 0x2C60u;
@@ -2600,6 +3611,99 @@ static void egren_note(uint32_t sp)
     s_eg[slot].pos[0] = p[0]; s_eg[slot].pos[1] = p[1]; s_eg[slot].pos[2] = p[2];
 }
 
+/* BULLET WHIZ: an enemy bullet that will pass 0.3 .. 2.2 m from the player's head without hitting makes a crack + zip (game_sfx.c plays it).
+ * The spawner hook (grenade_cd_spawn) sees every bullet with its start point and direction; the closest point of the straight line to the head
+ * is worked out there. The wall check (ed_cast) is NOT done inside the spawner (the game is mid-spawn) but next frame in whiz_tick, which also
+ * waits the flight time (distance / 450 m/s) so a far shot is heard later. */
+#define WZ_Q 12
+typedef struct { int used, checked, clip; float t_spawn, delay, p[3], c[3], miss, pan; } WzCand;
+static WzCand s_wzq[WZ_Q];
+static float  s_wz_last_t = -10.0f;
+extern int  game_whiz_get(void);
+extern void game_whiz_play(int clip, float miss, float pan);
+extern int  game_whiz_pick(float *lead);
+
+static void whiz_note(uint32_t sp)
+{
+    uint32_t owner = MEM32(sp + 4 + 32), pos = MEM32(sp + 4 + 12), dir = MEM32(sp + 4 + 16);
+    float pp[3], p[3], d[3], h[3], t[3], c[3], rel[3], dn, along, miss, yaw, fx, fy, right;
+    int i;
+    if (game_whiz_get() <= 0 || game_split_mode())
+        return;
+    if (MEM32(sp) == 0x00185A8Bu || MEM32(sp + 4 + 24) == 9u)       /* blast fragments, thrown grenades */
+        return;
+    if (!eg_guest_ok(owner) || !eg_guest_ok(pos) || !eg_guest_ok(dir) || MEM32(owner) != 0x317008u || MEM32(owner + 0xD8) != 3u)
+        return;                                                      /* only soldiers of team 3 (enemies) */
+    if (!eg_player_pos(pp))
+        return;
+    p[0] = eg_f(pos); p[1] = eg_f(pos + 4); p[2] = eg_f(pos + 8);
+    d[0] = eg_f(dir); d[1] = eg_f(dir + 4); d[2] = eg_f(dir + 8);
+    dn = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (!(dn > 0.01f))
+        return;
+    d[0] /= dn; d[1] /= dn; d[2] /= dn;
+    h[0] = pp[0]; h[1] = pp[1]; h[2] = pp[2] + 0.5f;                 /* head: half a metre above the player position (feet / chest not known for sure) */
+    t[0] = h[0] - p[0]; t[1] = h[1] - p[1]; t[2] = h[2] - p[2];
+    along = t[0] * d[0] + t[1] * d[1] + t[2] * d[2];
+    if (along < 1.0f || along > 120.0f)
+        return;
+    c[0] = p[0] + d[0] * along; c[1] = p[1] + d[1] * along; c[2] = p[2] + d[2] * along;
+    rel[0] = c[0] - h[0]; rel[1] = c[1] - h[1]; rel[2] = c[2] - h[2];
+    miss = sqrtf(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]);
+    if (miss < 0.3f || miss > 2.2f)                                  /* closer = a hit, farther = no sound */
+        return;
+    yaw = eg_f(game_pc_get() + 0x110) + 1.5707963f;                  /* forward; the same convention as the grenade warning icons */
+    fx = cosf(yaw); fy = sinf(yaw);
+    right = rel[0] * fy - rel[1] * fx;
+    for (i = 0; i < WZ_Q; i++)
+        if (!s_wzq[i].used) {
+            WzCand *w = &s_wzq[i];
+            w->used = 1; w->checked = 0;
+            {
+                float lead = 0.0f;
+                w->clip = game_whiz_pick(&lead);                     /* the loud moment of the clip is the pass, so it starts earlier */
+                w->delay = along / 450.0f - lead;
+                if (w->delay < 0.0f) w->delay = 0.0f;
+            }
+            w->t_spawn = s_gt;
+            memcpy(w->p, p, sizeof p); memcpy(w->c, c, sizeof c);
+            w->miss = miss;
+            w->pan = 1.3f * right / miss;
+            w->pan = w->pan < -1.0f ? -1.0f : w->pan > 1.0f ? 1.0f : w->pan;
+            return;
+        }
+}
+
+static void whiz_tick(void)
+{
+    int i;
+    for (i = 0; i < WZ_Q; i++) {
+        WzCand *w = &s_wzq[i];
+        if (!w->used)
+            continue;
+        if (s_gt < w->t_spawn || s_gt - w->t_spawn > 3.0f) {         /* a pause or a level change: forget it */
+            w->used = 0;
+            continue;
+        }
+        if (!w->checked) {                                           /* is there a wall between the muzzle and the passing point? */
+            uint32_t ob = 0;
+            float f = ed_cast(w->p, w->c, 0x4006u, &ob);
+            w->checked = 1;
+            if (f >= 0.0f && f < 0.96f && !(ed_ptr(ob) && MEM32(ob) == 0x317008u)) {
+                w->used = 0;
+                continue;
+            }
+        }
+        if (s_gt - w->t_spawn < w->delay)
+            continue;
+        w->used = 0;
+        if (s_gt - s_wz_last_t < 0.10f)                              /* a machine gun does not need a sound per bullet */
+            continue;
+        s_wz_last_t = s_gt;
+        game_whiz_play(w->clip, w->miss, w->pan);
+    }
+}
+
 /* flight tracker: a few grenades (ours 'A' soldier owner, 'B' soldier+0x30 owner, 'C' player-form owner, the player's own 'P') are
  * followed at fixed times after the spawn: the position (found by scanning the object for the spawn point), the fuse word
  * +0xE8 and whether the object still exists. The first sample also dumps the object, so P and A/B/C can be compared word by word. */
@@ -2609,12 +3713,109 @@ static const float k_tr_t[10] = { 0.1f, 0.5f, 1.0f, 2.0f, 3.0f, 4.0f, 4.4f, 4.7f
 static float s_last_spawn_pos[3];       /* start point of the last grenade the spawner saw (set by the spawner hook) */
 static void eg_dump(const char *what, uint32_t base, uint32_t from, uint32_t to);
 
+/* EXPLOSION LIGHT: every thrown grenade (player or soldier) is watched until its vtable flips from the live grenade (0x323B70) to the spent
+ * one (0x2FEC34) = the detonation; the light goes at the grenade's own position (word at +0x60, the same one the flight tracker found). */
+typedef struct { uint32_t obj; float t0; } EgWatch;
+static EgWatch s_wt[12];
+/* MP rocket experiment: validate deferred scene links before 130AD0
+ * mutates the sibling list, and before 130C60 walks the parent chain. */
+int game_m9_queue_active;
+static float m9_spawn_time;
+void game_m9_queue_repair(uint32_t slot, uint32_t end, uint32_t sp, uint32_t actual_slot, uint32_t actual_end, uint32_t actual_sp)
+{
+    static unsigned count;
+    if (count++ < 32)
+        fprintf(stderr, "[M9] callback %08X restored slot %08X->%08X end %08X->%08X sp %08X->%08X\n",
+                MEM32(slot + 0x48), actual_slot, slot, actual_end, end, actual_sp, sp);
+}
+int game_m9_queue_skip(uint32_t slot, uint32_t end)
+{
+    static unsigned logged;
+    uint32_t op, obj, vt = 0, parent, a = 0, b = 0;
+    if (s_gt < m9_spawn_time || s_gt - m9_spawn_time > 12.0f) {
+        game_m9_queue_active = 0;
+        return 0;
+    }
+    op = MEM32(slot + 0x48);
+    if (op != 0x130AD0u && op != 0x130C60u)
+        return 0;
+    obj = MEM32(slot + 0x40);
+    if (eg_guest_ok(obj) && eg_guest_ok(obj + 0x27u)) {
+        vt = MEM32(obj);
+        if (eg_guest_ok(vt) && eg_guest_ok(vt + 0xcfu)) {
+            a = MEM32(vt + 0xc4);
+            b = MEM32(vt + 0xcc);
+            if (a && b && RECOMP_ICALL_IS_CODE(a) && RECOMP_ICALL_IS_CODE(b)) {
+                if (op == 0x130AD0u)
+                    return 0;
+                parent = MEM32(obj + 0x18);
+                for (int i = 0; i < 128; ++i) {
+                    if (!parent || parent == 0x3E8C40u)
+                        return 0;
+                    if (!eg_guest_ok(parent) || !eg_guest_ok(parent + 0x1bu))
+                        break;
+                    parent = MEM32(parent + 0x18);
+                }
+            }
+        }
+    }
+    if (logged++ < 32)
+        fprintf(stderr, "[M9] skipped scene node slot=%08X end=%08X op=%08X obj=%08X vt=%08X methods=%08X/%08X\n",
+                slot, end, op, obj, vt, a, b);
+    return 1;
+}
+
+static void eg_watch_add(uint32_t obj)
+{
+    int i, slot = 0;
+    float oldest = 1e30f;
+    if (!obj)
+        return;
+    for (i = 0; i < 12; i++)
+        if (s_wt[i].obj == obj)
+            return;
+    for (i = 0; i < 12; i++)
+        if (!s_wt[i].obj) { slot = i; break; }
+        else if (s_wt[i].t0 < oldest) { oldest = s_wt[i].t0; slot = i; }
+    s_wt[slot].obj = obj;
+    s_wt[slot].t0 = s_gt;
+}
+static void eg_watch_tick(void)
+{
+    int i;
+    for (i = 0; i < 12; i++) {
+        EgWatch *w = &s_wt[i];
+        uint32_t vt;
+        if (!w->obj)
+            continue;
+        if (s_gt - w->t0 > 12.0f || !eg_guest_ok(w->obj)) { w->obj = 0; continue; }
+        vt = MEM32(w->obj);
+        if (vt == 0x2FEC34u) {
+            extern void nv2a_gpu_xl_add(const float *pos, float r, float g, float b, float radius, float life, float peak);
+            float p[3];
+            static int lg;
+            p[0] = eg_f(w->obj + 0x60); p[1] = eg_f(w->obj + 0x64); p[2] = eg_f(w->obj + 0x68);
+            if (p[0] - p[0] == 0.0f && p[1] - p[1] == 0.0f && p[2] - p[2] == 0.0f) {
+                extern void nv2a_gpu_xl_anchor(const float *pos);
+                nv2a_gpu_xl_add(p, 1.0f, 0.52f, 0.20f, 15.0f, 1.4f, 3.5f);
+                nv2a_gpu_xl_anchor(p);                  /* a thrown grenade rests on a surface: its disc may follow the depth under it */
+                if (lg < 60) {
+                    lg++;
+                    fprintf(stderr, "[XLIGHT] t=%lu grenade detonated %08X at %.1f %.1f %.1f\n", (unsigned long)GetTickCount(), (unsigned)w->obj, (double)p[0], (double)p[1], (double)p[2]);
+                }
+            }
+            w->obj = 0;
+        }
+    }
+}
+
 static void eg_track_add(uint32_t obj, char tag)
 {
     int i, slot = 0, off = -1;
     float oldest = 1e30f;
     uint32_t o;
     static unsigned nown;
+    eg_watch_add(obj);
     if (!obj || (tag != 'P' && nown++ >= 8))
         return;
     for (o = 0x40; o < 0x400; o += 4) {
@@ -2670,6 +3871,63 @@ static void eg_dump(const char *what, uint32_t base, uint32_t from, uint32_t to)
     fprintf(stderr, "\n");
 }
 
+/* Check the segment actually travelled, including the first step from the
+ * muzzle. Only the game's own fuse path should run damage and cleanup. */
+typedef struct { uint32_t obj; float p[3], born; } RocketSegment;
+static RocketSegment rocket_segments[16];
+static unsigned rocket_next;
+static void rocket_watch(uint32_t obj)
+{
+    RocketSegment *r = &rocket_segments[rocket_next++ % 16];
+    for (int i = 0; i < 16; ++i)
+        if (rocket_segments[i].obj == obj) rocket_segments[i].obj = 0;
+    r->obj = obj;
+    r->born = s_gt;
+    for (int i = 0; i < 3; ++i) r->p[i] = ed_f(obj + 0x60 + 4*i);
+    fprintf(stderr, "[ROCKET] tracking %08X at %.2f %.2f %.2f\n", obj, r->p[0], r->p[1], r->p[2]);
+}
+
+void game_rocket_sweep(uint32_t obj)
+{
+    static const uint32_t masks[] = {0x4006u, 0x4003u, 0x4001u};
+    RocketSegment *r = NULL;
+    for (int i = 0; i < 16; ++i)
+        if (rocket_segments[i].obj == obj) { r = &rocket_segments[i]; break; }
+    if (!r) return;
+    if (s_gt < r->born || s_gt - r->born > 12.0f || MEM32(obj) != 0x323B70u ||
+        (MEM8(obj + 0x1A8) & 0x10) || !(ed_f(obj + 0xE8) > 0.0f)) {
+        r->obj = 0;
+        return;
+    }
+    float p[3], delta[3], d2 = 0.0f, best = 1.0f;
+    for (int i = 0; i < 3; ++i) {
+        p[i] = ed_f(obj + 0x60 + i*4);
+        delta[i] = p[i] - r->p[i];
+        d2 += delta[i]*delta[i];
+    }
+    if (!(d2 > 0.000001f)) return;
+    if (d2 > 144.0f) { r->obj = 0; return; } /* reset or reused object */
+    for (int m = 0; m < 3; ++m) {
+        uint32_t hit = 0;
+        float f = ed_cast(r->p, p, masks[m], &hit);
+        if (!(f >= 0.0f && f < best) || hit == obj) continue;
+        if (ed_ptr(hit) && (MEM32(hit) == 0x317008u || MEM32(hit) == 0x323B70u ||
+                            MEM32(hit) == 0x307690u || MEM32(hit) == 0x317248u)) continue;
+        best = f;
+    }
+    if (best < 1.0f) {
+        float t = fmaxf(0.0f, best - 0.015f / sqrtf(d2));
+        for (int i = 0; i < 3; ++i)
+            ed_setf(obj + 0x60 + i*4, r->p[i] + t*delta[i]);
+        ed_setf(obj + 0xE8, 0.0f);
+        r->obj = 0;
+        fprintf(stderr, "[ROCKET] surface %08X fraction %.4f at %.2f %.2f %.2f\n",
+                obj, best, ed_f(obj+0x60), ed_f(obj+0x64), ed_f(obj+0x68));
+    } else {
+        memcpy(r->p, p, sizeof p);
+    }
+}
+
 /* sub_00189420, right after the projectile spawner returned (hook EGREN-LOG in recomp_0045.c): the fire object (esi) and the new
  * projectile. The player's grenade (type [fire+0x1E4] == 9) goes through here; what the game does to it afterwards (virtual calls
  * +0x160 / +0x15C, flags) is what our direct spawn skips. Logged for the first player throws, to compare with [EGREN] objects. */
@@ -2680,6 +3938,9 @@ void game_post_spawn_log(uint32_t fire, uint32_t proj)
         return;
     if (MEM32(fire + 0x1E4) == 9u) {
         uint32_t vt;
+        if (ed_all_weapons() && MEM32(proj + 0xE4) == 0x902BB5DEu && MEM32(proj) == 0x323B70u)
+            rocket_watch(proj);
+        eg_watch_add(proj);
         if (n9++ >= 8)
             return;
         vt = MEM32(proj);
@@ -2729,6 +3990,150 @@ static void grenade_def_learn(uint32_t h1, uint32_t h2, uint32_t owner)
             (unsigned)(owner >= 0x10000u && owner < 0x90000000u ? MEM32(owner) : 0u), soldier ? "soldier" : "player or other", s_gdef_n);
 }
 
+/* ---- Warning icons for enemy grenades (row "Enemy grenade icon" under Enemy grenades, ini enemy_grenade_icon, env
+ * RECOMP_ENEMY_GRENADE_ICON; default on). Every grenade our throw makes gets its own triangle on a ring round the screen centre, at the
+ * bearing of the grenade relative to where the player looks (player yaw at pc+0x110, larger = left; forward = yaw + 90 deg, see AIMFIX).
+ * Icons that would overlap are spread apart along the ring. A grenade is followed until its vtable leaves the live-grenade class
+ * (0x323B70, i.e. it went off) or 6 s pass. Drawing is in screen_fx.c (the overlay thread), so it costs the game thread one call. */
+#define EW_N 12
+typedef struct { uint32_t obj; int off; float t0, radius; } EgWarn;
+static EgWarn s_ew[EW_N];
+static int s_egwarn = -1;
+extern void recomp_screenfx_warn(int n, const float *xyd, float size);
+
+int game_egwarn_get(void)
+{
+    if (s_egwarn < 0) {
+        const char *e = getenv("RECOMP_ENEMY_GRENADE_ICON");
+        s_egwarn = e && *e ? (atoi(e) != 0) : 1;
+    }
+    return s_egwarn;
+}
+void game_egwarn_set(int on)
+{
+    s_egwarn = on ? 1 : 0;
+}
+
+/* The spawner reserves a projectile slot FIRST and only then searches its definition table (base [0x3C2F40+4], count [+0xC], stride
+ * 0x5C, hash in the entry's first word); a missing definition returns 0 WITHOUT giving the slot back (read from sub_00182050, and his
+ * 2026-11-27 log: Stick and Mk2 are not loaded in a British level, every try leaked 2 slots, after ~7 throws the pool was full and
+ * nothing could spawn, his own grenades included). So a definition is only used when the table really holds it. */
+static uint32_t eg_def_entry(uint32_t h1)
+{
+    uint32_t base = MEM32(0x3C2F40u + 4u), cnt = MEM32(0x3C2F40u + 0xCu), i;
+    if (!eg_guest_ok(base) || cnt == 0u || cnt > 4096u)
+        return 0;
+    for (i = 0; i < cnt; i++)
+        if (MEM32(base + i * 0x5Cu) == h1)
+            return base + i * 0x5Cu;
+    return 0;
+}
+static int eg_def_present(uint32_t h1)
+{
+    return eg_def_entry(h1) != 0;
+}
+/* The definition entry (0x5C bytes) holds the field BlastRadius at +0x4C: the definition's property setter sub_00185AC0 stores the
+ * value of the hash D28AC85F (= CRC32 "BlastRadius") there, and sub_00088880 reads "Damage" + "BlastRadius" to build the explosion.
+ * World units are metres (gravity 10 u/s^2 measured). Anything outside 1..80 is not trusted and the fallback is used. */
+static float eg_blast_radius(uint32_t h1)
+{
+    uint32_t e = eg_def_entry(h1);
+    float r = e ? eg_f(e + 0x4Cu) : 0.0f;
+    return (r >= 1.0f && r <= 80.0f) ? r : 10.0f;
+}
+static float s_eg_last_radius = 10.0f;     /* blast radius of the definition the last throw used */
+
+static int egwarn_live(void)                  /* grenades of ours still in the air; also forgets the ones that went off */
+{
+    int i, n = 0;
+    for (i = 0; i < EW_N; i++) {
+        EgWarn *w = &s_ew[i];
+        if (!w->obj)
+            continue;
+        if (s_gt < w->t0 || s_gt - w->t0 > 6.0f || !eg_guest_ok(w->obj) || MEM32(w->obj) != 0x323B70u)
+            w->obj = 0;
+        else
+            n++;
+    }
+    return n;
+}
+
+static void egwarn_add(uint32_t obj)
+{
+    int i, slot = 0, off = -1;
+    float oldest = 1e30f;
+    uint32_t o;
+    for (o = 0x40; o < 0x400; o += 4) {         /* the position word: the one that holds the spawn point (same scan as the flight tracker) */
+        float x = eg_f(obj + o), y = eg_f(obj + o + 4), z = eg_f(obj + o + 8);
+        if (fabsf(x - s_last_spawn_pos[0]) < 0.6f && fabsf(y - s_last_spawn_pos[1]) < 0.6f && fabsf(z - s_last_spawn_pos[2]) < 0.6f &&
+            (fabsf(x) > 0.5f || fabsf(y) > 0.5f)) {
+            off = (int)o;
+            break;
+        }
+    }
+    for (i = 0; i < EW_N; i++)
+        if (!s_ew[i].obj) { slot = i; break; }
+        else if (s_ew[i].t0 < oldest) { oldest = s_ew[i].t0; slot = i; }
+    s_ew[slot].obj = obj;
+    s_ew[slot].off = off;
+    s_ew[slot].t0 = s_gt;
+    s_ew[slot].radius = s_eg_last_radius;
+}
+
+static void egwarn_tick(void)
+{
+    float pp[3], yaw, fx, fy, a[EW_N * 3], th[EW_N], dg[EW_N];
+    int i, j, n = 0, pass;
+    uint32_t pc;
+    if (!game_egwarn_get() || game_egren_get() <= 0 || game_split_mode() || game_freecam_active())
+        return;
+    pc = game_pc_get();
+    if (pc < 0x80000000u || !eg_player_pos(pp))
+        return;
+    yaw = eg_f(pc + 0x110) + 1.5707963f;
+    fx = cosf(yaw); fy = sinf(yaw);
+    for (i = 0; i < EW_N; i++) {
+        EgWarn *w = &s_ew[i];
+        float dx, dy, age;
+        if (!w->obj)
+            continue;
+        age = s_gt - w->t0;
+        if (age < 0.0f || age > 6.0f || !eg_guest_ok(w->obj) || MEM32(w->obj) != 0x323B70u) {
+            w->obj = 0;
+            continue;
+        }
+        if (w->off < 0)
+            continue;
+        {   /* the icon belongs to the blast: only while the player is inside its radius (3D distance) */
+            float ex = eg_f(w->obj + (uint32_t)w->off) - pp[0], ey = eg_f(w->obj + (uint32_t)w->off + 4) - pp[1], ez = eg_f(w->obj + (uint32_t)w->off + 8) - pp[2];
+            if (ex * ex + ey * ey + ez * ez > w->radius * w->radius)
+                continue;
+        }
+        dx = eg_f(w->obj + (uint32_t)w->off) - pp[0];
+        dy = eg_f(w->obj + (uint32_t)w->off + 4) - pp[1];
+        th[n] = atan2f(dx * fy - dy * fx, dx * fx + dy * fy);       /* right component over forward component: 0 ahead, +90 deg right */
+        dg[n] = age / 4.7f > 1.0f ? 1.0f : age / 4.7f;
+        n++;
+    }
+    if (!n)
+        return;
+    for (i = 1; i < n; i++) {                                       /* sort by bearing, then push neighbours apart (min 0.24 rad) */
+        float t = th[i], d = dg[i];
+        for (j = i - 1; j >= 0 && th[j] > t; j--) { th[j + 1] = th[j]; dg[j + 1] = dg[j]; }
+        th[j + 1] = t; dg[j + 1] = d;
+    }
+    for (pass = 0; pass < 6 && n > 1; pass++)
+        for (i = 1; i < n; i++)
+            if (th[i] - th[i - 1] < 0.24f) {
+                float push = (0.24f - (th[i] - th[i - 1])) * 0.5f;
+                th[i] += push; th[i - 1] -= push;
+            }
+    for (i = 0; i < n; i++) {
+        a[3 * i] = th[i]; a[3 * i + 1] = 0.0f; a[3 * i + 2] = dg[i];
+    }
+    recomp_screenfx_warn(n, a, 0.065f);
+}
+
 static void egren_throw(EgShooter *e, const float *pp, float dist, int form)
 {
     static unsigned nlog;
@@ -2776,6 +4181,8 @@ static void egren_throw(EgShooter *e, const float *pp, float dist, int form)
         obj = 0;
         for (tr = 0; tr < s_gdef_n && !obj; tr++) {
             int di = (pick + tr) % s_gdef_n;
+            if (!eg_def_present(s_gdef[di].h1))             /* never ask the spawner for a definition that is not there: it leaks a slot */
+                continue;
             esp = sv_esp;
             PUSH32(esp, 0xFFFFFFFFu);                       /* [9] */
             PUSH32(esp, owner);                             /* [8] owner: the soldier */
@@ -2793,15 +4200,17 @@ static void egren_throw(EgShooter *e, const float *pp, float dist, int form)
             RECOMP_ABI_CALL(0x00182050u, sub_00182050);
             s_gdef_self = 0;
             obj = g_eax;
+            if (obj)
+                s_eg_last_radius = eg_blast_radius(s_gdef[di].h1);
             if (!obj && nlog < 40)
-                fprintf(stderr, "[EGREN] definition %08X/%08X not loaded in this level, trying the next\n", (unsigned)s_gdef[di].h1, (unsigned)s_gdef[di].h2);
+                fprintf(stderr, "[EGREN] spawner returned 0 for definition %08X (pool full?)\n", (unsigned)s_gdef[di].h1);
             if (!obj) {                                     /* the registers hold results: put the caller's back before the next try */
                 g_eax = s_eax; g_ecx = s_ecx; g_edx = s_edx; g_ebx = s_ebx; g_esi = s_esi; g_edi = s_edi;
                 g_ebp = s_ebp; g_seh_ebp = s_sehebp;
             }
         }
         if (obj && nlog < 40)
-            fprintf(stderr, "[EGREN] used definition %08X/%08X\n", (unsigned)s_gdef[(pick + tr - 1) % s_gdef_n].h1, (unsigned)s_gdef[(pick + tr - 1) % s_gdef_n].h2);
+            fprintf(stderr, "[EGREN] used definition %08X/%08X, BlastRadius %.2f (raw %g)\n", (unsigned)s_gdef[(pick + tr - 1) % s_gdef_n].h1, (unsigned)s_gdef[(pick + tr - 1) % s_gdef_n].h2, (double)s_eg_last_radius, (double)eg_f(eg_def_entry(s_gdef[(pick + tr - 1) % s_gdef_n].h1) + 0x4Cu));
     }
     g_eax = s_eax; g_ecx = s_ecx; g_edx = s_edx; g_ebx = s_ebx; g_esi = s_esi; g_edi = s_edi;
     g_ebp = s_ebp; g_seh_ebp = s_sehebp; esp = s_esp;
@@ -2839,6 +4248,8 @@ static void egren_throw(EgShooter *e, const float *pp, float dist, int form)
                     (double)old[0], (double)old[1], (double)old[2], (double)vv, (double)(th * 57.29578f), (double)rr, (double)d, (double)h);
     }
     eg_track_add(obj, tag);
+    if (obj && eg_guest_ok(obj))
+        egwarn_add(obj);
     if (nlog < 3 && obj) {
         uint32_t vt = MEM32(obj);
         fprintf(stderr, "[EGDUMP] our grenade: proj %08X vtable %08X slots 118:%X 15C:%X 160:%X 178:%X\n", (unsigned)obj, (unsigned)vt,
@@ -2853,11 +4264,16 @@ static void egren_throw(EgShooter *e, const float *pp, float dist, int form)
 
 static void egren_tick(void)
 {
-    static const float k_cd[4] = { 0.0f, 20.0f, 12.0f, 7.0f };
+    static const float k_cd[4] = { 0.0f, 10.0f, 5.0f, 2.5f };       /* seconds between two throws by anybody; each soldier waits 9 s */
+    static const int k_cap[4] = { 0, 2, 3, 5 };                      /* grenades of ours in the air at once */
     int lvl = game_egren_get(), i, best = -1;
     float pp[3], bestd = 1e30f;
     static float next_status = 10.0f;
     eg_track_tick();
+    eg_watch_tick();
+    { extern void game_xl_poll(void); game_xl_poll(); }
+    whiz_tick();
+    egwarn_tick();
     if (lvl <= 0 || game_split_mode())
         return;
     if (s_gt >= next_status) {                /* a status line every 10 s: shows what the picker sees even when nothing is thrown */
@@ -2871,7 +4287,7 @@ static void egren_tick(void)
                 s_gt, lvl, known, fresh, s_eg_stat[1], s_eg_stat[0], s_eg_stat[2], s_eg_stat[3], s_eg_stat[4], s_eg_stat[5], s_eg_stat[6]);
         next_status = s_gt + 10.0f;
     }
-    if (s_gt < s_eg_live_until)
+    if (egwarn_live() >= k_cap[lvl])
         return;
     if (s_gt - s_eg_global_last < s_eg_cd_cur)
         return;
@@ -2883,7 +4299,7 @@ static void egren_tick(void)
         if (!e->obj)
             continue;
         if (s_gt - e->t > 6.0f || s_gt < e->t) { s_eg_stat[2]++; continue; }
-        if (s_gt - e->last_throw < 15.0f) { s_eg_stat[4]++; continue; }
+        if (s_gt - e->last_throw < 9.0f) { s_eg_stat[4]++; continue; }
         if (!eg_guest_ok(e->obj) || !eg_alive(e->obj)) { s_eg_stat[3]++; continue; }
         dx = pp[0] - e->pos[0]; dy = pp[1] - e->pos[1]; dz = pp[2] - e->pos[2];
         d = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -2904,20 +4320,34 @@ static void egren_tick(void)
         s_eg_aim[0] = pp[0]; s_eg_aim[1] = pp[1]; s_eg_aim[2] = pp[2];
         s_eg_start[0] = e->pos[0]; s_eg_start[1] = e->pos[1]; s_eg_start[2] = e->pos[2];
         s_eg_global_last = s_gt;
-        s_eg_live_until = s_gt + 6.0f;
         s_eg_cd_cur = k_cd[lvl] * (0.75f + 0.5f * eg_rand01());
     }
 }
 
+
+static void smoke_bullet_filter(uint32_t sp);   /* smoke.c: enemy bullets aimed through a smoke cloud miss */
 static void grenade_cd_spawn(uint32_t sp)
 {
+    extern volatile int s_air_spawning;
+    if (s_air_spawning)
+        return;                         /* an air strike bomb (airstrike.c): no countdown, no warnings */
+    smoke_bullet_filter(sp);
+    whiz_note(sp);
     egren_note(sp);
     if (MEM32(sp) == 0x0009F3A5u)
         s_gun_t = s_gt;
     uint32_t owner = MEM32(sp + 4 + 32);
     if (MEM32(sp + 4 + 24) != 9u)
         return;
+    if ((MEM32(sp + 4) == 0xDB22A675u || (MEM32(sp + 4) == 0x6FE2B321u && ed_all_weapons())) &&
+        getenv("RECOMP_MP_BAZOOKA_TEST")) {
+        game_m9_queue_active = 1;
+        m9_spawn_time = s_gt;
+        fprintf(stderr, "[M9] rocket t=%.3f\n", (double)s_gt);
+    }
     grenade_def_learn(MEM32(sp + 4), MEM32(sp + 8), owner);
+    if (game_pc_get() >= 0x80000000u && owner >= game_pc_get() && owner < game_pc_get() + 0x100)
+        game_hud_wake();                                /* the player's throw */
     if (eg_guest_ok(MEM32(sp + 4 + 12))) {
         uint32_t pv = MEM32(sp + 4 + 12);
         s_last_spawn_pos[0] = eg_f(pv); s_last_spawn_pos[1] = eg_f(pv + 4); s_last_spawn_pos[2] = eg_f(pv + 8);
@@ -3091,7 +4521,102 @@ static void stance_run_icon(int running, float dt)
     }
 }
 
-static void sprint_apply(void)
+/* Slide (Recomp Settings row "Slide", ini slide, env RECOMP_SLIDE; default on): crouch while sprinting = a slide. See sprint_apply. */
+static int s_slide = -1;
+int game_slide_get(void)
+{
+    if (s_slide < 0) {
+        const char *e = getenv("RECOMP_SLIDE");
+        s_slide = !(e && *e == '0');
+    }
+    return s_slide;
+}
+void game_slide_set(int on)
+{
+    s_slide = on ? 1 : 0;
+}
+
+/* Stand-run (env RECOMP_SPRINT_STAND=0 turns it off; default on): sprint pressed while crouched or prone = stand up and run in one go,
+ * instead of the crouched / prone body running with the run animation. The soldier's stance is at +0x3F8 (0 prone, 1 crouch, 2 stand;
+ * the same numbers sub_0011F170 = SetStance(stance, force) takes, thiscall ret 8; it keeps +0x1C0 bit 0 = crouched and bit 31 = prone
+ * in step and does its own "is there room to stand" test, returning 0 when blocked). The press opens a short window; the first call
+ * inside it with the stick forward asks for stance 2. A press made while standing opens nothing, so crouch-while-sprinting stays the slide. */
+static int s_sprint_sliding;                /* the slide (sprint_apply) is running: do not stand the player up under it */
+
+static void sprint_set_stance(uint32_t sol, uint32_t stance, int *ok)
+{
+    uint32_t s_eax = g_eax, s_ecx = g_ecx, s_edx = g_edx, s_ebx = g_ebx, s_esi = g_esi, s_edi = g_edi,
+             s_ebp = g_ebp, s_sehebp = g_seh_ebp, s_esp = esp;
+    RecompXmm s_x[8];
+    double s_fps[8];
+    int s_fpt = g_fp_top, k;
+    s_x[0] = g_xmm0; s_x[1] = g_xmm1; s_x[2] = g_xmm2; s_x[3] = g_xmm3; s_x[4] = g_xmm4; s_x[5] = g_xmm5; s_x[6] = g_xmm6; s_x[7] = g_xmm7;
+    for (k = 0; k < 8; k++)
+        s_fps[k] = g_fp_stack[k];
+    g_ecx = sol;
+    PUSH32(esp, 0u);                        /* [1] force: no, the call is a no-op when the stance already is the asked one */
+    PUSH32(esp, stance);                    /* [0] stance: 2 stand, 1 crouch (the weapon mount crouches behind low cover) */
+    PUSH32(esp, 0x0011AC60u);               /* return address (the move update, whose start this runs in) */
+    RECOMP_ABI_CALL(0x0011F170u, sub_0011F170);
+    *ok = (int)(g_eax & 0xFFu);
+    g_eax = s_eax; g_ecx = s_ecx; g_edx = s_edx; g_ebx = s_ebx; g_esi = s_esi; g_edi = s_edi;
+    g_ebp = s_ebp; g_seh_ebp = s_sehebp; esp = s_esp;
+    g_xmm0 = s_x[0]; g_xmm1 = s_x[1]; g_xmm2 = s_x[2]; g_xmm3 = s_x[3]; g_xmm4 = s_x[4]; g_xmm5 = s_x[5]; g_xmm6 = s_x[6]; g_xmm7 = s_x[7];
+    for (k = 0; k < 8; k++)
+        g_fp_stack[k] = s_fps[k];
+    g_fp_top = s_fpt;
+}
+
+static void sprint_stand_up(uint32_t sol, int *ok)
+{
+    sprint_set_stance(sol, 2u, ok);
+}
+
+static float weight_speed(uint32_t sol, float dt);      /* weight.c, included at the end of this file */
+static float weight_drain(void);
+static void weight_overlay(void);
+int game_weight_get(void);
+
+static double rl_ms(void);
+static void split_sprint(uint32_t who){
+    extern volatile int winter_mp_run[4];
+    static struct {uint32_t who;double last;float energy;int tired;} run[4];
+    int port=-1;
+    DWORD stamp=GetTickCount();
+    for(int i=0;i<4;i++){
+        if(s_look_who[i]==who && stamp-s_look_t[i]<1000) port=0;
+    }
+    if(port<0 || recomp_menu_up())return;
+    for(int i=0;i<4;i++) if(s_look_who[i]>who && stamp-s_look_t[i]<1000) port++;
+    /* Prefer the game's port order when the player array is populated. */
+    unsigned count=MEM32(0x3E8D54);
+    for(unsigned i=0;i<count && i<4;i++){
+        uint32_t obj=MEM32(0x3E8D08+4*i);
+        if(obj==who || obj==who+0x30){port=(int)i;break;}
+    }
+    float speed,secs,recover;
+    int held=mkb_sprint_query(&speed,&secs,&recover);
+    if(port) held=winter_mp_run[port];
+    else mkb_sprint_pad_moving(MEMF(esp+4)>.2f,run[0].tired);
+    double tick=rl_ms();
+    float dt=(float)((tick-run[port].last)*.001);
+    if(run[port].who!=who || dt>3){
+        run[port].who=who;run[port].energy=secs;run[port].tired=0;
+    }
+    run[port].last=tick;
+    dt=fmaxf(0,fminf(.1f,dt));
+    if(held && !run[port].tired && MEMF(esp+4)>.2f){
+        MEMF(esp+4)*=speed; MEMF(esp+8)*=speed;
+        run[port].energy=fmaxf(0,run[port].energy-dt);
+        if(run[port].energy<=0){run[port].tired=1;winter_mp_run[port]=0;}
+    }else{
+        run[port].energy=fminf(secs,run[port].energy+dt*secs/fmaxf(.1f,recover));
+        if(!held && run[port].energy>=secs*.5f)run[port].tired=0;
+    }
+}
+static void airstrike_tick(void);          /* airstrike.c, included near the end */
+static void blast_gore_tick(void);         /* blast_gore.c, included last */
+static void sprint_apply_core(void)
 {
     static LARGE_INTEGER freq, last;
     static float stamina = -1.0f;
@@ -3101,8 +4626,29 @@ static void sprint_apply(void)
     int held;
 
     { extern void game_hitmark_poll(void); game_hitmark_poll(); }     /* hit marker: white X = hit, red X = kill */
-    if (!s_player || ecx != s_player || game_split_mode())
+    if (game_split_mode()) {
+        split_sprint(ecx); return;
+    }
+    if (!s_player || ecx != s_player)
         return;
+    game_mount_root();                  /* WEAPON MOUNT: mounted = the body stays put */
+    {   /* SCOPE-WALK probe: what the move update gets while a scope is up */
+        extern int game_scope_up(void);
+        static unsigned pn;
+        static uint32_t plast;
+        extern volatile int g_mkb_aim_held;
+        if (pn < 30 && g_mkb_aim_held) {
+            int sc = game_scope_up(), mv = MEMF(esp + 4) != 0.0f || MEMF(esp + 8) != 0.0f;
+            uint32_t pst = MEM32(ecx + 0x1C0) ^ (MEM8(ecx + 0x1541) << 24) ^ (MEM8(ecx + 0x1542) << 25) ^ (sc << 3) ^ (g_mkb_aim_held << 4) ^ (mv << 5);
+            if (pst != plast) {
+                plast = pst;
+                pn++;
+                fprintf(stderr, "[SCOPEPROBE] scope %d aim %d: ret %08X flags %08X b1541 %u b1542 %u stick %.2f %.2f %.2f\n", sc, g_mkb_aim_held, MEM32(esp),
+                        MEM32(ecx + 0x1C0), (unsigned)MEM8(ecx + 0x1541), (unsigned)MEM8(ecx + 0x1542),
+                        (double)MEMF(esp + 4), (double)MEMF(esp + 8), (double)MEMF(esp + 12));
+            }
+        }
+    }
     if (!freq.QuadPart)
         QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
@@ -3112,24 +4658,186 @@ static void sprint_apply(void)
         dt = 0.1f;                      /* a pause or a load is not rest */
     grenade_cd_tick(dt);
     egren_tick();                       /* PATCH: enemy grenades */
+    airstrike_tick();                   /* PATCH: air strike (airstrike.c) */
+    blast_gore_tick();                  /* PATCH: explosions dismember (blast_gore.c) */
     held = mkb_sprint_query(&speed, &secs, &recover);
     mkb_sprint_pad_moving(MEMF(esp + 4) > 0.2f, tired);
     if (stamina < 0.0f)
         stamina = secs;
+    {   /* STAND-RUN: sprint pressed while crouched / prone = stand up and run (see sprint_stand_up) */
+        static int was_held, ss_cfg = -1, ss_log;
+        static float ss_win, ss_wait, ss_hold, ss_prone_wait = 0.45f;
+        if (ss_cfg < 0) {
+            const char *e = getenv("RECOMP_SPRINT_STAND");
+            ss_cfg = !(e && *e == '0');
+            if ((e = getenv("RECOMP_SPRINT_STAND_WAIT")) && *e && atof(e) > 0.05)
+                ss_prone_wait = (float)atof(e);
+        }
+        {
+            uint32_t stance = MEM32(ecx + 0x3F8);
+            if (held && !was_held)
+                ss_win = (ss_cfg && !s_sprint_sliding && (stance == 0u || stance == 1u)) ? 0.6f : 0.0f;
+            else if (!held || stance == 2u)
+                ss_win = 0.0f;
+            else if (ss_win > 0.0f)
+                ss_win -= dt;
+            was_held = held;
+            ss_wait -= dt;
+            if (ss_win > 0.0f && ss_wait <= 0.0f && !tired && stamina > 0.0f && MEMF(esp + 4) > 0.2f && !s_sprint_sliding && !recomp_menu_up()) {
+                int ok = 0;
+                ss_wait = 0.1f;                                 /* a blocked stand-up (low ceiling) is asked again a little later, not every call */
+                sprint_stand_up(ecx, &ok);
+                if (ss_log < 12) {
+                    ss_log++;
+                    fprintf(stderr, "[SPRINTSTAND] stance %u -> asked stand, now %u (call returned %d)\n", (unsigned)stance, (unsigned)MEM32(ecx + 0x3F8), ok);
+                }
+                if (MEM32(ecx + 0x3F8) == 2u) {
+                    ss_win = 0.0f;
+                    if (stance == 0u)
+                        ss_hold = ss_prone_wait;                /* the get-up animation (Spine_ProneToStand) plays in place, then the run starts */
+                }
+            }
+            if (ss_hold > 0.0f) {
+                ss_hold -= dt;
+                if (!held || recomp_menu_up())
+                    ss_hold = 0.0f;
+                else {
+                    float u = 1.0f - ss_hold / ss_prone_wait;   /* 0 -> 1 over the get-up: he starts moving at once and builds up to the full sprint */
+                    if (u < 0.0f) u = 0.0f;
+                    if (u > 1.0f) u = 1.0f;
+                    MEMF(esp + 4) *= u;
+                    MEMF(esp + 8) *= u;
+                }
+            }
+        }
+    }
     /* stamina bar: a vertical capsule beside the posture icon, drawn into the frame by the presenter. Fractions of the
      * picture measured on a 16:9 HUD: the icon spans y 0.81-0.93, its rifle ends at x 0.303; the capsule is 0.252 wide per height. */
-    if (game_stambar_get() && !recomp_menu_up()) {
+    {
+        int sbm = game_stambar_get();
+        int sprinting = held && !tired && stamina > 0.0f && MEMF(esp + 4) > 0.2f;
+        int active = sprinting || stamina < secs - 0.01f;
         extern float recomp_wide_hud_k(void);                       /* ultrawide: the HUD is pulled toward the centre (nv2a_gpu.c) */
         float hk = recomp_wide_hud_k();
-        nv2a_gpu_hud_bar(hk > 0.0f ? 0.307f * hk : 0.307f, 0.810f, 0.120f, 0.252f, secs > 0.0f ? stamina / secs : 0.0f);
+        float fill = secs > 0.0f ? stamina / secs : 0.0f;
+        if (recomp_menu_up()) {
+            /* nothing over the menus */
+        } else if (sbm == 0 || (sbm == 2 && !active)) {
+            /* Stamina bar row: Hide = nothing (ring or capsule); Sprint only = only while sprinting / refilling */
+        } else if (game_stamstyle_get()) {
+            /* Ring style: on the compass' white line; greyed while
+             * idle, gold and draining while sprinting / refilling. Box = the compass' thin black band between the white rim and the bezel (ellipse fitted to 46 points of a 2560x1440 shot: centre 406.55,1134.73, radii 212.9 x 171.1, band 5 px wide, error < 0.7%; the box adds half the band width);
+             * the negative aspect asks the presenter for the ring style, a negative fill means idle. */
+            float bx = 0.074668f, by = 0.66743f, bh = 0.24111f;
+            if (hudlay_apply(0, &bx, &by, &bh, NULL))           /* the ring sits on the compass: it follows it */
+                nv2a_gpu_hud_bar(hk > 0.0f ? bx * hk : bx, by, bh, -1.2408f, active ? fill : -1.0f);
+        } else {
+            /* mode 2: shown while sprinting and while it refills, gone once it is full again */
+            float bx = 0.307f, by = 0.810f, bh = 0.120f;
+            if (hudlay_apply(11, &bx, &by, &bh, NULL))
+                nv2a_gpu_hud_bar(hk > 0.0f ? bx * hk : bx, by, bh, 0.252f, fill);
+        }
     }
+    { extern void game_xhstyle_tick(void); game_xhstyle_tick(); }                          /* CROSSHAIR STYLE (xh_style.c) */
     stance_run_icon(held && !tired && stamina > 0.0f && MEMF(esp + 4) > 0.2f, dt);
     { extern void game_runpose_tick(int running, float dt);                               /* RUN POSE (recomp_manual.c) */
       game_runpose_tick(held && !tired && stamina > 0.0f && MEMF(esp + 4) > 0.2f, dt); }
     { extern void game_breath_tick(int running, int tired, float dt);                     /* BREATH (game_sfx.c) */
       game_breath_tick(held && !tired && stamina > 0.0f && MEMF(esp + 4) > 0.2f, tired, dt); }
+    {   /* SLIDE: crouch pressed during a sprint = a slide. The crouched step constant is 0.03 against 4.0 standing (flag bit 0 of
+         * +0x1C0 = crouched), so the forward stick is scaled by 4.0/0.03 x sprint speed, then eased out. RECOMP_SLIDE=0 turns it off,
+         * RECOMP_SLIDE_TIME (seconds, default 0.9) and RECOMP_SLIDE_BOOST (default 1.15, x sprint speed at the start) tune it. */
+        static float slide_left, run_recent;
+        static int was_crouch = -1, slide_cfg = -1;
+        static float slide_time = 1.5f, slide_boost = 1.1f;
+        int crouch = (int)(MEM32(ecx + 0x1C0) & 1u);
+        int sprinting_now = held && !tired && stamina > 0.0f && MEMF(esp + 4) > 0.2f;
+        if (slide_cfg < 0) {
+            const char *e = getenv("RECOMP_SLIDE");
+            slide_cfg = !(e && *e == '0');
+            if ((e = getenv("RECOMP_SLIDE_TIME")) && *e && atof(e) > 0.1)
+                slide_time = (float)atof(e);
+            if ((e = getenv("RECOMP_SLIDE_BOOST")) && *e && atof(e) > 0.1)
+                slide_boost = (float)atof(e);
+        }
+        run_recent = sprinting_now ? 0.3f : (run_recent > dt ? run_recent - dt : 0.0f);
+        static float slide_p0[3], slide_dist = 4.0f, slide_t;
+        if (slide_cfg == 1) {
+            const char *e = getenv("RECOMP_SLIDE_DIST");   /* metres (game units) the slide covers, default 4 */
+            if (e && *e && atof(e) > 0.5)
+                slide_dist = (float)atof(e);
+            slide_cfg = 2;
+        }
+        /* measured speed (units/s) from the position change since the last call, smoothed; the slide steers THIS number so it
+         * starts at the sprint's real speed (no jump) and brakes smoothly, whatever the game's step constants do with the stick */
+        static float pp[3], vmeas, vsprint, m_prev, v0, disp_last, kest = 0.01416f;
+        static int pp_ok, slide_log;
+        {
+            float px = MEMF(ecx + 0x90), py = MEMF(ecx + 0x94), pz = MEMF(ecx + 0x98);
+            if (pp_ok && dt > 0.0005f) {
+                float ddx = px - pp[0], ddy = py - pp[1], ddz = pz - pp[2];
+                float v = sqrtf(ddx * ddx + ddy * ddy + ddz * ddz) / dt;
+                if (v < 60.0f) {                    /* a teleport / load is not a speed */
+                    vmeas += (v - vmeas) * 0.35f;
+                    disp_last = v * dt;
+                } else {
+                    disp_last = 0.0f;
+                }
+            }
+            pp[0] = px; pp[1] = py; pp[2] = pz; pp_ok = 1;
+            if (sprinting_now)
+                vsprint = vmeas;
+        }
+        if (game_slide_get() && crouch && was_crouch == 0 && run_recent > 0.0f) {
+            slide_left = slide_time;
+            slide_t = 0.0f;
+            slide_p0[0] = pp[0]; slide_p0[1] = pp[1]; slide_p0[2] = pp[2];
+            v0 = (vsprint > 1.0f ? vsprint : 6.0f) * slide_boost;
+            m_prev = 0.0f;
+            run_recent = 0.0f;
+            slide_log = 0;
+            fprintf(stderr, "[SLIDE] start (target %.1f units, max %.2f s, sprint speed %.2f u/s, start speed %.2f)\n", (double)slide_dist, (double)slide_time, (double)vsprint, (double)v0);
+        }
+        was_crouch = crouch;
+        if (slide_left > 0.0f) {
+            float dx = MEMF(ecx + 0x90) - slide_p0[0], dy = MEMF(ecx + 0x94) - slide_p0[1], dz = MEMF(ecx + 0x98) - slide_p0[2];
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (!crouch || recomp_menu_up() || !game_slide_get() || d >= slide_dist || slide_left <= dt) {
+                fprintf(stderr, "[SLIDE] end: %.2f units in %.2f s (%s)\n", (double)d, (double)slide_t, d >= slide_dist ? "distance" : "time/stand");
+                slide_left = 0.0f;                  /* the slide is over */
+            } else {
+                float f = 1.0f - d / slide_dist;    /* 1 -> 0 along the way */
+                /* friction: v^2 falls in a straight line with the distance (constant braking), so it bursts off fast and
+                 * glides to a stop instead of walking at one pace */
+                float target = v0 * (0.08f + 0.92f * sqrtf(f > 0.0f ? f : 0.0f));
+                float m;
+                /* The crouched step is NOT scaled by the frame time (the standing branch multiplies by sub_00127A40's result, the
+                 * crouched one does not): one call moved 3.1 units at stick 220 (log 2026-11-27). So units per call = k x stick;
+                 * k is learned from the last call's real movement, and the stick is set to give target x dt of travel. */
+                if (m_prev > 0.0f && slide_t > 0.0f && disp_last > 0.0f)
+                    kest += (disp_last / m_prev - kest) * 0.3f;
+                if (kest < 0.0005f) kest = 0.0005f;
+                m = target * dt / kest;
+                if (m > 60.0f) m = 60.0f;
+                m_prev = m;
+                if (slide_log++ < 90)
+                    fprintf(stderr, "[SLIDE] t %.3f d %.2f v %.2f target %.2f stick %.1f\n", (double)slide_t, (double)d, (double)vmeas, (double)target, (double)m);
+                { extern void game_slide_pose_tick(int sliding, float dt); game_slide_pose_tick(1, dt); }    /* SLIDE pose (recomp_manual.c) */
+                slide_left -= dt;
+                slide_t += dt;
+                MEMF(esp + 4) = m;                  /* forward, even with the stick let go */
+                MEMF(esp + 8) = 0.0f;               /* no sideways drift */
+                s_sprint_sliding = 1;
+                return;
+            }
+        }
+        s_sprint_sliding = 0;
+        { extern void game_slide_pose_tick(int sliding, float dt); game_slide_pose_tick(0, dt); }    /* not sliding: the pose blends out */
+    }
+    { extern volatile int snow_effort;
+      snow_effort = tired ? 2 : (held && stamina > 0.0f && MEMF(esp + 4) > 0.2f); }
     if (held && !tired && stamina > 0.0f && MEMF(esp + 4) > 0.2f) {
-        stamina -= dt;
+        stamina -= dt * weight_drain();                 /* WEIGHT: a heavy load tires him faster */
         if (stamina <= 0.0f) {
             stamina = 0.0f;
             tired = 1;
@@ -3144,6 +4852,110 @@ static void sprint_apply(void)
         stamina = secs;
     if (tired && !held && stamina >= 0.5f * secs)
         tired = 0;
+}
+
+/* WEIGHT (weight.c): the sprint code above does its work, then the stick it leaves for the move update is scaled by the load factor.
+ * Not while the slide runs (the slide steers its own measured speed) and not in split-screen. */
+static void sprint_apply(void)
+{
+    static LARGE_INTEGER wfreq, wlast;
+    LARGE_INTEGER wnow;
+    float wdt, f;
+    uint32_t sol = ecx;
+    sprint_apply_core();
+    if (!game_weight_get() || !s_player || sol != s_player || game_split_mode())
+        return;
+    if (!wfreq.QuadPart)
+        QueryPerformanceFrequency(&wfreq);
+    QueryPerformanceCounter(&wnow);
+    wdt = wlast.QuadPart ? (float)(wnow.QuadPart - wlast.QuadPart) / (float)wfreq.QuadPart : 0.0f;
+    wlast = wnow;
+    if (wdt > 0.1f)
+        wdt = 0.1f;
+    f = weight_speed(sol, wdt);
+    weight_overlay();                                   /* the kettlebell + kilograms beside the stamina bar */
+    if (s_sprint_sliding || recomp_menu_up())
+        return;
+    MEMF(esp + 4) *= f;
+    MEMF(esp + 8) *= f;
+}
+
+/* Health regeneration variables */
+static float s_health_regen_prev_hp = -1.0f;    /* the player's health at the last look */
+static DWORD s_health_regen_prev_ms = 0;        /* time of the last look */
+static DWORD s_health_last_damage_tick = 0;     /* tick count when last damage was taken */
+static uint32_t s_health_regen_obj = 0;         /* the player object the peak below belongs to */
+static float s_health_regen_peak = 0.0f;        /* highest health seen for that object = the full health */
+static void health_regen_poll(void);
+static float player_health_cap(uint32_t sol, float hp);
+static void armor_tick(uint32_t pc);            /* armor.c, included at the end of this file */
+static void smoke_tick(uint32_t pc);            /* smoke.c, included at the end of this file */
+static void heal_poll(uint32_t pc);             /* heal_anim.c, included at the end of this file */
+static void radio_poll(uint32_t pc);            /* radio_call.c, included at the end of this file */
+static void combat_msgs_poll(uint32_t pc);      /* combat_msgs.c, included at the end of this file */
+
+/* Full health (the reference of the regen and of Invincible). The field at +0x3B4 is NOT it: it is 0 in play (the game's own
+ * setter sub_00116770 asks the character definition when that field is 0), so the highest health seen for the player is used. */
+static float player_health_cap(uint32_t sol, float hp)
+{
+    if (sol != s_health_regen_obj) {
+        s_health_regen_obj = sol;
+        s_health_regen_peak = hp;
+    } else if (hp > s_health_regen_peak) {
+        s_health_regen_peak = hp;
+    }
+    return s_health_regen_peak;
+}
+
+/* Health regeneration (RECOMP_HEALTH_REGEN): if enabled, player health regenerates after 10 s of no damage.
+ * Default OFF; turned on from the launcher or the F1 menu (Cheats). */
+static int game_health_regen_enabled(void)
+{
+    return game_health_regen_get();
+}
+
+/* Health regeneration (Recomp Settings "Health regen"): after 10 s with no damage the health comes back at 2% of the
+ * maximum per second. Damage = the health went down since the last look (the game's own flags do not report it). */
+static void health_regen_poll(void)
+{
+    uint32_t sol = MEM32(0x3E8D08);
+    float hp, mx;
+    DWORD now, dt;
+    if (!game_health_regen_enabled() || sol < 0x80000000u || sol >= 0x84000000u) {
+        s_health_regen_prev_hp = -1.0f;
+        return;
+    }
+    hp = MEMF(sol + 0x3B0);
+    if (!(hp > 0.0f) || !(hp < 100000.0f)) {
+        s_health_regen_prev_hp = -1.0f;
+        return;
+    }
+    mx = player_health_cap(sol, hp);
+    now = GetTickCount();
+    if (s_health_last_damage_tick == 0)
+        s_health_last_damage_tick = now;
+    if (s_health_regen_prev_hp >= 0.0f && hp < s_health_regen_prev_hp - 0.05f)
+        s_health_last_damage_tick = now;                /* took damage */
+    if (hp + 0.01f < mx) {   /* only while the player is hurt: one line per 2 s, so a test run shows what happens */
+        static DWORD s_log_ms;
+        if (s_log_ms == 0 || now - s_log_ms >= 2000u) {
+            s_log_ms = now;
+            fprintf(stderr, "[REGEN] player %08X hp %.2f/%.2f quiet %u ms\n", sol, hp, mx,
+                    (unsigned)(now - s_health_last_damage_tick));
+        }
+    }
+    if (hp < mx && now - s_health_last_damage_tick >= 10000u) {
+        dt = s_health_regen_prev_ms ? now - s_health_regen_prev_ms : 0;
+        if (dt > 0 && dt < 1000u) {
+            float add = mx * 0.02f * (float)dt / 1000.0f;
+            if (add > mx - hp)
+                add = mx - hp;
+            if (add > 0.0f)
+                MEMF(sol + 0x3B0) = hp + add;
+        }
+    }
+    s_health_regen_prev_hp = hp;
+    s_health_regen_prev_ms = now;
 }
 
 void game_patch_0011AC60(void)
@@ -3215,12 +5027,19 @@ loc_0011ACA7: ;
     ecx = MEM32(esi + 0x430);
     MEMF(esi + 0x434) = xmm1.f[0]; /* movss */
     edx = MEM32(esi + 0x434);
+    if (game_aim_walk_keep(esi)) {      /* PATCH: walk while aiming - the aim handler leans with this stick, so it gets none */
+        if (fabsf(MEMF(esi + 0x430)) > 0.2f || fabsf(MEMF(esi + 0x434)) > 0.2f)
+            g_aim_walk_ms = GetTickCount();     /* read by game_sway_take (game_sfx.c): the walk shake */
+        MEM32(esi + 0x430) = 0; MEM32(esi + 0x434) = 0; ecx = 0; edx = 0;
+    }
     { uint32_t _icall_esp = g_esp;
     PUSH32(esp, ecx);
     PUSH32(esp, edx);
     ecx = esi;
+    if (!game_aim_walk_keep(esi)) {     /* PATCH: walk while aiming - the game hands the stick to the aim handler and zeroes it here */
     MEMF(ebp + 0xC) = xmm0.f[0]; /* movss */
     MEMF(ebp + 8) = xmm0.f[0]; /* movss */
+    }
     { uint32_t _icall_target = MEM32(eax + 0x150); PUSH32(esp, 0x0011ACE3u); RECOMP_ICALL_SAFE_AT(_icall_target, _icall_esp, 0x0011ACDDu); } /* indirect call */
     }
 
@@ -3602,7 +5421,6 @@ loc_0011B184: ;
  * RECOMP_LOD_DEAD_SCALE (off unless set) for a dead soldier's request and the Model detail scale for everything else.
  * Reason: bodies that stay on the floor show stretched spike shapes when their high-detail model is used; the coarse
  * models are fine. */
-#define LOD_DEAD_MAX 128
 /* CORPSE-FLING (2026-11-19): at high fps a soldier's body gets a hard kick at the moment of death. Diagnostic + experiment.
  * RECOMP_FLING_LOG=1 logs [DEATH] at each kill, [DDT] for the first updates of each dead soldier and [HKVEL] for every
  * call of the Havok body velocity setter sub_000FEFA0. RECOMP_DEAD_DT=1 runs a dead soldier's animation update (sub_000F9690)
@@ -3675,11 +5493,14 @@ static void game_hk_note_death(void)
     s_hk_until = GetTickCount64() + win;
 }
 /* Returns 1 = skip Havok this tick. Otherwise *dt (frames) may have been raised to the summed dt. */
+static void keep_tick(void);
 int game_hk_step_gate(float *dt)
 {
     static float acc;
     static int in_win;
-    int m = hk_mode();
+    int m;
+    keep_tick();                                /* KEEP: release bodies on the game thread (row off / lowered) */
+    m = hk_mode();
     if (!m)
         return 0;
     if (m == 1 && GetTickCount64() > s_hk_until) {
@@ -3690,11 +5511,26 @@ int game_hk_step_gate(float *dt)
     if (!in_win && fling_log_on())
         fprintf(stderr, "[HKSTEP] 60 Hz stepping on (frame %u)\n", (unsigned)g_game_frames);
     in_win = 1;
+    /* A bad dt (NaN, negative, huge) must not reach the Havok loop: the original loop at loc_0013306E never ends on NaN. */
+    if (!(*dt > 0.0f && *dt < 100.0f)) {
+        acc = 0.0f;
+        return 0;
+    }
     acc += *dt;
-    if (acc < 0.999f)
+    if (acc < 1.0f)
         return 1;
-    *dt = acc;
-    acc = 0.0f;
+    /* 0.9.4 (issue 17): step with WHOLE 60 Hz frames only, as the console did (1 at 60 fps, 2 at 30 fps; the game splits dt
+     * itself). Before, the summed dt (1.08, 1.44 ...) went to Havok: steps that vary from tick to tick made tanks too fast,
+     * pushed them into walls and could freeze the physics. The fraction stays in acc and is used by the next step. */
+    {
+        float k = (float)(int)acc;
+        if (k > 6.0f)
+            k = 6.0f;
+        acc -= k;
+        if (acc > 6.0f)
+            acc = 0.0f;
+        *dt = k;
+    }
     return 0;
 }
 static void dd_clear(uint32_t obj)
@@ -3704,25 +5540,97 @@ static void dd_clear(uint32_t obj)
         if (s_dd_obj[i] == obj)
             s_dd_obj[i] = 0;
 }
-static uint32_t s_lod_dead[LOD_DEAD_MAX];
-static int s_lod_dead_n, s_lod_dead_next;
+/* The dead set is a hash set (2026-12-06): with "Unlimited" bodies it holds hundreds of soldiers and is asked for every LOD request of every
+ * object each frame (game_lod_level_impl), so a list scan would cost frames. Open addressing, 0 = empty, 1 = removed (tombstone). */
+#define LOD_DEAD_HASH 8192
+static uint32_t s_lod_dead[LOD_DEAD_HASH];
+static int s_lod_dead_n, s_lod_dead_used;
+static unsigned dead_slot(uint32_t obj)
+{
+    return ((obj >> 3) * 2654435761u) & (LOD_DEAD_HASH - 1);
+}
+int game_lod_is_dead(uint32_t obj)
+{
+    unsigned i = dead_slot(obj), k;
+    if (!s_lod_dead_n || obj < 2u)
+        return 0;
+    for (k = 0; k < LOD_DEAD_HASH; k++, i = (i + 1) & (LOD_DEAD_HASH - 1)) {
+        if (s_lod_dead[i] == obj)
+            return 1;
+        if (!s_lod_dead[i])
+            return 0;
+    }
+    return 0;
+}
+static void dead_put(uint32_t obj)
+{
+    unsigned i, k;
+    if (obj < 2u || game_lod_is_dead(obj))
+        return;
+    if (s_lod_dead_used >= LOD_DEAD_HASH * 3 / 4) {            /* too many tombstones: rebuild */
+        static uint32_t tmp[LOD_DEAD_HASH];
+        int n = 0;
+        for (k = 0; k < LOD_DEAD_HASH; k++)
+            if (s_lod_dead[k] > 1u)
+                tmp[n++] = s_lod_dead[k];
+        memset(s_lod_dead, 0, sizeof s_lod_dead);
+        s_lod_dead_n = s_lod_dead_used = 0;
+        if (n >= LOD_DEAD_HASH * 3 / 4)
+            n = LOD_DEAD_HASH * 3 / 4 - 1;                      /* (never: more dead soldiers alive at once than any level has) */
+        for (k = 0; k < (unsigned)n; k++)
+            dead_put(tmp[k]);
+    }
+    for (i = dead_slot(obj), k = 0; k < LOD_DEAD_HASH; k++, i = (i + 1) & (LOD_DEAD_HASH - 1))
+        if (s_lod_dead[i] <= 1u) {
+            if (!s_lod_dead[i])
+                s_lod_dead_used++;
+            s_lod_dead[i] = obj;
+            s_lod_dead_n++;
+            return;
+        }
+}
+/* a new level starts loading (game_freecam_levelload, not a mission restart): the old level's soldiers go with it, so a new soldier at a
+ * reused address must not read as dead (the set is big now and only a soldier's own destructor took him out of it) */
+void game_lod_dead_levelload(void)
+{
+    memset(s_lod_dead, 0, sizeof s_lod_dead);
+    s_lod_dead_n = s_lod_dead_used = 0;
+}
+static int dead_count(void)
+{
+    return s_lod_dead_n;
+}
+static int dead_del(uint32_t obj)
+{
+    unsigned i = dead_slot(obj), k;
+    if (!s_lod_dead_n || obj < 2u)
+        return 0;
+    for (k = 0; k < LOD_DEAD_HASH; k++, i = (i + 1) & (LOD_DEAD_HASH - 1)) {
+        if (s_lod_dead[i] == obj) {
+            s_lod_dead[i] = 1u;
+            s_lod_dead_n--;
+            return 1;
+        }
+        if (!s_lod_dead[i])
+            return 0;
+    }
+    return 0;
+}
 
 void game_lod_dead(uint32_t obj)
 {
-    int i;
-    for (i = 0; i < s_lod_dead_n; i++)
-        if (s_lod_dead[i] == obj)
-            return;
+    if (game_lod_is_dead(obj))
+        return;
     if (fling_log_on())
         fprintf(stderr, "[DEATH] frame %u dt %.4f soldier %08X\n", (unsigned)g_game_frames, (double)MEMF(0x373268), (unsigned)obj);
     game_hk_note_death();
+    if (s_ghost)
+        cg_note_death(obj);                     /* CORPSE GHOST */
+    else
+        mon_event("KILL soldier %08X d8 %u at %.1f %.1f %.1f | bodies kept %d, fm hits %u dmgs %u", (unsigned)obj, (unsigned)MEM32(obj + 0xD8u),
+                  (double)MEMF(obj + 0x60u), (double)MEMF(obj + 0x64u), (double)MEMF(obj + 0x68u), s_nkobj, fm_hits(obj), fm_dmgs(obj));
     { extern void game_stain_death(uint32_t); game_stain_death(obj); }   /* BLOOD-STAIN */
-    if (s_lod_dead_n < LOD_DEAD_MAX) {
-        s_lod_dead[s_lod_dead_n++] = obj;
-    } else {
-        s_lod_dead[s_lod_dead_next] = obj;
-        s_lod_dead_next = (s_lod_dead_next + 1) % LOD_DEAD_MAX;
-    }
+    dead_put(obj);
 }
 
 int game_lod_dead_count(void)
@@ -3730,15 +5638,630 @@ int game_lod_dead_count(void)
     return s_lod_dead_n;
 }
 
+/* the dead set only (no kill log, stain or physics window): a killed soldier kept before his fade start ran */
+void game_lod_mark_dead_quiet(uint32_t obj)
+{
+    dead_put(obj);
+}
+
 void game_lod_undead(uint32_t obj)
 {
+    keep_forget(obj);                           /* KEEP: a destroyed soldier leaves the keep lists */
+    kc_soldier_gone(obj);                       /* the soldier destructor: no longer a kill cam target */
+    fm_gone(obj);                               /* FREEZE-MON */
+    cg_note_gone(obj);                          /* CORPSE GHOST */
+    if (dead_del(obj)) {
+        dd_clear(obj);
+        return;
+    }
+}
+
+/* SOLDIER MONITOR body: see mon_event above. Called once a frame from cg_poll. */
+/* health > 0 and not in the dead state: any team (kc_enemy_alive is for enemies only) */
+static int cg_mon_alive(uint32_t s)
+{
+    float h = MEMF(s + 0x2C60u + 0x9Cu);
+    return MEM32(s + 0x2C60u + 0x88u) != 3u && h > 0.0f && h < 100000.0f;
+}
+/* ---- FREEZE MONITOR (RECOMP_SOLDIER_MON=1; made for RECOMP_KEEP_ALIVE=1, the game's own bodies kept) ----
+ * Looks for the real cause of the frozen live soldiers. Each soldier gets a row (soldier_report.txt every 10 s): when he was made and how many
+ * bodies were kept then, his spawn id, team, health, fade word, last LOD level asked/given, animation updates (sub_000F9690) in the last 10 s,
+ * whether the renderer draws him and for how long his pose has not changed. Allocation failures of the general allocator (sub_00155010) and of
+ * the pools are counted with the caller; every pool's fill level is listed. On the first live soldier whose pose stays frozen it writes
+ * freeze_dump_N.txt (+ two .bin files: the frozen soldier and a healthy one) and takes a picture. */
+#define FM_N 256
+typedef struct {
+    uint32_t p, lod_in, lod_out;
+    ULONGLONG t_ctor;
+    int kept_at_ctor, lod_n, dumped;
+    unsigned f_cnt, f_last, f_win;                              /* animation updates counted / at the last report / in the last 10 s */
+    float frz;                                                  /* seconds the pose has been the same (renderer), -1 = not drawn */
+    unsigned hits, dmgs, rayok;                                 /* OnHit calls on him / health-meter subtractions (sub_00016BE0, negative delta) / OnHit ray tests (sub_000FA8C0) that said "hit" */
+    float last_pos[3];                                          /* where he was at the last history line */
+} FmSol;
+static FmSol s_fm[FM_N];
+static uint32_t s_fm_pools[96];
+static int s_fm_npools, s_fm_ndump;
+
+typedef struct { ULONGLONG t; uint32_t size, pool, ret[4]; int kept; } FmAl;
+static FmAl s_fa[4][64];
+static unsigned s_fa_n[4], s_fa_win[4];
+
+static FmSol *fm_find(uint32_t p)
+{
     int i;
-    for (i = 0; i < s_lod_dead_n; i++)
-        if (s_lod_dead[i] == obj) {
-            dd_clear(obj);
-            s_lod_dead[i] = s_lod_dead[--s_lod_dead_n];
+    for (i = 0; i < FM_N; i++)
+        if (s_fm[i].p == p)
+            return &s_fm[i];
+    return NULL;
+}
+static int fm_kept(uint32_t s)
+{
+    int i;
+    for (i = 0; i < s_nkobj; i++)
+        if (s_kobj[i] == s)
+            return 1;
+    return 0;
+}
+static void fm_ctor(uint32_t self)
+{
+    FmSol *e = fm_find(self);
+    int i;
+    if (s_mon <= 0)
+        return;
+    if (!e) {
+        ULONGLONG old = ~0ull;
+        for (i = 0; i < FM_N; i++)
+            if (!s_fm[i].p) { e = &s_fm[i]; break; }
+        if (!e)
+            for (i = 0; i < FM_N; i++)
+                if (s_fm[i].t_ctor < old) { old = s_fm[i].t_ctor; e = &s_fm[i]; }
+    }
+    memset(e, 0, sizeof *e);
+    e->p = self;
+    e->t_ctor = GetTickCount64();
+    e->kept_at_ctor = s_nkobj;
+    e->frz = -1.0f;
+}
+static void fm_gone(uint32_t obj)
+{
+    FmSol *e = fm_find(obj);
+    if (e) {
+        mon_event("DESTROY soldier %08X d8 %u %s%s | age %.0f s, made with %d kept, hits %u dmgs %u, bodies kept now %d", (unsigned)obj, (unsigned)MEM32(obj + 0xD8u),
+                  cg_mon_alive(obj) ? "ALIVE" : "dead", fm_kept(obj) ? " (kept body)" : "", (double)(GetTickCount64() - e->t_ctor) / 1000.0, e->kept_at_ctor, e->hits, e->dmgs,
+                  s_nkobj);
+        e->p = 0;
+    }
+}
+static unsigned fm_hits(uint32_t obj)
+{
+    FmSol *e = fm_find(obj);
+    return e ? e->hits : 0u;
+}
+static unsigned fm_dmgs(uint32_t obj)
+{
+    FmSol *e = fm_find(obj);
+    return e ? e->dmgs : 0u;
+}
+/* OnHit (sub_000FB7C0) was entered for this soldier: blood, hit sound; the game's own damage should follow */
+void game_fm_onhit(uint32_t victim)
+{
+    FmSol *e;
+    if (s_mon <= 0 || !ed_ptr(victim))
+        return;
+    e = fm_find(victim);
+    if (e)
+        e->hits++;
+}
+/* OnHit's ray test against the soldier's hit volumes (sub_000FA8C0) came back: 0 = the bullet missed him (no damage, no hit marker, blood only) */
+static unsigned snow8_tests,snow8_hits,snow8_fire,snow8_action,snow8_event,snow8_seq;
+void game_fm_ray(uint32_t victim, uint32_t res)
+{
+    if (victim && victim == s_ff_force_victim) s_ff_confirmed = !!res;
+    snow8_tests++;
+    if(res)snow8_hits++;
+    FmSol *e;
+    if (s_mon <= 0 || !ed_ptr(victim))
+        return;
+    e = fm_find(victim);
+    if (e && res)
+        e->rayok++;
+}
+/* sub_00016BE0 (meter add): a health subtraction for a soldier whose health meter (+0x2C60) this is */
+void game_fm_meter(uint32_t meter, float delta)
+{
+    FmSol *e;
+    if (s_mon <= 0 || !(delta < -0.0001f) || meter < 0x80002C60u)
+        return;
+    e = fm_find(meter - 0x2C60u);
+    if (e)
+        e->dmgs++;
+}
+/* the spawner's member-event handler (sub_000A1200): who is told what. Counters +0x40 spawned / +0x44 kills / +0x48 remaining of the spawner (iface - 8). */
+static void fm_spawner_msg(uint32_t sp)
+{
+    static unsigned n;
+    uint32_t a1 = MEM32(sp + 4), a2 = MEM32(sp + 8), brain, sol, why = 0;
+    if (s_mon <= 0 || n >= 4000 || a2 < 0x10000u || a1 < 0x10000u)
+        return;
+    n++;
+    brain = MEM32(a2 + 4);
+    sol = brain - 0x2760u;
+    if (MEM32(a2 + 8) >= 0x10000u && MEM32(a2 + 8) < 0x90000000u)
+        why = MEM32(MEM32(a2 + 8) + 0x18);
+    mon_event("SPAWNER %08X msg %05X reason %u soldier %08X (%s%s) counters spawned/kills/remaining %u/%u/%u | bodies kept %d", (unsigned)(a1 - 8u), (unsigned)MEM32(a2 + 0xC),
+              (unsigned)why, (unsigned)sol, ed_ptr(sol) && MEM32(sol) == 0x317008u ? (cg_mon_alive(sol) ? "alive" : "dead") : "?", fm_kept(sol) ? ", KEPT" : "",
+              (unsigned)MEM32(a1 - 8u + 0x40u), (unsigned)MEM32(a1 - 8u + 0x44u), (unsigned)MEM32(a1 - 8u + 0x48u), s_nkobj);
+}
+static void fm_f9690(uint32_t obj)
+{
+    FmSol *e = fm_find(obj);
+    if (e)
+        e->f_cnt++;
+}
+static void fm_lod(uint32_t owner, uint32_t in, uint32_t out)
+{
+    FmSol *e = fm_find(owner);
+    if (e) {
+        e->lod_in = in; e->lod_out = out; e->lod_n++;
+    }
+}
+static void fm_pool_reg(uint32_t pool)
+{
+    int i;
+    for (i = 0; i < s_fm_npools; i++)
+        if (s_fm_pools[i] == pool)
             return;
+    if (s_fm_npools < 96)
+        s_fm_pools[s_fm_npools++] = pool;
+}
+/* Size of the game's main heap, one contiguous block at 0x81000000 (sub_00152120 / sub_00152160 -> MmAllocateContiguousMemoryEx).
+   The game asks for 0x2A00000 (42 MB); the 64 MB window has ~5.9 MB free above it (only the 128 KB GPU instance block sits at the
+   top). A level archive with weapons of other levels (RECOMP_LEVELPATCH=1) needs more: 1_2 + 14 weapons ran out by ~1.1 MB at load.
+   RECOMP_ARENA_MB=<42..47> sets it by hand. */
+uint32_t game_arena_bytes(void)
+{
+    static uint32_t v;
+    if (!v) {
+        const char *m = getenv("RECOMP_ARENA_MB");
+        const char *lp = getenv("RECOMP_LEVELPATCH");
+        v = 0x2A00000u;
+        if (ed_all_weapons()) {
+            /* The 47 MiB layout failed a 1,122,704-byte allocation loading
+             * 1_2. The test allocator starts this block at 0x80C00000. */
+            v = 51u << 20;
+        } else if (m && *m) {
+            int mb = atoi(m);
+            if (mb >= 42 && mb <= 47)
+                v = (uint32_t)mb << 20;
+        } else if (lp && *lp == '1')
+            v = 0x2F00000u;
+        fprintf(stderr, "[ARENA] game heap %u KB\n", v >> 10);
+    }
+    return v;
+}
+/* kind 1 = the arena had no room (the game falls back to the OS heap), 2 = the OS heap failed too (NULL), 3 = a pool had no free block */
+void game_alloc_fail(uint32_t size, uint32_t sp, int kind)
+{
+    FmAl *e;
+    int j, k = 0;
+    static int lp = -1;
+    static unsigned lp_n[3];
+    static unsigned long long lp_bytes[3];
+    if (lp < 0) {                               /* cross-level weapon archives: say whether the bigger level still fits the 42 MB arena */
+        const char *v = getenv("RECOMP_LEVELPATCH");
+        lp = v && *v == '1';
+    }
+    if (lp && (kind == 1 || kind == 2)) {
+        lp_n[kind]++;
+        lp_bytes[kind] += size;
+        if (lp_n[kind] <= 20 || !(lp_n[kind] & 255))
+            fprintf(stderr, "[ARENA] %s: size %u (count %u, total %llu KB)\n", kind == 1 ? "arena full -> OS heap" : "OS heap failed, NULL",
+                    (unsigned)size, lp_n[kind], lp_bytes[kind] >> 10);
+    }
+    if (s_mon <= 0 || kind < 1 || kind > 3)
+        return;
+    e = &s_fa[kind][s_fa_n[kind] % 64];
+    s_fa_n[kind]++;
+    s_fa_win[kind]++;
+    e->t = GetTickCount64();
+    e->size = size;
+    e->pool = kind == 3 ? s_fm_poolcur : 0;
+    e->kept = s_nkobj;
+    memset(e->ret, 0, sizeof e->ret);
+    for (j = 0; j < 24 && k < 4; j++) {
+        uint32_t v = MEM32(sp + 4u * (uint32_t)j);
+        if (v >= 0x11000u && v < 0x2D8000u)
+            e->ret[k++] = v;
+    }
+    if (kind == 2 && s_fa_n[2] <= 40)
+        fprintf(stderr, "[ALLOCNULL] size %u kept %d callers %X %X %X %X\n", (unsigned)size, e->kept, (unsigned)e->ret[0], (unsigned)e->ret[1],
+                (unsigned)e->ret[2], (unsigned)e->ret[3]);
+}
+
+/* the renderer's list of bodies seen in the last 0.3 s with how long each pose has stayed the same, matched to the soldier objects */
+static float s_fm_fz[64 * 4];
+static int s_fm_nfz;
+static void fm_scan(void)
+{
+    extern int nv2a_cg_frozen(float *out, int max, double minsec);
+    int i, k;
+    s_fm_nfz = nv2a_cg_frozen(s_fm_fz, 64, -1.0);
+    for (i = 0; i < FM_N; i++) {
+        FmSol *e = &s_fm[i];
+        float bd = 0.7f;
+        e->frz = -1.0f;
+        if (!e->p || !ed_ptr(e->p) || MEM32(e->p) != 0x317008u)
+            continue;
+        for (k = 0; k < s_fm_nfz; k++) {
+            float dx = MEMF(e->p + 0x60u) - s_fm_fz[k * 4], dy = MEMF(e->p + 0x64u) - s_fm_fz[k * 4 + 1], d = sqrtf(dx * dx + dy * dy);
+            if (d < bd) { bd = d; e->frz = s_fm_fz[k * 4 + 3]; }
         }
+    }
+}
+static int fm_id_same(uint32_t a, uint32_t b)
+{
+    return MEM32(a + 0x1430u) == MEM32(b + 0x1430u) && MEM32(a + 0x1434u) == MEM32(b + 0x1434u);
+}
+static const char *fm_flags(const FmSol *e, ULONGLONG now, int alive, int kept)
+{
+    static char buf[96];
+    int i, n = 0;
+    buf[0] = 0;
+    if (alive && !kept && e->frz >= 3.0f)
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "FROZEN-ALIVE ");
+    if (alive && !kept && now - e->t_ctor > 12000 && e->f_win == 0)
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "NO-ANIM-UPDATE ");
+    if (alive && !kept && e->hits >= 3 && e->dmgs == 0)
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "HIT-NO-DAMAGE ");
+    if (alive && !kept && (MEM32(e->p + 0x1430u) | MEM32(e->p + 0x1434u)))
+        for (i = 0; i < s_nkobj; i++)
+            if (fm_id_same(e->p, s_kobj[i])) {
+                n += snprintf(buf + n, sizeof buf - (size_t)n, "ID=KEPT-BODY ");
+                break;
+            }
+    if (alive && !kept && (MEM32(e->p + 0x1430u) | MEM32(e->p + 0x1434u)))
+        for (i = 0; i < FM_N; i++)
+            if (s_fm[i].p && s_fm[i].p != e->p && ed_ptr(s_fm[i].p) && MEM32(s_fm[i].p) == 0x317008u && cg_mon_alive(s_fm[i].p) && fm_id_same(e->p, s_fm[i].p)) {
+                n += snprintf(buf + n, sizeof buf - (size_t)n, "ID-DUP ");
+                break;
+            }
+    return buf;
+}
+static void fm_write(FILE *f, ULONGLONG now)
+{
+    int i, j, order[FM_N], n = 0, kinds, nlist = 0;
+    uint32_t node;
+    fprintf(f, "FREEZE MONITOR  mode %s, bodies kept as game objects now %d (cap %d), delete commands held %d | marked ids %d\n",
+            s_ghost ? "ghost" : s_keep_mask ? "keep-alive" : "off", s_nkobj, s_keep_n, s_nkept, s_fm_nkm);
+    fprintf(f, "  pool multipliers now: animation x%u, ragdoll x%u, playback x%u (1 = the game's own)\n", (unsigned)(MEM32(0x3A7878u + 8) / 40320u),
+            (unsigned)(MEM32(0x3A6738u + 8) / 0x168u), (unsigned)(MEM32(0x3A6700u + 8) / 0xABE0u));
+    node = MEM32(0x3E8B34u);
+    for (j = 0; j < 20000 && node >= 0x10000u && node < 0x90000000u; j++, node = MEM32(node))
+        nlist++;
+    fprintf(f, "  delayed-command list: %d entries\n", nlist);
+    fprintf(f, "\nSOLDIERS (one row each; age = seconds since made; kept@made = bodies kept when he was made; frz = seconds the drawn pose has not changed, - = not drawn)\n");
+    fprintf(f, "  %-8s %6s %5s %-17s %2s %6s %-9s %-5s %-9s %7s %6s %9s  flags\n", "soldier", "age", "kept@", "id hi:lo", "d8", "health", "fade/f2594", "KEPT?", "lod in>out", "anim/10s", "frz", "hit/ray/dmg");
+    for (i = 0; i < FM_N; i++)
+        if (s_fm[i].p && ed_ptr(s_fm[i].p) && MEM32(s_fm[i].p) == 0x317008u) {
+            int q = n++;
+            while (q > 0 && s_fm[order[q - 1]].t_ctor > s_fm[i].t_ctor) { order[q] = order[q - 1]; q--; }
+            order[q] = i;
+        }
+    for (j = 0; j < n; j++) {
+        const FmSol *e = &s_fm[order[j]];
+        int alive = cg_mon_alive(e->p), kept = fm_kept(e->p);
+        char frz[16];
+        if (e->frz >= 0.0f) snprintf(frz, sizeof frz, "%.1f", (double)e->frz); else strcpy(frz, "-");
+        char hd[24];
+        snprintf(hd, sizeof hd, "%u/%u/%u", e->hits, e->rayok, e->dmgs);
+        fprintf(f, "  %08X %6.0f %5d %08X:%08X %2u %6.0f %u/%-6.2f %-5s %2d>%-2d(%d) %7u %6s %9s  %s%s\n", (unsigned)e->p, (double)(now - e->t_ctor) / 1000.0, e->kept_at_ctor,
+                (unsigned)MEM32(e->p + 0x1434u), (unsigned)MEM32(e->p + 0x1430u), (unsigned)MEM32(e->p + 0xD8u), (double)MEMF(e->p + 0x2C60u + 0x9Cu),
+                (unsigned)MEM32(e->p + 0x2588u), (double)MEMF(e->p + 0x2594u), kept ? "KEPT" : "", (int)e->lod_in, (int)e->lod_out, e->lod_n, e->f_win, frz, hd,
+                alive ? "alive " : "dead ", fm_flags(e, now, alive, kept));
+    }
+    fprintf(f, "\nPOOLS (every pool the game made: name, used / size, peak)\n");
+    for (i = 0; i < s_fm_npools; i++) {
+        uint32_t p = s_fm_pools[i], nm = MEM32(p + 4);
+        char name[40];
+        unsigned used = (unsigned)MEM32(p + 0x1C), size = (unsigned)MEM32(p + 8);
+        int k = 0;
+        if (MEM32(p) != 0x305A68u || nm < 0x10000u || nm >= 0x400000u)
+            continue;
+        for (; k < 38; k++) { name[k] = (char)MEM8(nm + (uint32_t)k); if (!name[k]) break; }
+        name[k] = 0;
+        fprintf(f, "  %08X %-34s %8u / %-8u peak %-8u %s\n", (unsigned)p, name, used, size, (unsigned)MEM32(p + 0x20), size && used * 10u >= size * 9u ? "<-- nearly full" : "");
+    }
+    fprintf(f, "\nALLOCATION FAILURES (since start; window = since the last report)\n");
+    fprintf(f, "  general allocator: arena full -> OS heap %u (%u new), OS heap failed = NULL returned %u (%u new) | pools without a free block %u (%u new)\n", s_fa_n[1], s_fa_win[1],
+            s_fa_n[2], s_fa_win[2], s_fa_n[3], s_fa_win[3]);
+    for (kinds = 1; kinds <= 3; kinds++) {
+        static const char *const kn[4] = { "", "arena full", "NULL", "pool full" };
+        unsigned total = s_fa_n[kinds], first = total > 64 ? total - 64 : 0, q;
+        unsigned lim = (kinds == 2 || kinds == 3) ? 64u : 12u;
+        if (total - first > lim)
+            first = total - lim;
+        for (q = first; q < total; q++) {
+            const FmAl *a = &s_fa[kinds][q % 64];
+            fprintf(f, "  [%-10s] t=%.1f s size %u kept %d pool %08X callers %X %X %X %X\n", kn[kinds], (double)a->t / 1000.0, (unsigned)a->size, a->kept, (unsigned)a->pool,
+                    (unsigned)a->ret[0], (unsigned)a->ret[1], (unsigned)a->ret[2], (unsigned)a->ret[3]);
+        }
+    }
+    fprintf(f, "\nIDS MARKED \"REMOVED\" by keep_mark_record (hi:lo soldier):");
+    for (i = s_fm_nkm > 24 ? s_fm_nkm - 24 : 0; i < s_fm_nkm; i++)
+        fprintf(f, " %08X:%08X(%08X)", (unsigned)s_fm_km[i][0], (unsigned)s_fm_km[i][1], (unsigned)s_fm_km[i][2]);
+    fprintf(f, "\n");
+}
+static void fm_roll_window(void)
+{
+    int i;
+    for (i = 0; i < FM_N; i++) {
+        s_fm[i].f_win = s_fm[i].f_cnt - s_fm[i].f_last;
+        s_fm[i].f_last = s_fm[i].f_cnt;
+    }
+}
+/* the first frozen live soldier: files for offline reading */
+static void fm_dump(FmSol *bad, FmSol *ok, ULONGLONG now)
+{
+    char nm[64];
+    FILE *f;
+    uint32_t bufa[0xC00], bufb[0xC00];
+    static const uint32_t ptr_at[2] = { 0x14C0u, 0x2584u };
+    int i, k, nd = 0;
+    s_fm_ndump++;
+    snprintf(nm, sizeof nm, "freeze_dump_%d.txt", s_fm_ndump);
+    f = fopen(nm, "w");
+    if (!f)
+        return;
+    fprintf(f, "FROZEN LIVE SOLDIER %08X (age %.0f s, made with %d bodies kept, anim updates last 10 s %u, pose frozen %.1f s)\n", (unsigned)bad->p,
+            (double)(now - bad->t_ctor) / 1000.0, bad->kept_at_ctor, bad->f_win, (double)bad->frz);
+    if (ok)
+        fprintf(f, "healthy comparison soldier %08X (age %.0f s, made with %d kept, anim updates %u)\n", (unsigned)ok->p, (double)(now - ok->t_ctor) / 1000.0, ok->kept_at_ctor, ok->f_win);
+    fprintf(f, "\n");
+    fm_write(f, now);
+    for (i = 0; i < 0xC00; i++) {
+        bufa[i] = MEM32(bad->p + 4u * (uint32_t)i);
+        bufb[i] = ok ? MEM32(ok->p + 4u * (uint32_t)i) : 0;
+    }
+    fprintf(f, "\nDIFFERENT DWORDS of the first 0x3000 bytes (offset, frozen, healthy), pointer-like values marked P\n");
+    for (i = 0; i < 0xC00 && nd < 1500; i++)
+        if (ok && bufa[i] != bufb[i]) {
+            nd++;
+            fprintf(f, "  +%04X  %08X%s  %08X%s\n", i * 4, (unsigned)bufa[i], ed_ptr(bufa[i]) ? " P" : "  ", (unsigned)bufb[i], ed_ptr(bufb[i]) ? " P" : "");
+        }
+    for (k = 0; k < 2; k++) {
+        uint32_t va = MEM32(bad->p + ptr_at[k]), vb = ok ? MEM32(ok->p + ptr_at[k]) : 0;
+        fprintf(f, "\nPOINTEE of +%04X: frozen %08X, healthy %08X (first 0x100 bytes; differing dwords)\n", (unsigned)ptr_at[k], (unsigned)va, (unsigned)vb);
+        if (ed_ptr(va) && ed_ptr(vb))
+            for (i = 0; i < 0x40; i++) {
+                uint32_t x = MEM32(va + 4u * (uint32_t)i), y = MEM32(vb + 4u * (uint32_t)i);
+                if (x != y)
+                    fprintf(f, "  +%02X  %08X  %08X\n", i * 4, (unsigned)x, (unsigned)y);
+            }
+    }
+    fclose(f);
+    snprintf(nm, sizeof nm, "freeze_dump_%d_frozen.bin", s_fm_ndump);
+    f = fopen(nm, "wb");
+    if (f) { fwrite(bufa, 1, sizeof bufa, f); fclose(f); }
+    if (ok) {
+        snprintf(nm, sizeof nm, "freeze_dump_%d_healthy.bin", s_fm_ndump);
+        f = fopen(nm, "wb");
+        if (f) { fwrite(bufb, 1, sizeof bufb, f); fclose(f); }
+    }
+}
+/* once a second: is a live soldier frozen? (returns 1 when a dump was written) */
+static int fm_check(ULONGLONG now)
+{
+    extern volatile LONG g_screenshot_request, g_screenshot_tag;
+    int i;
+    FmSol *bad = NULL, *ok = NULL;
+    fm_scan();
+    for (i = 0; i < FM_N; i++) {
+        FmSol *e = &s_fm[i];
+        if (!e->p || !ed_ptr(e->p) || MEM32(e->p) != 0x317008u || !cg_mon_alive(e->p) || fm_kept(e->p))
+            continue;
+        if ((e->frz >= 4.0f || (e->hits >= 3 && e->dmgs == 0)) && !e->dumped && !bad)
+            bad = e;
+        else if (e->frz >= 0.0f && e->frz < 0.5f && now - e->t_ctor > 8000 && !ok)
+            ok = e;
+    }
+    if (!bad || s_fm_ndump >= 6)
+        return 0;
+    bad->dumped = 1;
+    mon_event("FROZEN/UNKILLABLE ALIVE soldier %08X: made with %d bodies kept, anim updates %u in 10 s, pose frozen %.1f s, hits %u dmgs %u (dump %d written)", (unsigned)bad->p,
+              bad->kept_at_ctor, bad->f_win, (double)bad->frz, bad->hits, bad->dmgs, s_fm_ndump + 1);
+    fm_dump(bad, ok, now);
+    g_screenshot_tag = 900 + s_fm_ndump;
+    InterlockedExchange(&g_screenshot_request, 1);
+    return 1;
+}
+
+/* one line per live soldier every 10 s, appended to freeze_history.txt (the whole session, not only the last report) */
+static void fm_history(ULONGLONG now)
+{
+    FILE *h = fm_hist();
+    int i, na = 0;
+    if (!h)
+        return;
+    for (i = 0; i < FM_N; i++)
+        if (s_fm[i].p && ed_ptr(s_fm[i].p) && MEM32(s_fm[i].p) == 0x317008u && cg_mon_alive(s_fm[i].p) && !fm_kept(s_fm[i].p))
+            na++;
+    fprintf(h, "[%8.1f s] TICK live soldiers %d, bodies kept %d (delete cmds %d), allocation failures this window: pool-full %u, NULL %u, arena->OS %u\n", (double)now / 1000.0, na,
+            s_nkobj, s_nkept, s_fa_win[3], s_fa_win[2], s_fa_win[1]);
+    for (i = 0; i < FM_N; i++) {
+        FmSol *e = &s_fm[i];
+        float dx, dy, dz, mv;
+        if (!e->p || !ed_ptr(e->p) || MEM32(e->p) != 0x317008u || !cg_mon_alive(e->p) || fm_kept(e->p))
+            continue;
+        dx = MEMF(e->p + 0x60u) - e->last_pos[0]; dy = MEMF(e->p + 0x64u) - e->last_pos[1]; dz = MEMF(e->p + 0x68u) - e->last_pos[2];
+        mv = sqrtf(dx * dx + dy * dy + dz * dz);
+        fprintf(h, "    %08X d8 %u hp %.0f age %.0f kept@made %d pos %.1f %.1f %.1f moved %.2f m frz %.1f anim %u hits %u rayok %u dmgs %u lod %d>%d%s\n", (unsigned)e->p, (unsigned)MEM32(e->p + 0xD8u),
+                (double)MEMF(e->p + 0x2C60u + 0x9Cu), (double)(now - e->t_ctor) / 1000.0, e->kept_at_ctor, (double)MEMF(e->p + 0x60u), (double)MEMF(e->p + 0x64u),
+                (double)MEMF(e->p + 0x68u), (double)mv, (double)e->frz, e->f_win, e->hits, e->rayok, e->dmgs, (int)e->lod_in, (int)e->lod_out,
+                (e->hits >= 3 && e->dmgs == 0) ? "  <-- HIT-NO-DAMAGE" : "");
+        e->last_pos[0] = MEMF(e->p + 0x60u); e->last_pos[1] = MEMF(e->p + 0x64u); e->last_pos[2] = MEMF(e->p + 0x68u);
+    }
+    fflush(h);
+    s_fa_win[1] = s_fa_win[2] = s_fa_win[3] = 0;
+}
+/* Numpad 0: the player says "this soldier is frozen": the live soldier nearest to the camera (a drawn one first) is dumped with a healthy one, and a picture is taken */
+static void fm_hotkey(ULONGLONG now)
+{
+    extern volatile LONG g_screenshot_request, g_screenshot_tag;
+    int i;
+    FmSol *bad = NULL, *ok = NULL;
+    float bd = 1e30f;
+    if (s_fm_ndump >= 12)
+        return;
+    fm_scan();
+    for (i = 0; i < FM_N; i++) {
+        FmSol *e = &s_fm[i];
+        float dx, dy, d;
+        if (!e->p || !ed_ptr(e->p) || MEM32(e->p) != 0x317008u || !cg_mon_alive(e->p) || fm_kept(e->p))
+            continue;
+        dx = MEMF(e->p + 0x60u) - s_kc_c0[0]; dy = MEMF(e->p + 0x64u) - s_kc_c0[1];
+        d = sqrtf(dx * dx + dy * dy) + (e->frz >= 0.0f ? 0.0f : 1000.0f);        /* a soldier that is drawn counts as nearer than any that is not */
+        if (d < bd) { bd = d; bad = e; }
+    }
+    if (!bad) {
+        mon_event("HOTKEY: no live soldier known");
+        return;
+    }
+    for (i = 0; i < FM_N; i++) {
+        FmSol *e = &s_fm[i];
+        if (e != bad && e->p && ed_ptr(e->p) && MEM32(e->p) == 0x317008u && cg_mon_alive(e->p) && !fm_kept(e->p) && e->hits == 0 && now - e->t_ctor > 8000 &&
+            MEM32(e->p + 0xD8u) == MEM32(bad->p + 0xD8u) && (!ok || (e->frz >= 0.0f && e->frz < ok->frz)))
+            ok = e;
+    }
+    mon_event("HOTKEY (Numpad 0): soldier %08X d8 %u hp %.0f made with %d kept, anim %u, frz %.1f, hits %u dmgs %u (dump %d)", (unsigned)bad->p, (unsigned)MEM32(bad->p + 0xD8u),
+              (double)MEMF(bad->p + 0x2C60u + 0x9Cu), bad->kept_at_ctor, bad->f_win, (double)bad->frz, bad->hits, bad->dmgs, s_fm_ndump + 1);
+    bad->dumped = 1;
+    fm_dump(bad, ok, now);
+    g_screenshot_tag = 950 + s_fm_ndump;
+    InterlockedExchange(&g_screenshot_request, 1);
+}
+
+static void cg_mon_tick(void)
+{
+    static ULONGLONG t_rep, t_shot, t_phase, t_fm;
+    static int hk_down;
+    static int phase, shots;
+    extern int nv2a_cg_close(void);
+    extern void nv2a_cg_skip_set(int on);
+    extern int nv2a_cg_frozen(float *out, int max, double minsec);
+    extern void nv2a_cg_timing(double *, double *, double *, double *, unsigned *, unsigned *, unsigned *, unsigned *);
+    extern volatile LONG g_screenshot_request, g_screenshot_tag;
+    ULONGLONG now;
+    if (s_mon <= 0)
+        return;
+    now = GetTickCount64();
+    {
+        int k = (GetAsyncKeyState(VK_NUMPAD0) & 0x8000) != 0;
+        if (k && !hk_down) {
+            fm_hotkey(now);
+            t_rep = 0;
+        }
+        hk_down = k;
+    }
+    if (now - t_fm >= 1000u) {                                  /* FREEZE-MON: a live soldier with a pose that does not change? */
+        t_fm = now;
+        if (fm_check(now))
+            t_rep = 0;                                          /* write the report at once */
+    }
+    if (s_ghost) {                                              /* two pictures of the same place, with the ghosts and without, a few times */
+        if (phase == 0) {
+            if (shots < 6 && now - t_shot > 6000 && nv2a_cg_close() > 0) {
+                g_screenshot_tag = shots * 2 + 1;
+                InterlockedExchange(&g_screenshot_request, 1);
+                t_phase = now;
+                phase = 1;
+                mon_event("PICTURE %d requested: with the ghosts (%d close)", shots * 2 + 1, nv2a_cg_close());
+            }
+        } else if (phase == 1 && now - t_phase > 250) {
+            nv2a_cg_skip_set(1);
+            t_phase = now;
+            phase = 2;
+        } else if (phase == 2 && now - t_phase > 150) {
+            g_screenshot_tag = shots * 2 + 2;
+            InterlockedExchange(&g_screenshot_request, 1);
+            t_phase = now;
+            phase = 3;
+            mon_event("PICTURE %d requested: same place WITHOUT the ghosts", shots * 2 + 2);
+        } else if (phase == 3 && now - t_phase > 400) {
+            nv2a_cg_skip_set(0);
+            g_screenshot_tag = 0;
+            shots++;
+            t_shot = now;
+            phase = 0;
+        }
+    }
+    if (now - t_rep >= 10000u) {
+        FILE *f;
+        int i, g, t, nalive = 0, ndead = 0, nother = 0, nfz, fa = 0, fd = 0;
+        unsigned cap, com, ng, dr, tb, ps, pf, pn, rp;
+        double ra, rm, ca, cm;
+        float fz[16 * 4];
+        static const uint32_t pools[3] = { 0x3A7878u, 0x3A6738u, 0x3A6700u };
+        static const char *const pname[3] = { "animation", "ragdoll", "playback" };
+        t_rep = now;
+        fm_roll_window();
+        fm_scan();
+        f = fopen("soldier_report.txt", "w");
+        if (!f)
+            return;
+        nv2a_cg_stats(&g, &t, &cap, &com, &ng, &dr, &tb);
+        nv2a_cg_timing(&ra, &rm, &ca, &cm, &ps, &pf, &pn, &rp);
+        fprintf(f, "SOLDIER REPORT  uptime %.0f s  mode: %s\n\n", (double)now / 1000.0, s_ghost ? "ghost" : s_keep_mask ? "keep-alive (old)" : "off (vanilla)");
+        for (i = 0; i < s_kc_nsol; i++) {
+            uint32_t s = s_kc_sol[i];
+            if (s < 0x10000u || s >= 0x90000000u || MEM32(s) != 0x317008u) { nother++; continue; }
+            if (cg_mon_alive(s)) nalive++; else ndead++;
+        }
+        fprintf(f, "CENSUS  soldier objects known %d: alive %d, dead (not yet deleted) %d, other %d | dead set %d\n", s_kc_nsol, nalive, ndead, nother, s_lod_dead_n);
+        fprintf(f, "POOLS   ");
+        for (i = 0; i < 3; i++)
+            fprintf(f, "%s used %u / %u (peak %u)   ", pname[i], (unsigned)MEM32(pools[i] + 0x1C), (unsigned)MEM32(pools[i] + 8), (unsigned)MEM32(pools[i] + 0x20));
+        fprintf(f, "\n");
+        fprintf(f, "GHOSTS  alive copies %d, soldiers followed %d | snapshots taken %u, ghosts made %u, deleted without a snapshot %u, drawn %u times, texture-bad %u\n",
+                g, t, cap, com, ng, dr, tb);
+        fprintf(f, "COST    ghost draw %.3f ms average, %.3f ms worst (last 10 s) over %u frames | snapshot copy %.3f ms average, %.3f ms worst\n", ra, rm, rp, ca, cm);
+        fprintf(f, "TRIGGER ghosts drawn after a body %u times, by the fallback %u times, frames with ghosts but NO draw %u\n", ps, pf, pn);
+        nfz = nv2a_cg_frozen(fz, 16, 2.0);
+        fprintf(f, "\nFROZEN POSES (a body drawn with exactly the same pose for >= 2 s): %d\n", nfz);
+        for (i = 0; i < nfz; i++) {
+            int k, hit = -1;
+            float bd = 0.7f;
+            for (k = 0; k < s_kc_nsol; k++) {
+                uint32_t s = s_kc_sol[k];
+                float p[3], dx, dy;
+                if (s < 0x10000u || s >= 0x90000000u || MEM32(s) != 0x317008u || !kc_pos(s, p))
+                    continue;
+                dx = p[0] - fz[i * 4]; dy = p[1] - fz[i * 4 + 1];
+                if (sqrtf(dx * dx + dy * dy) < bd) { bd = sqrtf(dx * dx + dy * dy); hit = k; }
+            }
+            if (hit >= 0) {
+                uint32_t s = s_kc_sol[hit];
+                int alive = cg_mon_alive(s), dead = game_lod_is_dead(s);
+                if (alive) fa++; else fd++;
+                fprintf(f, "  at %.1f %.1f %.1f for %.1f s: soldier %08X %s%s, state(+D8) %u, health %.0f\n", (double)fz[i * 4], (double)fz[i * 4 + 1], (double)fz[i * 4 + 2],
+                        (double)fz[i * 4 + 3], (unsigned)s, alive ? "ALIVE  <-- a frozen live soldier" : "dead (resting body, normal)", dead ? " [in dead set]" : "",
+                        (unsigned)MEM32(s + 0xD8u), (double)MEMF(s + 0x2C60u + 0x9Cu));
+            } else
+                fprintf(f, "  at %.1f %.1f %.1f for %.1f s: no soldier object there (a prop, a weapon, or a soldier the monitor has not seen created)\n",
+                        (double)fz[i * 4], (double)fz[i * 4 + 1], (double)fz[i * 4 + 2], (double)fz[i * 4 + 3]);
+        }
+        fprintf(f, "  => frozen LIVE soldiers: %d   resting dead bodies: %d\n", fa, fd);
+        fprintf(f, "\n");
+        fm_write(f, now);
+        fprintf(f, "\nEVENTS (newest last)\n");
+        {
+            int n = s_nmon < MON_LINES ? s_nmon : MON_LINES, first = s_nmon - n;
+            for (i = 0; i < n; i++)
+                fprintf(f, "  %s\n", s_monlog[(first + i) % MON_LINES]);
+        }
+        fclose(f);
+        fm_history(now);
+    }
 }
 
 /* Model detail (Recomp settings row "Model detail", launcher lod=0..2, env RECOMP_LOD): 0 = the game's own distances (the
@@ -3751,10 +6274,11 @@ int game_dead_dt_gate(uint32_t obj, float *dt)
     static int logged;
     int i, slot = -1, dead = 0;
     float acc;
+    if (s_mon > 0)
+        fm_f9690(obj);                          /* FREEZE-MON: one more animation update of this soldier */
     if (!fling_log_on() && !dead_dt_on())
         return 0;
-    for (i = 0; i < s_lod_dead_n; i++)
-        if (s_lod_dead[i] == obj) { dead = 1; break; }
+    dead = game_lod_is_dead(obj);
     if (!dead)
         return 0;
     for (i = 0; i < DD_MAX; i++) {
@@ -3798,8 +6322,8 @@ void game_hkvel_log(uint32_t self, uint32_t lin, uint32_t ang, uint32_t ret)
             (double)MEMF(ang + 4), (double)MEMF(ang + 8), (unsigned)ret);
 }
 
-static const float k_lod_scale[3] = { 1.0f, 0.75f, 0.5f };
-static const char *const k_lod_name[3] = { "Game", "Higher", "Highest" };
+static const float k_lod_scale[5] = { 1.0f, 0.75f, 0.5f, 0.25f, 0.06f };
+static const char *const k_lod_name[5] = { "Game", "Higher", "Highest", "Maximum", "Unlimited" };
 static int s_lod_idx = -1;
 
 static void lod_idx_init(void)
@@ -3807,7 +6331,7 @@ static void lod_idx_init(void)
     if (s_lod_idx < 0) {
         const char *e = getenv("RECOMP_LOD");
         s_lod_idx = e && *e ? atoi(e) : 0;
-        if (s_lod_idx < 0 || s_lod_idx > 2)
+        if (s_lod_idx < 0 || s_lod_idx > 4)
             s_lod_idx = 0;
     }
 }
@@ -3820,13 +6344,13 @@ int game_lod_get(void)
 
 const char *game_lod_name(int idx)
 {
-    return k_lod_name[idx < 0 ? 0 : idx > 2 ? 2 : idx];
+    return k_lod_name[idx < 0 ? 0 : idx > 4 ? 4 : idx];
 }
 
 void game_lod_set(int idx)
 {
     lod_idx_init();
-    s_lod_idx = idx < 0 ? 0 : idx > 2 ? 2 : idx;
+    s_lod_idx = idx < 0 ? 0 : idx > 4 ? 4 : idx;
     fprintf(stderr, "[LOD] model detail now %s (bucket scale x%g)\n", k_lod_name[s_lod_idx], (double)k_lod_scale[s_lod_idx]);
 }
 
@@ -3853,6 +6377,24 @@ static int lod_table_text(char *out, size_t n)
     return 1;
 }
 
+/* The LOD distance of a request that follows the view angle (flag +0x39 of the manager's request and +0x1E of the
+ * object) is multiplied by s = view angle * K, which is 1 at the game's 70 degrees. A wide view (our 90) made every
+ * model drop to a coarser level 1.29 times sooner, like the draw distance did. With Model detail above Game, s is held
+ * at 1 at most (zooming in, s < 1, still keeps detail farther). Game = untouched. */
+float game_lod_fovscale(float s)
+{
+    lod_idx_init();
+    if (s_lod_idx > 0 && !(s < 1.0f))               /* also catches NaN */
+        return 1.0f;
+    return s;
+}
+
+int game_lod_idx_now(void)
+{
+    lod_idx_init();
+    return s_lod_idx;
+}
+
 float game_lod_scale(uint32_t req)
 {
     static float dead_env = -1.0f;
@@ -3862,6 +6404,7 @@ float game_lod_scale(uint32_t req)
     int i;
     lod_idx_init();
     all = k_lod_scale[s_lod_idx];
+    { extern int game_rtest_get(void); if (game_rtest_get() == 7) return 0.0f; }   /* DIAGNOSTIC Render test 7: every model at the finest level */
     if (dead_env < 0.0f) {
         const char *d = getenv("RECOMP_LOD_DEAD_SCALE");
         dead_env = d && *d ? (float)atof(d) : 0.0f;
@@ -3875,10 +6418,8 @@ float game_lod_scale(uint32_t req)
     }
     dead = dead_env > 0.0f ? dead_env : 1.0f;      /* (only an explicit RECOMP_LOD_DEAD_SCALE: the bucket scale jumps straight to the flat billboard level) */
     if (dead != 1.0f && req > 0x10000u && req < 0xFD000000u && s_lod_dead_n) {
-        uint32_t owner = MEM32(req + 0x20);
-        for (i = 0; i < s_lod_dead_n; i++)
-            if (s_lod_dead[i] == owner)
-                return dead;
+        if (game_lod_is_dead(MEM32(req + 0x20)))
+            return dead;
     }
     return all;
 }
@@ -3892,7 +6433,7 @@ static void lod_dead_level_init(void)
 {
     if (s_dead_level == -2) {
         const char *e = getenv("RECOMP_LOD_DEAD_LEVEL");
-        s_dead_level = e && *e ? atoi(e) : 1;
+        s_dead_level = e && *e ? atoi(e) : 0;      /* 0 = full detail since 2026-12-15 (his order; if the spikes come back they are hidden another way) */
     }
 }
 
@@ -4009,8 +6550,10 @@ static FILE *shot_out(void)
     return shot_fp;
 }
 
+static unsigned traceFire,traceTests,traceHits,traceReload,traceBlocked;
 void game_shot_fire(uint32_t m, uint32_t owner)
 {
+    traceFire++;
     int k;
     FILE *f;
     if (!shot_probe_on() || shot_lines++ >= 30000)
@@ -4027,6 +6570,7 @@ void game_shot_fire(uint32_t m, uint32_t owner)
  * shows as a chain of lines with the same obj where the next "from" equals the previous "to". */
 void game_shot_hit(uint32_t obj, uint32_t victim)
 {
+    traceTests++;
     FILE *f;
     if (!shot_probe_on() || shot_lines++ >= 30000)
         return;
@@ -4040,6 +6584,7 @@ void game_shot_hit(uint32_t obj, uint32_t victim)
 
 void game_shot_result(uint32_t r)
 {
+    if(r)traceHits++;
     FILE *f;
     if (!shot_probe_on() || shot_lines++ >= 30000)
         return;
@@ -4084,11 +6629,73 @@ static int fire_cap_skip(uint32_t self, uint32_t ev, uint32_t pc)
     return 0;
 }
 
+/* PHANTOM SHOT: the bullet is an event inside the Fire animation (type C804 -> weapon event 49), and the shot cooldown only starts
+ * with the bullet. The held trigger asks for a shot every frame, so an automatic weapon (def flag 87B71023) restarted its animation
+ * every frame until that event had passed. MP40 / Thompson / PPSH carry it on animation frame 0 and always got through; the Stg and
+ * the multiplayer MP28 / Sten / Bar carry it on frame 1 (33 ms), which a game above 30 fps never reached: the gun played Fire, no bullet
+ * and no ammo used (his log 2026-12-22: 33 restarts in 457 ms). Now a restart waits until the running animation has fired its bullet.
+ * After 400 ms without one the restart is let through, so nothing can lock the trigger. Hooks in recomp_0020.c: sub_000A4190 (refire),
+ * sub_000A3F40 and sub_000A42E0 (Fire / AimFire started); the bullet event comes from game_wevent. RECOMP_PHANTOM_FIX=0 = off. */
+static struct { uint32_t sol; double t0; unsigned held; } s_fw[4];
+void game_fire_begin(uint32_t sol)
+{
+    static unsigned next;
+    int i;
+    for (i = 0; i < 4 && s_fw[i].sol != sol; i++)
+        ;
+    if (i == 4)
+        i = (int)(next++ & 3u);
+    s_fw[i].sol = sol;
+    s_fw[i].t0 = rl_ms();
+    s_fw[i].held = 0;
+}
+static void fire_bullet_event(uint32_t sol)
+{
+    static unsigned n;
+    int i;
+    for (i = 0; i < 4; i++)
+        if (s_fw[i].sol == sol) {
+            if (s_fw[i].held && n++ < 40)
+                fprintf(stderr, "[PHANTOM] shot saved: %u restarts held back, bullet %.1f ms after the start\n", s_fw[i].held, rl_ms() - s_fw[i].t0);
+            s_fw[i].sol = 0;
+        }
+}
+int game_refire_block(uint32_t sol)     /* 1 = the running Fire animation still owes its bullet, do not restart it */
+{
+    static int on = -1;
+    static unsigned n;
+    int i;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PHANTOM_FIX");
+        on = !(e && *e == '0');
+    }
+    if (!on || !sol)
+        return 0;
+    for (i = 0; i < 4; i++)
+        if (s_fw[i].sol == sol) {
+            if (rl_ms() - s_fw[i].t0 < 400.0) {
+                s_fw[i].held++;
+                return 1;
+            }
+            if (n++ < 20)
+                fprintf(stderr, "[PHANTOM] no bullet within 400 ms (%u restarts held back), restart let through\n", s_fw[i].held);
+        }
+    return 0;
+}
+
 int game_wevent(uint32_t self, uint32_t ev, uint32_t sp)
 {
     extern uint32_t game_pc_get(void);
     uint32_t pc = game_pc_get();
     int near_pc, skip = fire_cap_skip(self, ev, pc);
+    if (ev == 49)
+        fire_bullet_event(self);
+    if(pc>=0x80000000u && self==MEM32(pc+0x1CC) && ev!=65 && ev!=4){
+        snow8_event=ev; snow8_seq++;
+        if(ev==49)snow8_fire++;
+        if(ev==5)snow8_action++;
+        { extern void game_tp_wevent(uint32_t); game_tp_wevent(ev); }
+    }
     if (ev == 49 && pc >= 0x80000000u && self == MEM32(pc + 0x1CC)) {   /* FIRE-CALLERS: who delivers the player's shot event */
         static unsigned nfc;
         if (nfc < 25) {
@@ -4204,6 +6811,41 @@ void game_reload_poll(uint32_t pc)
 static uint32_t game_pc_val;
 uint32_t game_pc_get(void) { return game_pc_val; }
 
+/* FIRST-PERSON BODY: the roots (+0x60) of the living squad mates (team 6, American like the player) within 40 m, nearest first. The renderer copies
+ * the body from one of them (a German would be the wrong uniform). Returns how many were written. */
+int game_fp_friends(float (*out)[3], int max)
+{
+    float pp[3], best_d[8];
+    int n = 0, i;
+    uint32_t pl = game_pc_val;
+    if (max > 8) max = 8;
+    if (!ed_ptr(pl))
+        return 0;
+    pp[0] = ed_f(pl + 0x90u); pp[1] = ed_f(pl + 0x94u); pp[2] = ed_f(pl + 0x98u);
+    for (i = 0; i < s_kc_nsol; i++) {
+        uint32_t s = s_kc_sol[i];
+        float p[3], dx, dy, d;
+        int k, at;
+        if (!ed_ptr(s) || MEM32(s) != 0x317008u || MEM32(s + 0xD8u) != 6u || !cg_mon_alive(s) || !kc_pos(s, p))
+            continue;
+        dx = p[0] - pp[0]; dy = p[1] - pp[1];
+        d = dx * dx + dy * dy;
+        if (d > 1600.0f)
+            continue;
+        for (at = 0; at < n && best_d[at] <= d; at++) {}
+        if (at >= max)
+            continue;
+        for (k = (n < max ? n : max - 1); k > at; k--) {
+            best_d[k] = best_d[k - 1];
+            out[k][0] = out[k - 1][0]; out[k][1] = out[k - 1][1]; out[k][2] = out[k - 1][2];
+        }
+        best_d[at] = d;
+        out[at][0] = p[0]; out[at][1] = p[1]; out[at][2] = p[2];
+        if (n < max) n++;
+    }
+    return n;
+}
+
 /* AUTO-SWITCH (Recomp Settings "Auto switch weapon"): when the player's magazine runs dry the port presses Change weapon
  * (B) by itself, so the other gun comes up instead of the long reload. Read from the game: the held weapon object is
  * MEM32(MEM32(pc + 0x1CC) + 0x1128); its ammo word at +0x1CC is clip (high 16 bits) | reserve (low 16 bits), and the clip
@@ -4215,6 +6857,7 @@ uint32_t game_pc_get(void) { return game_pc_val; }
 extern volatile double g_mkb_inject_weapon_until_ms;
 static int s_autosw = -1;
 static double s_ab_last_bullet_ms;
+static volatile unsigned s_player_shots;      /* counts the player's own gun bullets (SNIPER RECOIL in game_sfx.c reads it) */
 int game_autoswitch_get(void)
 {
     if (s_autosw < 0) {
@@ -4225,6 +6868,56 @@ int game_autoswitch_get(void)
 }
 /* 0 = off, 1 = when the magazine runs empty, 2 = only when the weapon is out of ammo altogether (clip and reserve) */
 void game_autoswitch_set(int mode) { game_autoswitch_get(); s_autosw = mode == 2 ? 2 : mode == 1 ? 1 : 0; }
+
+/* MANUAL RELOAD (Recomp Settings "Manual reload", ini manual_reload, env RECOMP_MANUAL_RELOAD): with an empty magazine the game
+ * does not start the reload by itself, it waits for the Reload button. The auto reload is an Action event (5) that the gun's Idle
+ * and AimIdle state-enter functions (sub_000A32B0 / sub_000A38F0, recomp_0020.c, marked MANUAL-RELOAD) build when the clip is 0 and the
+ * reserve is not; they ask game_manreload_block() first. A real Action press (g_recomp_a_press) opens a short window in which the
+ * event is let through, so pressing Reload at the moment the gun settles still works. Only the player's soldier is held back. While
+ * it is on, Auto switch weapon mode 1 (magazine empty) acts as mode 2 (clip and reserve empty): an empty magazine is for the
+ * player to reload, the switch comes when the weapon has nothing left. */
+static int s_manrel = -1;
+static double s_mr_last_a_ms = -1e9;
+static uint32_t s_mr_player_sol;
+int game_manreload_get(void)
+{
+    if (s_manrel < 0) {
+        const char *e = getenv("RECOMP_MANUAL_RELOAD");
+        s_manrel = e && *e && atoi(e) != 0 ? 1 : 0;
+    }
+    return s_manrel;
+}
+void game_manreload_set(int on) { game_manreload_get(); s_manrel = on ? 1 : 0; }
+
+static void manrel_poll(uint32_t pc)
+{
+    static unsigned seen_a;
+    uint32_t sol;
+    if (pc < 0x80000000u)
+        return;
+    sol = MEM32(pc + 0x1CC);
+    s_mr_player_sol = sol >= 0x80000000u ? sol : 0;
+    if (g_recomp_a_press != seen_a) {
+        seen_a = g_recomp_a_press;
+        s_mr_last_a_ms = rl_ms();
+    }
+}
+
+/* 1 = skip the automatic reload event for this soldier (called from the gun state-enter functions) */
+extern unsigned game_held_weapon_mag(void);
+int game_manreload_block(uint32_t soldier)
+{
+    static unsigned n;
+    if(soldier && soldier==s_mr_player_sol)traceReload++;
+    if (!game_manreload_get() || !soldier || soldier != s_mr_player_sol)
+        return 0;
+    if (rl_ms() - s_mr_last_a_ms < 400.0)
+        return 0;
+    traceBlocked++;
+    if (n++ < 8)
+        fprintf(stderr, "[MANRELOAD] auto reload held back (soldier %08X)\n", soldier);
+    return 1;
+}
 
 static void autoswitch_poll(uint32_t pc)
 {
@@ -4276,7 +6969,7 @@ static void autoswitch_poll(uint32_t pc)
      * it already jumped back up within the same moment; either way within 400 ms of the player's own gun bullet */
     /* mode 2 (out of ammo altogether): only a clip that is empty with nothing left in the reserve counts; a clip that
      * refills at once (the Karabiner's) has rounds left, so it never starts a switch */
-    if (game_autoswitch_get() == 2) {
+    if (game_autoswitch_get() == 2 || game_manreload_get()) {
         if (prev_clip > 0 && clip == 0 && (ammo & 0xFFFFu) == 0 && now - s_ab_last_bullet_ms < 400.0) {
             pending = 1;
             tries = 0;
@@ -4295,6 +6988,356 @@ static void autoswitch_poll(uint32_t pc)
         fprintf(stderr, "[AUTOSWITCH] clip empty on weapon %08X (clip %u, reserve %u): switching\n", w, clip, ammo & 0xFFFFu);
     }
     prev_clip = clip;
+}
+
+/* RELOAD WHILE AIMING (Recomp Settings "Reload while aiming", ini aim_reload, env RECOMP_AIM_RELOAD): the game does not reload
+ * while the soldier is in the aim state, and the aim has to stay up, so the port does the reload itself: Action pressed with Aim
+ * held and the magazine not full starts a 1.5 s reload (the Karabiner's measured reload time; the trigger reads released
+ * meanwhile), at its end the rounds move from the reserve to the clip in the weapon's ammo word (+0x1CC: clip high 16 bits,
+ * reserve low 16 bits; magazine size = +0x114 low 16 bits). A weapon change cancels it. No reload animation or sound. */
+extern volatile int g_mkb_aimreload_on, g_mkb_aimreload_block;
+extern volatile unsigned g_mkb_aimreload_press;
+static double t_end;                    /* QPC ms the running aim reload ends; 0 = none */
+#define AIMRELOAD_MS 1500.0
+/* How far the aim reload is, 0..1; -1 when none runs (game_sfx.c moves the view with it). */
+float game_aimreload_progress(void)
+{
+    double now = rl_ms();
+    if (t_end <= 0.0 || now >= t_end)
+        return -1.0f;
+    return (float)(1.0 - (t_end - now) / AIMRELOAD_MS);
+}
+unsigned game_held_weapon_mag(void);   /* recomp_manual.c: magazine size from the weapon definition */
+static unsigned reloadStarts,inputResets,reloadRepairs;
+extern volatile DWORD g_stg_release_until;
+extern volatile int g_stg_input;
+extern volatile unsigned g_stg_masked;
+extern unsigned snow_surface_redirects;
+/* Observe the active first-person state instead of the world soldier update.
+ * No simulated attack or damage event. A stuck held input gets a release
+ * interval only while the physical button is still held. */
+static void animation_recovery(uint32_t sol,uint32_t w,uint32_t ammo,double now){
+    extern const char *snow6_item_label(void);
+    extern volatile int g_mkb_fmode;
+    static double releaseStart;
+    static unsigned beforeMask,prevFire,stallFrame;
+    static int firedDuringHold;
+    static uint32_t prevW,prevSol,original,prevKind,prevClip;
+    static unsigned prevAction,prevAuto,prevShots;
+    static double since,stall,last;
+    static int pending,requested,retries;
+    unsigned flags=MEM8(sol+0x115b)|((unsigned)MEM8(sol+0x115c)<<8);
+    uint32_t kind=MEM32(sol+0x1120);
+    int changed=prevW!=w || prevSol!=sol || prevKind!=kind || now-last>250 || recomp_menu_up();
+    int imported=ed_all_weapons() && ed_native &&
+                 (kind==0x7468B3BEu || kind==0xD0CE0389u) && !ed_native_weapon(kind);
+    int shot=prevShots!=s_player_shots || (imported && !changed && (ammo>>16)<prevClip);
+    /* An animation event can arrive even when the fire gate rejected it.
+     * On the two imported guns require a shot or ammunition change. */
+    int progress=shot || (!imported && prevFire!=snow8_fire);
+    prevKind=kind;prevClip=ammo>>16;
+    if(changed || g_stg_input<=40 || t_end>0 || g_mkb_fmode)firedDuringHold=0;
+    else if(progress)firedDuringHold=1;
+    if(changed || progress || g_stg_input<=40 || t_end>0 || g_mkb_fmode){
+        retries=0;stall=releaseStart=0;g_stg_release_until=0;
+    }
+    prevFire=snow8_fire;
+    if(changed || shot){pending=requested=0;}
+    if(!changed && (prevAction!=snow8_action || prevAuto!=traceReload))requested=1;
+    prevAction=snow8_action;prevAuto=traceReload;prevShots=s_player_shots;
+    prevSol=sol;prevW=w;last=now;
+    if(changed || t_end>0 || game_split_mode())return;
+    const char *label=snow6_item_label();
+    if(!imported && !_stricmp(label,"Gewehr")){
+        if(requested && flags==256 && !pending && (ammo>>16)<10 && (ammo&65535)){
+            original=ammo;since=now;pending=1;requested=0;reloadStarts++;
+        }
+        if(pending && (ammo!=original || flags!=256))pending=0;
+        if(pending && now-since>=3030){
+            /* Both recorded runs returned to Idle at 3060-3100 ms, sometimes
+             * missing event 53. Only complete the unchanged transfer once. */
+            unsigned clip=ammo>>16,res=ammo&65535,move=10-clip;
+            if(move>res)move=res;
+            if(move && now-since<3250){
+                MEM32(w+0x1cc)=((clip+move)<<16)|(res-move);
+                reloadRepairs++;
+            }
+            pending=0;
+        }
+        if(flags==257)requested=0;
+    }else if((imported || !_stricmp(label,"Stg")) && g_stg_input>40 && !g_mkb_fmode &&
+             (ammo>>16)>0 && !shot && (flags==0 || flags==257)){
+        /* Wait for idle acknowledgement instead of assuming 85 ms was enough.
+         * Only mask input, never assert it. Hard timeout even if polling stops. */
+        if(releaseStart){
+            if((flags==257 && g_stg_masked!=beforeMask && now-releaseStart>=55) ||
+               now-releaseStart>=300){
+                g_stg_release_until=0;releaseStart=stall=0;
+            }
+        }else if(!stall){
+            if(flags==0 || imported){stall=now;stallFrame=g_game_frames;}
+        /* Snow12 first events took 46-78 ms. Give subsequent events more
+         * time and require multiple simulation frames even on a slow host. */
+        }else if(now-stall>=(firedDuringHold || retries ? 175 : 100) &&
+                 (unsigned)g_game_frames-stallFrame>=5 && retries<3){
+            beforeMask=g_stg_masked;releaseStart=now;
+            g_stg_release_until=GetTickCount()+300;
+            if (imported && s_ed_dbg)
+                fprintf(stderr, "[FIRE-RECOVERY] %08X clip %u flags %u retry %d\n", kind, ammo>>16, flags, retries+1);
+            retries++;inputResets++;
+        }
+    }else{
+        stall=releaseStart=0;g_stg_release_until=0;
+    }
+}
+static void snow8_trace(uint32_t w,uint32_t ammo,uint32_t sol){
+    extern const char *snow6_item_label(void);
+    extern volatile int g_mkb_fmode,g_mkb_aim_held;
+    static FILE *log;
+    static unsigned lastW,lastAmmo,lastPress,lastShots,lastReload,lines;
+    static unsigned lastSeq,lastUpdated,lastState;
+    unsigned state=MEM8(sol+0x115b)|((unsigned)MEM8(sol+0x115c)<<8);
+    static DWORD stamp,flush;
+    static int lastRT;
+    DWORD t=GetTickCount();
+    unsigned press=g_recomp_a_press;
+    int rt=g_recomp_rt_last>40;
+    static int enabled=-1;
+    if(enabled<0)enabled=getenv("MOH_SNOW_TRACE")!=NULL;
+    if(!enabled)return;
+    if(lines>=65000 || (t-stamp<200 && lastW==w && lastAmmo==ammo && lastPress==press &&
+        lastShots==s_player_shots && lastRT==rt && lastReload==traceReload &&
+        lastSeq==snow8_seq && lastState==state && lastUpdated==snow8_updated))return;
+    if(!log){
+        char path[MAX_PATH];
+        if(!GetModuleFileNameA(NULL,path,sizeof path))return;
+        char *tail=strrchr(path,'\\');
+        if(!tail || sizeof path-(tail-path)<40)return;
+        SYSTEMTIME st;GetLocalTime(&st);
+        snprintf(tail+1,sizeof path-(tail+1-path),"Snow13_%02d%02d%02d_%02d%02d%02d.csv",st.wYear%100,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond);
+        log=fopen(path,"w");
+        if(!log){lines=65000;return;}
+        fputs("ms,frame,item,changed,clip,reserve,trigger,action_count,aim,mode,manual,aim_reload,auto_requests,blocked,player_shots,player_fire_events,scene_tests,scene_hits,action_events,event_seq,last_event,state_flags,created,first_update,reload_starts,input_resets,recoveries,input_before_mask,masked_reads,surface_redirects\n",log);
+    }
+    fprintf(log,"%lu,%u,%s,%d,%u,%u,%d,%u,%d,%d,%d,%.3f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%u\n",
+        (unsigned long)t,(unsigned)g_game_frames,snow6_item_label(),w!=lastW,ammo>>16,ammo&65535,
+        rt,press,g_mkb_aim_held,g_mkb_fmode,game_manreload_get(),game_aimreload_progress(),
+        traceReload,traceBlocked,s_player_shots,snow8_fire,snow8_tests,snow8_hits,
+        snow8_action,snow8_seq,snow8_event,state,snow8_created,snow8_updated,reloadStarts,inputResets,reloadRepairs,
+        g_stg_input,g_stg_masked,snow_surface_redirects);
+    lastSeq=snow8_seq;lastUpdated=snow8_updated;lastState=state;
+    if(t-flush>750){fflush(log);flush=t;}
+    lines++;stamp=t; lastW=w;lastAmmo=ammo;lastPress=press;lastShots=s_player_shots;lastRT=rt;lastReload=traceReload;
+}
+static void aimreload_poll(uint32_t pc)
+{
+    extern volatile int g_mkb_aim_held;
+    extern volatile double g_mkb_gate_until_ms;
+    static unsigned aseen;
+    static int init;
+    static uint32_t pw;
+    uint32_t sol, w, ammo, mag;
+    unsigned clip, res, take;
+    double now;
+
+    if (pc < 0x80000000u || game_split_mode())
+        return;
+    sol = MEM32(pc + 0x1CC);
+    if (sol < 0x80000000u)
+        return;
+    w = MEM32(sol + 0x1128);
+    if (w < 0x80000000u)
+        return;
+    now = rl_ms();
+    {   /* Confirm an actual transfer, including ordinary non-aimed reloads. */
+        extern volatile LONG winter_reload;
+        static uint32_t lastW,lastAmmo;
+        uint32_t a=MEM32(w+0x1cc);
+        animation_recovery(sol,w,a,now);
+        a=MEM32(w+0x1cc);
+        snow8_trace(w,a,sol);
+        if(w==lastW && (a>>16)>(lastAmmo>>16) && (a&65535)<(lastAmmo&65535))
+            InterlockedIncrement(&winter_reload);
+        lastW=w;lastAmmo=a;
+    }
+    if (!init) {
+        init = 1;
+        aseen = g_mkb_aimreload_press;
+    }
+    {   /* can a reload start? then mkb_input keeps Action from the game while Aim is held (the game would drop the aim) */
+        uint32_t am = MEM32(w + 0x1CC), mg = game_held_weapon_mag();
+        g_mkb_aimreload_block = t_end > 0.0 || ((am >> 16) < mg && (am & 0xFFFFu) > 0 && mg < 1000u && game_held_weapon_grenade() != 1);
+        if (g_mkb_aim_held) {   /* diagnostic: what the poll sees while Aim is held (changes only) */
+            static uint32_t lw, la; static unsigned lm, ln;
+            if ((w != lw || am != la || mg != lm) && ln < 40) {
+                lw = w; la = am; lm = mg; ln++;
+                fprintf(stderr, "[AIMRELOAD] aim held: weapon %08X ammo %08X (clip %u reserve %u) mag %u grenade %d block %d\n", w, am,
+                        am >> 16, am & 0xFFFFu, mg, game_held_weapon_grenade(), g_mkb_aimreload_block);
+            }
+        }
+    }
+    if (t_end > 0.0) {
+        if (w != pw) {
+            t_end = 0.0;
+            fprintf(stderr, "[AIMRELOAD] cancelled: weapon changed\n");
+        } else if (now >= t_end) {
+            ammo = MEM32(w + 0x1CC);
+            clip = ammo >> 16;
+            res = ammo & 0xFFFFu;
+            mag = game_held_weapon_mag();
+            take = clip < mag ? mag - clip : 0;
+            if (take > res)
+                take = res;
+            MEM32(w + 0x1CC) = ((clip + take) << 16) | (res - take);
+            t_end = 0.0;
+            fprintf(stderr, "[AIMRELOAD] done: clip %u -> %u, reserve %u -> %u\n", clip, clip + take, res, res - take);
+        } else if (g_mkb_gate_until_ms < t_end) {
+            g_mkb_gate_until_ms = t_end;        /* no shots while the reload runs */
+        }
+        aseen = g_mkb_aimreload_press;
+        return;
+    }
+    if (g_mkb_aimreload_press != aseen) {
+        aseen = g_mkb_aimreload_press;
+        if (g_mkb_aimreload_on && g_mkb_aim_held && game_held_weapon_grenade() != 1) {
+            ammo = MEM32(w + 0x1CC);
+            clip = ammo >> 16;
+            res = ammo & 0xFFFFu;
+            mag = game_held_weapon_mag();
+            if (mag > 0 && mag < 1000u && clip < mag && res > 0) {
+                pw = w;
+                t_end = now + AIMRELOAD_MS;
+                { extern void game_tp_aimreload(int); game_tp_aimreload(1); }
+                fprintf(stderr, "[AIMRELOAD] start: clip %u/%u reserve %u\n", clip, mag, res);
+            }
+        }
+    }
+}
+
+/* MMG BELT LIMIT (2026-12-11 request): every mounted MG42 of a level has its own belt of MMG_BELT rounds, counted on the player's shots
+ * only (bullet row id B179C6C4, owner = the player object; AI gunners and vehicle guns never match). A spent gun stays empty for good,
+ * even after he leaves it and comes back; the other guns of the level keep their own belts. The game's mounted gun has no ammo (it runs
+ * on a heat meter), so the count is ours: a gun is told apart by where the player stands (he is rooted at it), the trigger is held
+ * released while he is on a spent gun (the same gate the aim reload uses) and a toast says so. RECOMP_MMG_BELT=0 turns it off,
+ * =<n> sets the belt. Logs: [MMGBELT]. Found with MMG-PROBE: the mounted gun is its own held weapon object (not the player's gun). */
+#define MMG_MAX 24
+static struct { float pos[3]; unsigned shots; int dead; int belt; } s_mmg[MMG_MAX];
+static int s_mmg_n;
+static uint32_t s_mmg_pc, s_mmg_objs[8];
+static int s_mmg_nobj;
+static unsigned s_mmg_last_ms;
+static int mmg_belt(void)
+{
+    static int belt = -1;
+    if (belt < 0) {
+        const char *e = getenv("RECOMP_MMG_BELT");
+        belt = e && *e ? atoi(e) : 80;
+        if (belt < 0)
+            belt = 0;
+    }
+    return belt;
+}
+/* the belt of one gun: a random number around the base (65%..135%, 52..108 for 80), fixed when the gun is first met, so every gun of a level differs */
+static int mmg_roll(void)
+{
+    static uint32_t s;
+    int base = mmg_belt(), lo = base * 65 / 100, hi = base * 135 / 100;
+    LARGE_INTEGER q;
+    if (!s) {
+        QueryPerformanceCounter(&q);
+        s = (uint32_t)q.LowPart ^ (uint32_t)GetTickCount() ^ 0x9E3779B9u;
+        if (!s)
+            s = 1;
+    }
+    s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+    return hi > lo ? lo + (int)(s % (uint32_t)(hi - lo + 1)) : base;
+}
+static int mmg_find(const float *p)
+{
+    int i;
+    for (i = 0; i < s_mmg_n; i++) {
+        float dx = s_mmg[i].pos[0] - p[0], dy = s_mmg[i].pos[1] - p[1], dz = s_mmg[i].pos[2] - p[2];
+        if (dx * dx + dy * dy + dz * dz < 2.5f * 2.5f)
+            return i;
+    }
+    return -1;
+}
+/* a level was loaded or the mission restarted (game_cg_levelload): every mounted gun gets a new belt, the player object may keep its address */
+void game_mmg_levelreset(void)
+{
+    s_mmg_n = 0;
+    s_mmg_nobj = 0;
+}
+static void mmg_player_pos(uint32_t pc, float *p)
+{
+    uint32_t a = MEM32(pc + 0x90), b = MEM32(pc + 0x94), c = MEM32(pc + 0x98);
+    memcpy(&p[0], &a, 4);
+    memcpy(&p[1], &b, 4);
+    memcpy(&p[2], &c, 4);
+}
+extern int game_held_weapon_smg(char *name_out, size_t name_sz);
+static void mmg_poll(uint32_t pc)
+{
+    extern volatile double g_mkb_gate_until_ms;
+    extern volatile int g_recomp_hud_hidden;
+    extern void recomp_screenfx_prompt(const char *pre, const char *key, const char *post, int ms);
+    uint32_t sol, w;
+    int i, on = 0, k;
+    float p[3];
+    double now;
+    if (!mmg_belt() || pc < 0x80000000u || game_split_mode())
+        return;
+    if (s_mmg_pc != pc) {                                /* a new level / player object: every gun has its full belt again */
+        s_mmg_pc = pc;
+        s_mmg_n = 0;
+        s_mmg_nobj = 0;
+    }
+    sol = MEM32(pc + 0x1CC);
+    if (sol < 0x80000000u || sol >= 0x84000000u)
+        return;
+    w = MEM32(sol + 0x1128);
+    if (w < 0x80000000u || w >= 0x84000000u)
+        return;
+    for (i = 0; i < s_mmg_nobj; i++)
+        if (s_mmg_objs[i] == w)
+            on = 1;
+    if (!on) {
+        char nm[32];
+        on = game_held_weapon_smg(nm, sizeof nm) && !_stricmp(nm, "MG42");
+    }
+    if (!on)
+        return;
+    mmg_player_pos(pc, p);
+    k = mmg_find(p);
+    if (k < 0) {                                         /* first time on this gun: roll its belt now so the number shows before the first shot */
+        if (s_mmg_n >= MMG_MAX)
+            return;
+        k = s_mmg_n++;
+        memcpy(s_mmg[k].pos, p, sizeof p);
+        s_mmg[k].shots = 0;
+        s_mmg[k].dead = 0;
+        s_mmg[k].belt = mmg_roll();
+        fprintf(stderr, "[MMGBELT] gun %d at %.2f %.2f %.2f: belt %d\n", k, (double)p[0], (double)p[1], (double)p[2], s_mmg[k].belt);
+    }
+    if (!g_recomp_hud_hidden && !game_meleeqte_active()) {
+        extern void recomp_screenfx_rounds(float x, float y, float h, int left);
+        extern float recomp_wide_hud_k(void);
+        float hk = recomp_wide_hud_k(), x = 547.0f / 640.0f, y = 396.5f / 480.0f, h = 0.032f, al = 1.0f;
+        if (hudlay_apply(15, &x, &y, &h, &al)) {         /* Customize HUD element 15: moves / scales / hides the number */
+            if (hk > 0.0f)
+                x = 1.0f - (1.0f - x) * hk;              /* ultrawide: the HUD is pulled toward the centre */
+            recomp_screenfx_rounds(x, y, h, s_mmg[k].belt - (int)s_mmg[k].shots);
+        }
+    }
+    if (!s_mmg[k].dead)
+        return;
+    now = rl_ms();
+    if (g_mkb_gate_until_ms < now + 150.0)
+        g_mkb_gate_until_ms = now + 150.0;               /* trigger held released while he is on a spent gun */
+    if (!game_meleeqte_active() && !g_recomp_hud_hidden && GetTickCount() - s_mmg_last_ms >= 100u) {
+        s_mmg_last_ms = GetTickCount();
+        recomp_screenfx_prompt("MG42 BELT EMPTY", "", "", 300);
+    }
 }
 
 /* BODY-PROBE (RECOMP_BODY_PROBE=1, research for third person): does the player object own a body object (the class with vtable
@@ -4364,10 +7407,11 @@ int game_cheat_noshock_get(void)
 void game_cheat_noshock_set(int on) { game_cheat_noshock_get(); s_cheat_noshock = on ? 1 : 0; }
 int game_cheat_nohud_get(void)
 {
-    if (s_cheat_nohud < 0) { const char *e = getenv("RECOMP_CHEAT_NOHUD"); s_cheat_nohud = e && e[0] == '1'; }
+    if (s_cheat_nohud < 0) { const char *e = getenv("RECOMP_CHEAT_NOHUD"); s_cheat_nohud = e && e[0] == '2' ? 2 : e && e[0] == '1' ? 1 : 0; }
     return s_cheat_nohud;
 }
-void game_cheat_nohud_set(int on) { game_cheat_nohud_get(); s_cheat_nohud = on ? 1 : 0; }
+/* 0 = Show, 1 = Hide, 2 = Auto (hidden until a throw / reload / weapon change, then 3 s) */
+void game_cheat_nohud_set(int mode) { game_cheat_nohud_get(); s_cheat_nohud = mode == 2 ? 2 : mode == 1 ? 1 : 0; if (mode == 2) game_hud_wake(); }
 
 
 /* Full adrenaline meter ("Rally Bar Filled" in the game's message; the adrenaline meter is the game's rally bar) = the game's code
@@ -4438,7 +7482,7 @@ static void rally_fill_run(void)
 
 static void cheats_poll(uint32_t pc)
 {
-    static int last_ammo, last_god, last_shock, last_hud;
+    static int last_ammo, last_god, last_shock;
     static double god_log_ms;
     int a = game_cheat_ammo_get(), g = game_cheat_god_get(), s = game_cheat_noshock_get(), h = game_cheat_nohud_get();
     if (g) MEM8(0x37279C) = 1; else if (last_god) MEM8(0x37279C) = 0;       /* Invincible */
@@ -4446,14 +7490,62 @@ static void cheats_poll(uint32_t pc)
     if (s) MEM8(0x51D6C4) = 1; else if (last_shock) MEM8(0x51D6C4) = 0;     /* Disable shellshock */
     /* Disable HUD: byte 0x3785A5 is 1 while the HUD is shown (initialised to 1; sub_001590B0 skips the HUD update when it is 0), and
      * the cheat flips bit 4 of the profile option byte, which is copied into it. So hide = 0, show = 1. */
-    if (h) MEM8(0x3785A5) = 0;
-    else if (last_hud) MEM8(0x3785A5) = 1;
+    {   /* HUD Auto: what wakes it. Action / Change weapon / grenade control presses, a different weapon in the hands, and a magazine
+         * that fills (a reload ends) or runs empty (the game starts one). The throw itself wakes it in grenade_cd_spawn. */
+        static unsigned seen_a, seen_b, seen_d, seen_shots;
+        static uint32_t seen_w;
+        static unsigned seen_clip;
+        static int seen_init;
+        if (h == 2 && pc >= 0x80000000u) {
+            uint32_t sol = MEM32(pc + 0x1CC), w = 0;
+            unsigned clip = 0;
+            if (sol >= 0x80000000u && sol < 0x84000000u) {
+                w = MEM32(sol + 0x1128);
+                if (w >= 0x80000000u && w < 0x84000000u)
+                    clip = MEM32(w + 0x1CC) >> 16;
+                else
+                    w = 0;
+            }
+            if (!seen_init) {
+                seen_init = 1;
+                seen_a = g_recomp_a_press; seen_b = g_recomp_b_press; seen_d = g_recomp_dup_press;
+                seen_w = w; seen_clip = clip;
+                seen_shots = s_player_shots;
+                game_hud_wake();                             /* a mission / a switch to Auto shows it once */
+            }
+            if (s_player_shots != seen_shots) {              /* the player fires */
+                seen_shots = s_player_shots;
+                game_hud_wake();
+            }
+            if (g_recomp_a_press != seen_a || g_recomp_b_press != seen_b || g_recomp_dup_press != seen_d) {
+                seen_a = g_recomp_a_press; seen_b = g_recomp_b_press; seen_d = g_recomp_dup_press;
+                game_hud_wake();
+            }
+            if (w != seen_w || (w && (clip > seen_clip || (clip == 0 && seen_clip > 0))))
+                game_hud_wake();
+            seen_w = w;
+            seen_clip = clip;
+        } else {
+            seen_init = 0;
+        }
+    }
+    {   /* the HUD pieces the port draws itself follow the same state as the game's HUD */
+        extern volatile int g_recomp_hud_hidden;
+        static int was_hidden;
+        int vis = h == 0 || (h == 2 && (int)(s_hud_until - GetTickCount()) > 0);
+        g_recomp_hud_hidden = !vis;
+        if (!vis)
+            MEM8(0x3785A5) = 0;
+        else if (was_hidden)
+            MEM8(0x3785A5) = 1;                 /* the game's byte: 1 = shown */
+        was_hidden = !vis;
+    }
     if (g && pc >= 0x80000000u) {
         /* Invincible: the game's own byte floors health at 5.0 in its setter (sub_00116770), but a test showed he still died, so the
          * health is also held above a floor on every look-update. The values are logged every 3 s to prove the fields are right. */
         uint32_t sol = MEM32(0x3E8D08);     /* the player object: health at +0x3B0, adrenaline at +0x13D4 (pc+0x1CC is not it) */
         if (sol >= 0x80000000u && sol < 0x84000000u) {
-            float hp = MEMF(sol + 0x3B0), mx = MEMF(sol + 0x3B4);
+            float hp = MEMF(sol + 0x3B0), mx = player_health_cap(sol, hp);
             double now = rl_ms();
             if (now - god_log_ms > 3000.0) {
                 god_log_ms = now;
@@ -4463,6 +7555,7 @@ static void cheats_poll(uint32_t pc)
             if (mx > 1.0f && mx < 100000.0f && hp < mx) {
                 if (hp < mx * 0.5f)
                     fprintf(stderr, "[CHEAT] invincible: health was %.2f of %.2f, refilled\n", hp, mx);
+                { extern void game_pain_god_drop(float); game_pain_god_drop(mx - hp); }   /* blood / pain still show on a hit */
                 MEMF(sol + 0x3B0) = mx;
             }
         }
@@ -4470,7 +7563,9 @@ static void cheats_poll(uint32_t pc)
     last_ammo = a;
     last_god = g;
     last_shock = s;
-    last_hud = h;
+
+    health_regen_poll();
+
     if (s_nem_req) {
         s_nem_req = 0;
         if (rl_ms() - s_nem_req_ms < 2000.0)
@@ -4483,7 +7578,62 @@ static void cheats_poll(uint32_t pc)
     }
 }
 
-void game_pc_note(uint32_t pc) { extern void game_reload_poll(uint32_t); game_pc_val = pc; game_reload_poll(pc); autoswitch_poll(pc); body_probe(pc); cheats_poll(pc); }
+/* FIRE MODE (Controls row "Fire mode (SMG)", key B / any pad button): Auto -> Burst (3 shots per trigger pull) -> Single (one shot per
+ * pull) for the sub-machine guns only (Thompson, MP40, MP28, Sten, PPSh, StG, BAR, MG42). Each gun keeps its own mode. The limit itself
+ * is applied to the trigger in mkb_input.c (g_mkb_fmode + the player's bullet count); this side cycles the mode on a press, tells the
+ * input side which mode counts for the gun in the hands (0 = auto for every other gun) and shows the icon for 3 seconds. */
+extern volatile int g_mkb_fmode;
+extern volatile unsigned g_mkb_fmode_shots;
+extern volatile unsigned g_mkb_fmode_press;
+extern int game_held_weapon_smg(char *name_out, size_t name_sz);
+extern void recomp_screenfx_firemode(int mode, int ms);
+extern void recomp_screenfx_fm_xf(float dxf, float dyf, float scale, float alpha);
+/* Customize HUD: where the badge goes (the plate's centre at 0.5 / 0.831, 0.062 of the height tall); also used by the smoke badge */
+static void fm_place(void)
+{
+    float cx = 0.5f, cy = 0.831f, hh = 0.062f, al = 1.0f;
+    int vis = hudlay_apply(12, &cx, &cy, &hh, &al);
+    recomp_screenfx_fm_xf(cx - 0.5f, cy - 0.831f, hh / 0.062f, vis ? al : 0.0f);
+}
+static void fmode_poll(uint32_t pc)
+{
+    fm_place();
+    static unsigned seen_press;
+    static int init;
+    static char names[16][32];
+    static int modes[16], nn;
+    char nm[32] = "";
+    int smg, i, idx = -1, mode = 0;
+    if (!init) {
+        init = 1;
+        seen_press = g_mkb_fmode_press;
+    }
+    smg = pc >= 0x80000000u && !game_split_mode() && game_held_weapon_smg(nm, sizeof nm);
+    if (smg) {
+        for (i = 0; i < nn; i++)
+            if (!strcmp(names[i], nm))
+                idx = i;
+        if (idx < 0 && nn < 16) {
+            idx = nn++;
+            snprintf(names[idx], sizeof names[idx], "%s", nm);
+            modes[idx] = 0;
+        }
+        mode = idx >= 0 ? modes[idx] : 0;
+    }
+    if (g_mkb_fmode_press != seen_press) {
+        seen_press = g_mkb_fmode_press;
+        if (smg && idx >= 0) {
+            mode = (mode + 1) % 3;
+            modes[idx] = mode;
+            recomp_screenfx_firemode(mode, 3000);
+            game_hud_wake();
+            fprintf(stderr, "[FIREMODE] '%s' -> %s\n", nm, mode == 0 ? "auto" : mode == 1 ? "burst" : "single");
+        }
+    }
+    g_mkb_fmode = mode;
+}
+
+void game_pc_note(uint32_t pc) { extern void game_reload_poll(uint32_t); game_pc_val = pc; game_deadeye_poll(pc); game_qte_poll(pc); game_reload_poll(pc); manrel_poll(pc); autoswitch_poll(pc); combat_msgs_poll(pc); fmode_poll(pc); aimreload_poll(pc); mmg_poll(pc); body_probe(pc); cheats_poll(pc); armor_tick(pc); smoke_tick(pc); heal_poll(pc); radio_poll(pc); }
 static uint32_t proj_obj[24];
 static unsigned proj_cnt[24];
 static unsigned proj_made;
@@ -4595,15 +7745,110 @@ static void team_probe(uint32_t sp, uint32_t owner)
             row >= 0x80000000u ? (double)shot_f(row + 8) : 0.0, MEM32(game_pc_val + 0xD8));
 }
 
+/* MMG BELT LIMIT, the shot side (state and poll above, next to aimreload_poll): called for every bullet the game spawns. The mounted
+ * MG42's bullets have row id B179C6C4 and the player object as owner; each one is counted against the gun he stands at. The first
+ * mount of a gun and every 50th shot are logged, and the moment a belt is spent. The held weapon object of a mounted gun is its own
+ * object (found with the old MMG-PROBE), remembered here so the poll knows he is on a gun even if the name lookup fails. */
+static void mmg_probe(uint32_t sp)
+{
+    extern unsigned game_held_weapon_obj(void);
+    uint32_t owner = MEM32(sp + 0x24), row = MEM32(sp + 0xC), held;
+    float p[3];
+    int k, i, belt = mmg_belt();
+    if (!belt || game_pc_val < 0x80000000u || row < 0x80000000u || MEM32(row) != 0xB179C6C4u)
+        return;
+    if (owner < game_pc_val || owner >= game_pc_val + 0x100)
+        return;                                         /* an AI gunner or a vehicle gun */
+    if (s_mmg_pc != game_pc_val) {                      /* a new level / a new player object: every gun has its full belt again */
+        s_mmg_pc = game_pc_val;
+        s_mmg_n = 0;
+        s_mmg_nobj = 0;
+    }
+    held = game_held_weapon_obj();
+    if (held) {
+        for (i = 0; i < s_mmg_nobj; i++)
+            if (s_mmg_objs[i] == held)
+                break;
+        if (i == s_mmg_nobj && s_mmg_nobj < 8)
+            s_mmg_objs[s_mmg_nobj++] = held;
+    }
+    mmg_player_pos(game_pc_val, p);
+    k = mmg_find(p);
+    if (k < 0) {
+        if (s_mmg_n >= MMG_MAX)
+            return;
+        k = s_mmg_n++;
+        memcpy(s_mmg[k].pos, p, sizeof p);
+        s_mmg[k].shots = 0;
+        s_mmg[k].dead = 0;
+        s_mmg[k].belt = mmg_roll();
+        fprintf(stderr, "[MMGBELT] gun %d at %.2f %.2f %.2f (weapon object %08X): belt %d\n", k, (double)p[0], (double)p[1], (double)p[2], held, s_mmg[k].belt);
+    }
+    if (s_mmg[k].dead)
+        return;
+    belt = s_mmg[k].belt;
+    s_mmg[k].shots++;
+    if (s_mmg[k].shots % 50u == 0)
+        fprintf(stderr, "[MMGBELT] gun %d: %u of %d rounds\n", k, s_mmg[k].shots, belt);
+    if (s_mmg[k].shots >= (unsigned)belt) {
+        s_mmg[k].dead = 1;
+        fprintf(stderr, "[MMGBELT] gun %d: belt spent after %u rounds, the trigger is held released from now on\n", k, s_mmg[k].shots);
+    }
+}
+
+static void proj_fix_main(uint32_t sp);
+static int s_pf_gun;                                    /* the projectile proj_fix_main looked at is the player's gun bullet (not a grenade, not a Dead Eye shot) */
 void game_proj_fix(uint32_t sp)
+{
+    int tps = 0;
+    s_pf_gun = 0;
+    proj_fix_main(sp);
+    if (s_pf_gun) {                                     /* THIRD PERSON: the damage along the crosshair, the streak from the muzzle in the soldier's hand */
+        extern int game_third_shot(float P[3], float D[3]);
+        uint32_t pp = MEM32(sp + 0x10), dp = MEM32(sp + 0x14), wv;
+        if (pp >= 0x1000u && dp >= 0x1000u) {
+            float P[3], D[3];
+            uint32_t k;
+            for (k = 0; k < 3; k++) {
+                P[k] = shot_f(pp + 4u * k);
+                D[k] = shot_f(dp + 4u * k);
+            }
+            if ((tps = game_third_shot(P, D)) != 0)
+                for (k = 0; k < 3; k++) {
+                    memcpy(&wv, &P[k], 4); MEM32(pp + 4u * k) = wv;
+                    memcpy(&wv, &D[k], 4); MEM32(dp + 4u * k) = wv;
+                }
+        }
+    }
+    /* Visual event only. Read the final origin after camera lean, including NPCs. */
+    uint32_t p=MEM32(sp+0x10), owner=MEM32(sp+0x24), row=MEM32(sp+0xc);
+    if (game_pc_val>=0x80000000u && owner>=0x80000000u && p>=0x1000u && p<=0xfffffff3u &&
+        row>=0x80000000u && row<=0xffffffe7u) {
+        float span=shot_f(row+0x14);
+        if (span>0 && span<250 && shot_f(sp+0x18)>0) {
+            extern void nv2a_gpu_flash_event(const float *origin, int local);
+            extern float g_tp_shot_muzzle[3];
+            float origin[3]={shot_f(p),shot_f(p+4),shot_f(p+8)};
+            if(tps)memcpy(origin,g_tp_shot_muzzle,sizeof origin);
+            nv2a_gpu_flash_event(origin,owner-game_pc_val<0x100u);
+        }
+    }
+}
+
+static void proj_fix_main(uint32_t sp)
 {
     static int on = -1;
     static unsigned n;
     uint32_t owner, dir;
     float spd, nx, ny, nz, h, pitch, kick, np, ang;
     uint32_t w;
-    int heavy = 0;
+    int heavy = 0, gunshot = 0;
     team_probe(sp, MEM32(sp + 0x24));
+    if (game_coop_shooter_view(MEM32(sp + 0x24)) == 2) {
+        extern void game_coop_p2_shot(void);
+        game_coop_p2_shot();
+    }
+    mmg_probe(sp);
     { extern void game_friend_aim(uint32_t owner, uint32_t dir); game_friend_aim(MEM32(sp + 0x24), MEM32(sp + 0x14)); }
     if (on < 0) {
         const char *e = getenv("RECOMP_AIM_FIX");
@@ -4614,6 +7859,46 @@ void game_proj_fix(uint32_t sp)
     owner = MEM32(sp + 0x24);
     if (owner < game_pc_val || owner >= game_pc_val + 0x100)
         return;
+    {   /* AUTO LEAN: the player's projectile starts where the leaned gun shows its muzzle (the game made it at the un-leaned one) */
+        extern int game_autolean_map(const float *P, float *out);
+        extern int game_autolean_map_far(const float *P, float *out);
+        float P[3], Q[3];
+        uint32_t p0 = MEM32(sp + 0x10);
+        if (p0 >= 0x1000u) {
+            int k;
+            for (k = 0; k < 3; k++)
+                P[k] = shot_f(p0 + 4u * (uint32_t)k);
+            if (game_autolean_map(P, Q)) {
+                for (k = 0; k < 3; k++) {
+                    uint32_t wv;
+                    memcpy(&wv, &Q[k], 4);
+                    MEM32(p0 + 4u * (uint32_t)k) = wv;
+                }
+                {   /* the bullet flies along the LEANED barrel: a point 3 m down the old line is carried with the gun (the same map as the muzzle) and the new line runs muzzle -> that point */
+                    uint32_t dp = MEM32(sp + 0x14);
+                    if (dp >= 0x1000u) {
+                        float d[3], n[3], len, F[3], G[3];
+                        for (k = 0; k < 3; k++) {
+                            d[k] = shot_f(dp + 4u * (uint32_t)k);
+                            F[k] = P[k] + d[k] * 3.0f;
+                        }
+                        if (!game_autolean_map_far(F, G))
+                            G[0] = G[1] = G[2] = 0.0f;
+                        for (k = 0; k < 3; k++)
+                            n[k] = G[k] - Q[k];
+                        len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                        if (len > 2.0f && len < 4.0f && fabsf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - 1.0f) < 0.05f)
+                            for (k = 0; k < 3; k++) {
+                                uint32_t wv;
+                                float nv = n[k] / len;
+                                memcpy(&wv, &nv, 4);
+                                MEM32(dp + 4u * (uint32_t)k) = wv;
+                            }
+                    }
+                }
+            }
+        }
+    }
     w = MEM32(sp + 0x18);
     memcpy(&spd, &w, 4);
     {   /* the bullet's ballistics row (sp + 0xC): row +0 = the weapon's id, +8 damage, +0x14 range. A heavy single-shot rifle
@@ -4629,7 +7914,14 @@ void game_proj_fix(uint32_t sp)
              * the 300-frame fuse where a bullet has a range under 250). A bazooka rocket counts. */
             int gren = !_stricmp(nm, "Stick") || !_stricmp(nm, "Brit") || !_stricmp(nm, "Frag") || strstr(nm, "renade");
             if (!gren && (nm[0] || (row >= 0x80000000u && shot_f(row + 0x14) < 250.0f)))
+            {
                 s_ab_last_bullet_ms = rl_ms();
+                { extern void game_tp_shot(void); game_tp_shot(); }
+                s_player_shots++;
+                g_mkb_fmode_shots = s_player_shots;
+                gunshot = 1;
+                s_pf_gun = 1;
+            }
         }
         for (i = 0; i < nseen; i++)
             if (seen[i] == id)
@@ -4639,6 +7931,38 @@ void game_proj_fix(uint32_t sp)
             fprintf(stderr, "[WEAPON] id %08X name '%s' speed %g damage %g range %g -> %s\n", id, nm, (double)spd,
                     row >= 0x80000000u ? (double)shot_f(row + 8) : 0.0, row >= 0x80000000u ? (double)shot_f(row + 0x14) : 0.0,
                     heavy || (spd > 6.5f && spd < 50.0f) ? "aim fix" : "no aim fix");
+        }
+    }
+    if (gunshot) {      /* DEAD EYE volley: the bullet leaves straight from the muzzle to the live mark, nothing else touches its direction */
+        extern int game_deadeye_aim(float *tg, const float *muzzle, float spd);
+        float tg[3], mz[3];
+        uint32_t d2 = MEM32(sp + 0x14), p2 = MEM32(sp + 0x10);
+        if (d2 >= 0x1000u && p2 >= 0x1000u && (mz[0] = shot_f(p2), mz[1] = shot_f(p2 + 4), mz[2] = shot_f(p2 + 8), game_deadeye_aim(tg, mz, spd))) {
+            float px = mz[0], py = mz[1], pz = mz[2];
+            float dx = tg[0] - px, dy = tg[1] - py, dz = tg[2] - pz, len = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (len > 0.5f && len < 2000.0f) {
+                static unsigned nde;
+                s_pf_gun = 0;
+                float ox = shot_f(d2), oy = shot_f(d2 + 4), oz = shot_f(d2 + 8), nx2 = dx / len, ny2 = dy / len, nz2 = dz / len;
+                uint32_t wv;
+                memcpy(&wv, &nx2, 4); MEM32(d2) = wv;
+                memcpy(&wv, &ny2, 4); MEM32(d2 + 4) = wv;
+                memcpy(&wv, &nz2, 4); MEM32(d2 + 8) = wv;
+                {   /* real-time bullet: the integrator runs on the slowed frame time, so the muzzle speed is raised by 1 / time scale */
+                    extern float game_deadeye_bullet_boost(void);
+                    float bst = game_deadeye_bullet_boost();
+                    if (bst > 1.001f) {
+                        float ns = spd * bst;
+                        memcpy(&wv, &ns, 4);
+                        MEM32(sp + 0x18) = wv;
+                    }
+                }
+                if (nde++ < 60)
+                    fprintf(stderr, "[DEADEYE] bullet aimed: muzzle %.2f %.2f %.2f -> mark %.2f %.2f %.2f (%.1f m), game dir %.3f %.3f %.3f -> %.3f %.3f %.3f\n",
+                            (double)px, (double)py, (double)pz, (double)tg[0], (double)tg[1], (double)tg[2], (double)len, (double)ox, (double)oy,
+                            (double)oz, (double)nx2, (double)ny2, (double)nz2);
+                return;
+            }
         }
     }
     if (!heavy) {
@@ -4938,23 +8262,31 @@ void game_impact_dbg(int stage, uint32_t a, uint32_t b, uint32_t c)
     }
 }
 
+static uint32_t game_lod_level_impl(uint32_t req, uint32_t level);
 uint32_t game_lod_level(uint32_t req, uint32_t level)
 {
+    uint32_t out = game_lod_level_impl(req, level);
+    if (s_mon > 0 && req >= 0x10000u && req < 0xFD000000u)
+        fm_lod(MEM32(req + 0x20), level, out);  /* FREEZE-MON: the level asked for and the one handed out, per owner */
+    return out;
+}
+static uint32_t game_lod_level_impl(uint32_t req, uint32_t level)
+{
     static int logged;
-    int i;
-    int fixed;
-    if (!s_lod_dead_n || !game_keep_corpses(8) || req < 0x10000u || req >= 0xFD000000u)
-        return level;
+    int fixed, far_level;
+    if (!s_lod_dead_n || !(game_keep_corpses(8) || s_ghost) || req < 0x10000u || req >= 0xFD000000u)
+        return level;                           /* (ghost mode too: a copy of a far body must not be the flat billboard) */
     lod_dead_level_init();
     fixed = s_dead_level;
-    {
-        uint32_t owner = MEM32(req + 0x20);
-        for (i = 0; i < s_lod_dead_n; i++)
-            if (s_lod_dead[i] == owner)
-                break;
-        if (i == s_lod_dead_n)
-            return level;
-    }
+    if (!game_lod_is_dead(MEM32(req + 0x20)))
+        return level;
+    /* near: the fixed level (L1 smooth, never the spiky L0); farther: the game's own coarser L2, but never its flat picture (L3) nor
+     * nothing (L4), so a far body stays a body and many far bodies stay cheap */
+    far_level = fixed > 2 ? fixed : 2;
+    if (level <= (uint32_t)fixed)
+        level = (uint32_t)fixed;
+    else if (level > (uint32_t)far_level)
+        level = (uint32_t)far_level;
     if (!logged) {
         uint32_t mgr = MEM32(0x3DB614), b, last = 0xFFFFFFFFu;
         char line[400];
@@ -4967,14 +8299,59 @@ uint32_t game_lod_level(uint32_t req, uint32_t level)
                 len += snprintf(line + len, sizeof line - len, " %u:L%d", (unsigned)b, (int)v);
             last = v;
         }
-        fprintf(stderr, "%s; dead soldiers use level %d\n", line, fixed);
+        fprintf(stderr, "%s; dead soldiers use level %d near, at most %d far\n", line, fixed, far_level);
     }
-    return (uint32_t)fixed;
+    return level;
 }
 
 /* The AI tuning and aim code is in its own files but compiled as part of this one: the profile-guided build only
  * links the object files that existed when the profile was recorded. */
 #include "ai_tuning.c"
 #include "game_sfx.c"
+float game_holt_air_request(void);
+float game_holt_hq(int denied);
+#define AS_ACT_INDEX 18                                             /* "airstrike" in mkb_input.c k_act */
+#include "holt_voice.c"                                            /* HOLT: the player shouts the squad orders, with the echo of the place */
+#include "radio_call.c"                                            /* RADIO CALL: his left hand brings the SC-536 to his ear while he calls */
+#include "airstrike.c"                                             /* AIR STRIKE: Holt calls a bombing run on the mark */
 #include "ai_aim.c"
 #include "blood_stain.c"                                           /* BLOOD-STAIN: stains on walls and floor (decal system) */
+/* THIRD-PERSON CAMERA COLLISION (recomp_manual.c third_view): the world ray from a to b, soldiers passed through (his own body included).
+ * Returns the hit fraction 0..1 along a->b, or 1 when nothing is in the way. */
+/* the first thing on the way from a to b, soldiers too: 1 = hit, its point in p */
+int game_tp_ray(const float a[3], const float b[3], float p[3])
+{
+    float n[3];
+    int nok;
+    return st_ray(a, b, p, n, &nok);
+}
+float game_cam_ray(const float a[3], const float b[3])
+{
+    float s[3] = { a[0], a[1], a[2] }, p[3], n[3], L = st_len(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    int k, nok;
+    if (L < 1e-3f)
+        return 1.0f;
+    for (k = 0; k < 4; k++) {
+        float d;
+        if (!st_ray(s, b, p, n, &nok))
+            return 1.0f;
+        d = st_len(p[0] - a[0], p[1] - a[1], p[2] - a[2]);
+        if (!st_hit_is_soldier())
+            return d / L;
+        d += 0.05f;                             /* a soldier: go on from just past him */
+        if (d >= L)
+            return 1.0f;
+        s[0] = a[0] + (b[0] - a[0]) * d / L; s[1] = a[1] + (b[1] - a[1]) * d / L; s[2] = a[2] + (b[2] - a[2]) * d / L;
+    }
+    return 1.0f;
+}
+#include "combat_msgs.c"                                           /* COMBAT MESSAGES: LOW AMMO, YOU ARE HURT / GET TO COVER (one setting with the melee counter) */
+#include "pickup_sound.c"                                        /* the sounds of taking a shield / a smoke grenade */
+#include "armor.c"                                               /* ARMOR: shield pickups, absorbing damage, the grey layer on the health ring */
+#include "smoke.c"                                                 /* SMOKE GRENADES: own throw, clouds, dropped canisters, enemy aim error */
+#include "crate_lock.c"
+#include "weight.c"                                                /* WEIGHT: carried ammo, grenades and medkits slow the player down */
+#include "heal_anim.c"                                             /* HEAL ANIMATION: morphine syrette / bandage in first person, the heal lands when it ends */
+#include "high_recoil.c"                                           /* HIGH RECOIL + WEAPON MOUNTING: per-bullet aim climb, steadier gun when resting on a ledge */
+#include "gibs.c"                                                   /* GIBS: a blast right beside him takes him apart completely */
+#include "blast_gore.c"                                             /* BLAST GORE: explosions take enemies apart and throw their blood about */

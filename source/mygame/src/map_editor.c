@@ -155,6 +155,46 @@ static int ed_cap(void)                         /* most editor soldiers alive / 
 }
 static int ed_ptr(uint32_t p) { return p >= 0x80000000u && p < 0x84000000u; }
 static float ed_f(uint32_t va) { float f; uint32_t w = MEM32(va); memcpy(&f, &w, 4); return f; }
+
+/* Ground props only. The same constructor is also used for equipped items,
+ * so register at the ground creator's matrix assignment, not the constructor. */
+static uint32_t pickup_objects[512];
+static uint32_t pickup_ground_kind[512];
+static unsigned pickup_count, pickup_next;
+static void crate_register(uint32_t obj,uint32_t kind,uint32_t caller);
+static void crate_reset(void);
+void game_pickup_track(uint32_t obj, uint32_t kind, uint32_t caller)
+{
+    if (!ed_ptr(obj) || obj > 0x83fffe00u || MEM32(obj) != 0x317248u) return;
+    crate_register(obj,kind,caller);
+    /* 120314 is the return address after the player's outgoing gun is
+     * placed at the picked-up gun's matrix. Pool addresses are recycled. */
+    uint32_t ground = (s_pt_making || caller == 0x120314u) ? kind : 0;
+    for (unsigned i = 0; i < pickup_count; ++i)
+        if (pickup_objects[i] == obj) {
+            pickup_ground_kind[i] = ground;
+            if (kind == 0x211fe820u) {
+                pickup_objects[i] = pickup_objects[--pickup_count];
+                pickup_ground_kind[i] = pickup_ground_kind[pickup_count];
+            }
+            return;
+        }
+    if (kind == 0x211fe820u) return; /* OSS document */
+    unsigned slot = pickup_count < 512 ? pickup_count++ : (pickup_next++ & 511);
+    pickup_objects[slot] = obj;
+    pickup_ground_kind[slot] = ground;
+}
+
+int game_pickup_at(float x, float y, float z)
+{
+    for (unsigned i = 0; i < pickup_count; ++i) {
+        uint32_t o = pickup_objects[i];
+        if (MEM32(o) != 0x317248u) continue;
+        float dx = ed_f(o + 0x60) - x, dy = ed_f(o + 0x64) - y;
+        if (dx*dx + dy*dy < 0.04f && fabsf(ed_f(o + 0x68) - z) < 0.35f) return 1;
+    }
+    return 0;
+}
 static void ed_setf(uint32_t va, float f) { uint32_t w; memcpy(&w, &f, 4); MEM32(va) = w; }
 
 static void ed_osd(const char *fmt, int n)
@@ -909,8 +949,53 @@ static void ed_slots(void)
 }
 
 /* ---------- the saved list ---------- */
+static const char ed_mp_bazooka_path[] = "Z:\\MOH4\\data\\Shared\\definitions\\Powerups\\MPPlayerM9bazooka.xdd";
+static int ed_all_weapons(void)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+        enabled = getenv("RECOMP_ALL_WEAPONS_1_2") != NULL;
+    return enabled;
+}
+/* Original level_a.str player definitions, before importing any weapons.
+ * Only the game should render these pickups. */
+static const struct EdNativeWeapons {
+    const char *level;
+    uint32_t ids[8];
+} ed_native_weapons[] = {
+    {"1_1",  {0xFF16FBCE,0x392805E6,0x04FCDE02,0xC662E91E,0xDB6CCD56}},
+    {"1_2",  {0x8D5FCA14,0xFF16FBCE,0x392805E6,0xC662E91E,0xDB6CCD56,0xF7D9AA29}},
+    {"1_4",  {0x04FCDE02,0xFF16FBCE,0xC662E91E,0x392805E6,0xDB6CCD56}},
+    {"1_5",  {0xC662E91E,0xFF16FBCE,0x392805E6,0x04FCDE02,0xDB6CCD56}},
+    {"1_8",  {0xF45E50D5,0xD8E437F9,0xC662E91E,0xF7D9AA29}},
+    {"1_9",  {0xF45E50D5,0xD8E437F9,0xC662E91E}},
+    {"1_11", {0x10736232,0x74ED4F39,0xC662E91E,0xD0F068B4}},
+    {"1_15", {0x7468B3BE,0xF509B477,0x10736232,0xF7D9AA29,0xD0F068B4}},
+    {"1_21", {0x8D5FCA14,0x0E90A355,0xC662E91E,0x33E47806,0x186991D7,0x03157301}},
+    {"1_22", {0x7468B3BE,0xF45E50D5,0x392805E6,0x8D5FCA14,0x301F0231,0xABBE9B2F,0xF7D9AA29,0x03157301}},
+    {"1_24", {0x7468B3BE,0x33E47806,0x04FCDE02,0x03157301}}
+};
+static const struct EdNativeWeapons *ed_native;
+static int ed_ready;                            /* this mission runs with its "all weapons" files (made by the launcher) */
+static int ed_native_weapon(uint32_t kind)
+{
+    if (ed_native && kind)
+        for (unsigned i = 0; i < sizeof ed_native->ids / sizeof ed_native->ids[0]; ++i)
+            if (ed_native->ids[i] == kind) return 1;
+    return 0;
+}
+static int ed_mp_bazooka_test(void)
+{
+    return (ed_all_weapons() ? ed_native != NULL && ed_ready : !strcmp(s_ed_level, "1_2")) &&
+           getenv("RECOMP_MP_BAZOOKA_TEST") != NULL;
+}
 static void ed_path(char *out, size_t n)
 {
+    extern int g_campaign_weapons;
+    if (!g_campaign_weapons && ed_mp_bazooka_test()) {
+        snprintf(out, n, "mods\\maps\\%s.%s.txt", s_ed_level, ed_all_weapons() ? "allweapons" : "mpbazooka");
+        return;
+    }
     snprintf(out, n, "mods\\maps\\%s.txt", s_ed_level[0] ? s_ed_level : "unknown");
 }
 static void ed_save(void)
@@ -944,7 +1029,7 @@ static void ed_save(void)
 }
 static void ed_load(void)
 {
-    char p[64], line[256];
+    char p[64], line[1024];                     /* longer than our own comment line */
     FILE *f;
     s_ed_npl = 0;
     s_ed_npp = 0;
@@ -1010,6 +1095,7 @@ static int s_ed_hud_seen;                       /* the mission HUD was built onc
 /* the world is new (a level load, or a mission restart): the lists of the old world are dead */
 static void ed_world_reset(void)
 {
+    memset(pickup_ground_kind, 0, sizeof pickup_ground_kind);
     memset(s_ed_slot, 0, sizeof s_ed_slot);
     s_ed_nhome = 0;
     s_ed_nsp = s_ed_nsol = 0;
@@ -1089,10 +1175,13 @@ void game_editor_levelload(const char *lowpath)
         e = strstr(lowpath, "\\loading.viv");   /* a mission restart may open only this one: the layout must come back then too */
     ed_world_reset();
     if (strstr(lowpath, "\\level_a.str")) {
+        { extern void game_coop_level_open(void); game_coop_level_open(); }   /* CO-OP: undo the multiplayer flag we set for the last level */
         s_pt_resn = 0;
         s_pt_probed = 0;
         s_pt_pt0 = 0;
         s_ptpl_n = 0;                          /* a new level: the templates hold pointers into the old level's data. (A restart may keep or rebuild the nodes: the templates are then refreshed by the nodes themselves.) */
+        pickup_count = pickup_next = 0;
+        crate_reset();
     }
     if (!e)
         return;
@@ -1104,6 +1193,14 @@ void game_editor_levelload(const char *lowpath)
     memcpy(id, b, n);
     id[n] = 0;
     strcpy(s_ed_level, id);
+    ed_native = NULL;
+    for (unsigned i = 0; i < sizeof ed_native_weapons / sizeof ed_native_weapons[0]; ++i)
+        if (!strcmp(id, ed_native_weapons[i].level)) {
+            ed_native = &ed_native_weapons[i];
+            break;
+        }
+    { extern int rs_level_weapons_ready(const char *level); ed_ready = ed_all_weapons() && ed_native && rs_level_weapons_ready(id); }
+    { extern void nv2a_gpu_weapon_scene(const char *level); nv2a_gpu_weapon_scene(id); }
     ed_load();
     ed_rearm();
     fprintf(stderr, "[EDITOR] level %s: %d saved soldiers (opened %s)\n", s_ed_level, s_ed_npl, e + 1);
@@ -1575,7 +1672,7 @@ static int ed_prop_obj_ok(int i)
 /* "remove" a pickup: the creator hands the object its matrix with the virtual method +0xEC (sub_00037CD0 does it right after making it); the same
  * call with the place far below the world takes the pickup, its glow and its pickup test out of play. No destructor: nothing is known about what
  * else still points at the object. */
-static void ed_prop_move_away(uint32_t o)
+static void ed_prop_transform(uint32_t o,const float *restore)
 {
     uint32_t s_eax = g_eax, s_ecx = g_ecx, s_edx = g_edx, s_ebx = g_ebx, s_esi = g_esi, s_edi = g_edi, s_ebp = g_ebp, s_sehebp = g_seh_ebp, s_esp = esp, buf, mat, target;
     RecompXmm s_x[8];
@@ -1601,6 +1698,8 @@ static void ed_prop_move_away(uint32_t o)
     ed_setf(mat + 0x30u, ed_f(o + 0x60));
     ed_setf(mat + 0x34u, ed_f(o + 0x64));
     ed_setf(mat + 0x38u, -10000.0f);
+    if (restore)
+        for (k=0;k<16;k++) ed_setf(mat+4u*k,restore[k]);
     esp = buf - 0x40u;
     PUSH32(esp, mat);
     PUSH32(esp, 0x0018A000u);
@@ -1613,6 +1712,7 @@ static void ed_prop_move_away(uint32_t o)
         g_fp_stack[k] = s_fps[k];
     g_fp_top = s_fpt;
 }
+static void ed_prop_move_away(uint32_t o) { ed_prop_transform(o,NULL); }
 /* what is under a ray (eye, unit dir; mincos = how exact a soldier must be hit): our soldier or our prop, the nearer one goes */
 static void ed_delete_aimed(const float *eye, const float *fwd, float mincos)
 {
@@ -1968,7 +2068,7 @@ static void ed_pt_save_catalog(void)
     FILE *f;
     CreateDirectoryA("mods", NULL);
     CreateDirectoryA("mods\\maps", NULL);
-    f = fopen("mods\\maps\\props_catalog.txt", "w");
+    f = fopen(ed_all_weapons() ? "mods\\maps\\props_allweapons.txt" : "mods\\maps\\props_catalog.txt", "w");
     if (f) {
         for (i = 0; i < s_pt_gn; i++)
             fprintf(f, "%08X %u %s\n", (unsigned)s_pt_g[i].hash, (unsigned)s_pt_g[i].cnt, s_pt_g[i].path);
@@ -1982,7 +2082,7 @@ static void ed_pt_gload(void)
     if (s_pt_gloaded)
         return;
     s_pt_gloaded = 1;
-    f = fopen("mods\\maps\\props_catalog.txt", "r");
+    f = fopen(ed_all_weapons() ? "mods\\maps\\props_allweapons.txt" : "mods\\maps\\props_catalog.txt", "r");
     if (!f)
         return;
     while (fgets(line, sizeof line, f) && s_pt_gn < PT_GMAX) {
@@ -2093,8 +2193,10 @@ static int ed_prop_find(const char *path)
             return i;
     return -1;
 }
-/* one more pickup of template ti at pos. Returns what the creator returned (0 = nothing made). */
-static uint32_t ed_make_prop_h(int ti, uint32_t hash_override, uint32_t count_override, const float *pos)
+/* one more pickup of template ti at pos. Returns what the creator returned (0 = nothing made).
+ * ti < 0 (only with hash_override) = the level has made no ground weapon of its own: the arguments the game itself uses for the gun the
+ * player leaves behind (its call before 0x120314: all 0, glow 1, last -1). */
+static uint32_t ed_make_prop_h(int ti, uint32_t hash_override, uint32_t count_override, uint32_t def_from, uint32_t def_to, const float *pos)
 {
     uint32_t buf, mat, made, hash = hash_override ? hash_override : s_ptpl[ti].hash;
     unsigned n0;
@@ -2119,8 +2221,14 @@ static uint32_t ed_make_prop_h(int ti, uint32_t hash_override, uint32_t count_ov
         ed_setf(mat + 0x30u + 4u * (uint32_t)k, pos[k]);
     esp = buf - 0x40u;
     n0 = s_pt_n;
-    for (k = 11; k >= 2; k--)                   /* the template's own arguments (record pointers, flags); the kind's own quantity replaces the template's (a[5]) */
-        PUSH32(esp, k == 5 && count_override ? count_override : s_ptpl[ti].a[k]);
+    for (k = 11; k >= 2; k--) {                 /* the template's own arguments (record pointers, flags); the kind's own quantity replaces the template's (a[5]) */
+        uint32_t v = k == 5 && count_override ? count_override : ti >= 0 ? s_ptpl[ti].a[k] : k == 9 ? 1u : k == 10 ? 0xFFFFFFFFu : 0u;
+        if (k == 3 && hash_override && !ed_native_weapon(hash_override))
+            v = 0;                              /* no physics body for a weapon of another level (ground_weapon.c) */
+        if (def_from && def_to && v == def_from)
+            v = def_to;                         /* the definition argument: the foreign kind's own object, not the template's */
+        PUSH32(esp, v);
+    }
     PUSH32(esp, hash);
     PUSH32(esp, mat);
     PUSH32(esp, 0x0018A000u);
@@ -2137,13 +2245,13 @@ static uint32_t ed_make_prop_h(int ti, uint32_t hash_override, uint32_t count_ov
         g_fp_stack[k] = s_fps[k];
     g_fp_top = s_fpt;
     if (s_ed_dbg)
-        fprintf(stderr, "[EDITOR] prop %s made: returned %08X at %.2f %.2f %.2f (%u object constructions inside the call)\n", s_ptpl[ti].path, (unsigned)made,
+        fprintf(stderr, "[EDITOR] prop hash %08X template %s: returned %08X at %.2f %.2f %.2f (%u object constructions inside the call)\n", (unsigned)hash, ti >= 0 ? s_ptpl[ti].path : "(the game's own swap)", (unsigned)made,
                 (double)pos[0], (double)pos[1], (double)pos[2], s_pt_n - n0);
     return made;
 }
 static uint32_t ed_make_prop(int ti, const float *pos)
 {
-    return ed_make_prop_h(ti, 0, 0, pos);
+    return ed_make_prop_h(ti, 0, 0, 0, 0, pos);
 }
 /* place a prop of the given path for real; save = also keep it in the saved list. 0 = could not (no template, or the limit). */
 static int ed_prop_global(const char *path)      /* index in the all-levels catalog, -1 = unknown */
@@ -2280,30 +2388,170 @@ static void ed_pt_sync_wtable(void)
         nm[l] = 0;
         if (!_stricmp(nm, "MG42"))                      /* see ed_pt_gload */
             continue;
+        if (h == 0x03157301u && ed_mp_bazooka_test())
+            continue; /* Keep the test weapon out of the campaign catalog. */
+        if (ed_all_weapons() && ed_native)
+            continue; /* Exact archive stems and ammo are in props_allweapons.txt. */
         snprintf(path, sizeof path, "Z:\\MOH4\\data\\Shared\\definitions\\Powerups\\Player%s.xdd", nm);
         ed_pt_remember(h, path, 0);
     }
 }
+/* THE DEFINITION OBJECT of a pickup kind, got the way the powerup node gets it (sub_000A2C30: sub_00039E50 on the path string,
+ * the result passed to the creator among its arguments). 0 = this level's data has no such definition. */
+static uint32_t ed_def_object(const char *path)
+{
+    uint32_t s_eax = g_eax, s_ecx = g_ecx, s_edx = g_edx, s_ebx = g_ebx, s_esi = g_esi, s_edi = g_edi, s_ebp = g_ebp, s_sehebp = g_seh_ebp, s_esp = esp, r;
+    RecompXmm s_x[8];
+    double s_fps[8];
+    int s_fpt = g_fp_top, i, k;
+    if (!path || !path[0] || MEM32(0x003DB8F0u) < 0x80000000u)
+        return 0;
+    s_x[0] = g_xmm0; s_x[1] = g_xmm1; s_x[2] = g_xmm2; s_x[3] = g_xmm3; s_x[4] = g_xmm4; s_x[5] = g_xmm5; s_x[6] = g_xmm6; s_x[7] = g_xmm7;
+    for (k = 0; k < 8; k++)
+        s_fps[k] = g_fp_stack[k];
+    esp = ((esp - 0x800u) & ~0xFu);
+    r = esp;                                    /* the path text, in our own guest stack (the callee only reads it) */
+    for (i = 0; i + 1 < ED_PATH && path[i]; i++)
+        MEM8(r + (uint32_t)i) = (uint8_t)path[i];
+    MEM8(r + (uint32_t)i) = 0;
+    PUSH32(esp, r);
+    g_ecx = 0;
+    RECOMP_ABI_CALL(0x00039E50u, sub_00039E50);
+    r = g_eax;
+    g_eax = s_eax; g_ecx = s_ecx; g_edx = s_edx; g_ebx = s_ebx; g_esi = s_esi; g_edi = s_edi;
+    g_ebp = s_ebp; g_seh_ebp = s_sehebp; esp = s_esp;
+    g_xmm0 = s_x[0]; g_xmm1 = s_x[1]; g_xmm2 = s_x[2]; g_xmm3 = s_x[3]; g_xmm4 = s_x[4]; g_xmm5 = s_x[5]; g_xmm6 = s_x[6]; g_xmm7 = s_x[7];
+    for (k = 0; k < 8; k++)
+        g_fp_stack[k] = s_fps[k];
+    g_fp_top = s_fpt;
+    return r;
+}
+/* This level's WEAPON TABLE entry for a kind: the game's own lookup sub_000F44E0, the one the pickup creator and the take path use. 0 = the level
+ * has no such weapon (a pickup of it is only the blue marker over nothing and crashes when it is taken, 2026-11-21). */
+static uint32_t ed_wtable_entry(uint32_t hash)
+{
+    uint32_t s_eax = g_eax, s_ecx = g_ecx, s_edx = g_edx, s_ebx = g_ebx, s_esi = g_esi, s_edi = g_edi, s_ebp = g_ebp, s_sehebp = g_seh_ebp, s_esp = esp, r = 0;
+    RecompXmm s_x[8];
+    double s_fps[8];
+    int s_fpt = g_fp_top, k;
+    if (!hash || MEM32(0x003DB654u) < 0x80000000u || MEM32(0x003DB654u) >= 0x84000000u)
+        return 0;
+    s_x[0] = g_xmm0; s_x[1] = g_xmm1; s_x[2] = g_xmm2; s_x[3] = g_xmm3; s_x[4] = g_xmm4; s_x[5] = g_xmm5; s_x[6] = g_xmm6; s_x[7] = g_xmm7;
+    for (k = 0; k < 8; k++)
+        s_fps[k] = g_fp_stack[k];
+    esp = ((esp - 0x800u) & ~0xFu);
+    PUSH32(esp, hash);
+    PUSH32(esp, 0x0018A000u);
+    RECOMP_ABI_CALL(0x000F44E0u, sub_000F44E0);
+    r = g_eax;
+    g_eax = s_eax; g_ecx = s_ecx; g_edx = s_edx; g_ebx = s_ebx; g_esi = s_esi; g_edi = s_edi;
+    g_ebp = s_ebp; g_seh_ebp = s_sehebp; esp = s_esp;
+    g_xmm0 = s_x[0]; g_xmm1 = s_x[1]; g_xmm2 = s_x[2]; g_xmm3 = s_x[3]; g_xmm4 = s_x[4]; g_xmm5 = s_x[5]; g_xmm6 = s_x[6]; g_xmm7 = s_x[7];
+    for (k = 0; k < 8; k++)
+        g_fp_stack[k] = s_fps[k];
+    g_fp_top = s_fpt;
+    return r;
+}
+/* The template a foreign kind is built with: a WEAPON's, not whatever came first (a document's or a medkit's arguments gave a
+ * pickup with no weapon under the marker and a crash when it was taken). 0 = no weapon template here yet. */
+static int ed_prop_tpl_weapon(void)
+{
+    int i;
+    for (i = 0; i < s_ptpl_n; i++) {
+        const char *p = s_ptpl[i].path;
+        if (_stricmp(p, "") && strstr(p, "Player") && !strstr(p, "Medkit") && !strstr(p, "Document") && !strstr(p, "Revive"))
+            return i;
+    }
+    return -1;
+}
+/* crc32 of a kind's short name (the game's record name): the path's file stem, the extension dropped. PlayerBar -> 33E47806. */
+static uint32_t ed_kind_hash(const char *path)
+{
+    const char *b = path, *e, *dot;
+    uint32_t c = 0xFFFFFFFFu;
+    int k;
+    for (e = path; *e; e++)
+        if (*e == '\\' || *e == '/')
+            b = e + 1;
+    dot = strrchr(b, '.');
+    if (!dot)
+        dot = b + strlen(b);
+    for (; b < dot; b++) {
+        c ^= (uint8_t)*b;
+        for (k = 0; k < 8; k++)
+            c = (c >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(c & 1));
+    }
+    return ~c;
+}
+/* A WEAPON pickup (Powerups\Player<name>.xdd, not a medkit / document / revive): its world model, its entity and its give all come from THIS level's
+ * WEAPON TABLE, and both the creator and the take path look it up there (sub_000F44E0, 2026-11-21). */
+static int ed_prop_is_weapon(const char *path)
+{
+    if (!strstr(path, "Powerups") && !strstr(path, "powerups"))
+        return 0;
+    return strstr(path, "Player") && !strstr(path, "Medkit") && !strstr(path, "Document") && !strstr(path, "Revive") ? 1 : 0;
+}
 static uint32_t ed_place_prop(const char *path, const float *pos, int save)
 {
+    int hybrid = !strcmp(path, ed_mp_bazooka_path) && ed_mp_bazooka_test();
+    float raised[3];
     int ti = ed_prop_find(path);
     uint32_t made, hash = 0, cnt = 0;
+    if (ed_prop_is_weapon(path)) {                      /* A pickup carries no data of its own: the table entry IS the weapon. When the level has
+                                                         * no entry for it (1_2 has no BAR), the marker stands over nothing and the take path
+                                                         * reads a null entry and crashes. A levelpatch can put the definition into the level,
+                                                         * not the table, so "the level knows the kind" is not enough: the table is the test. */
+        uint32_t wh = hybrid ? 0x03157301u : ed_kind_hash(path), we = ed_wtable_entry(wh);
+        if (!we) {
+            if (s_ed_dbg)
+                fprintf(stderr, "[EDITOR] weapon kind %s (%08X): no weapon table entry in %s, not placed\n", path, (unsigned)wh, s_ed_level);
+            return 0;
+        }
+    }
+    if (hybrid) {
+        /* Preserve saved MP paths while using the campaign pickup ID. */
+        ti = ed_prop_tpl_weapon();              /* -1 = none in this level: see ed_make_prop_h */
+        hash = 0x03157301u;
+        cnt = 6;
+        memcpy(raised, pos, sizeof raised);
+        raised[2] += 0.02f;
+    }
     if (ti < 0 && ed_prop_global(path) < 0)
         ed_pt_sync_wtable();
-    if (ti < 0) {                                       /* a kind of ANOTHER level: the creator with one of this level's templates (its arguments are
-                                                         * only record pointers and flags), the kind's own hash and quantity - if this level holds its definition */
+    if (ti < 0) {                                       /* a kind of ANOTHER level. A pickup carries no data of its own: the creator and the take
+                                                         * path look the kind up in this level's WEAPON TABLE (sub_000F44E0) and take the world model,
+                                                         * the entity and the give from that entry. No entry = the blue marker over nothing, and a crash
+                                                         * when it is taken (2026-11-21). So it is placed only if the table already has the kind (and even
+                                                         * then only with RECOMP_CROSSLEVEL=1); otherwise it is reported and skipped and the level loads. */
         int gi = ed_prop_global(path);
-        if (gi < 0 || s_ptpl_n <= 0 || !ed_kind_resident(s_pt_g[gi].hash))
+        uint32_t we;
+        if (gi < 0 || (s_ptpl_n <= 0 && !ed_prop_is_weapon(path)))
             return 0;
-        ti = 0;
+        we = ed_wtable_entry(s_pt_g[gi].hash);
+        if (s_ed_dbg)
+            fprintf(stderr, "[EDITOR] foreign kind %s: weapon table entry %08X (%s), definition object %08X, resident %d\n", path, (unsigned)we,
+                    we ? "present" : "MISSING", (unsigned)ed_def_object(path), ed_kind_resident(s_pt_g[gi].hash));
+        if (!we)
+            return 0;
+        /* A WEAPON is safe to place whenever THIS level's table has its entry: the creator and the
+         * take path read the entry by hash (the level's own 9 entries included Bar once the levelpatch
+         * landed, 2026-11-21). Only other kinds (a medkit of another level) still need the opt-in. */
+        if (!ed_prop_is_weapon(path) && !getenv("RECOMP_CROSSLEVEL"))
+            return 0;
+        ti = ed_prop_tpl_weapon();
+        if (ti < 0 && !ed_prop_is_weapon(path))
+            return 0;
         hash = s_pt_g[gi].hash;
-        cnt = s_pt_g[gi].cnt ? s_pt_g[gi].cnt : 24u;    /* a quantity not learnt yet (a weapon only the table showed): a normal magazine's worth */
+        cnt = s_pt_g[gi].cnt > (ed_all_weapons() ? 0u : 1u) ? s_pt_g[gi].cnt : 20u;
     }
     if (save && s_ed_npp >= ED_NPP) {
         fprintf(stderr, "[EDITOR] prop limit of %d reached\n", ED_NPP);
         return 0;
     }
-    made = ed_make_prop_h(ti, hash, cnt, pos);
+    made = ed_make_prop_h(ti, hash, cnt, 0, 0, hybrid ? raised : pos);
+    if (hybrid)
+        fprintf(stderr, "[M9] pickup %08X inner %08X at %.2f %.2f %.2f\n",
+                (unsigned)made, (unsigned)s_pt_last_inner, raised[0], raised[1], raised[2]);
     if (made && save) {
         EdProp *e = &s_ed_pp[s_ed_npp];
         s_ed_pp_obj[s_ed_npp++] = s_pt_last_inner;
@@ -2718,6 +2966,8 @@ void game_editor_tick(const float *eye, const float *fwd, int fc_on)
     static int dn[6], vk[6];
     static const int k_def[6] = { VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD5, VK_NUMPAD9 };
     int i, k;
+    extern void m9_ground_tick(void);
+    m9_ground_tick();
     ed_run_watch();
     if (!ed_on() && s_ed_replay == 0 && !s_ed_anyslot && s_ed_pr == 0 && s_ed_nzn == 0) {
         if (s_ui_show)
@@ -2795,7 +3045,7 @@ void game_editor_tick(const float *eye, const float *fwd, int fc_on)
                         pt[n] = eye[n] + fwd[n] * 4.0f;
                     fprintf(stderr, "[EDITOR] PROBE: foreign kind %s hash %08X with template %s's arguments ...\n", s_pt_g[cand].path, (unsigned)s_pt_g[cand].hash, s_ptpl[0].path);
                     fflush(stderr);
-                    r = ed_make_prop_h(0, s_pt_g[cand].hash, s_pt_g[cand].cnt, pt);
+                    r = ed_place_prop(s_pt_g[cand].path, pt, 0);   /* the same path the Props tab takes, arguments included */
                     fprintf(stderr, "[EDITOR] PROBE: the creator returned %08X (inner object %08X)\n", (unsigned)r, (unsigned)s_pt_last_inner);
                     fnext = cand + 1;
                     break;

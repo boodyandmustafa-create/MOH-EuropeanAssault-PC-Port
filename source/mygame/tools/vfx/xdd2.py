@@ -1,9 +1,9 @@
 import struct, sys, re, zlib
-sys.path.insert(0, r'C:\Users\nsr\AppData\Local\Temp\claude\C--Users-nsr-Downloads-xboxrecomp-0-16-0\59a4f805-b616-4f02-9e26-c1442ad4b200\scratchpad')
+sys.path.insert(0, r'C:\Users\you\AppData\Local\Temp\claude\project\59a4f805-b616-4f02-9e26-c1442ad4b200\scratchpad')
 from xdd import find_defs, parse, fmt, LEVEL
 
 NAMES = {}
-for line in open(r'C:\Users\nsr\AppData\Local\Temp\claude\C--Users-nsr-Downloads-xboxrecomp-0-16-0\59a4f805-b616-4f02-9e26-c1442ad4b200\scratchpad\names.txt'):
+for line in open(r'C:\Users\you\AppData\Local\Temp\claude\project\59a4f805-b616-4f02-9e26-c1442ad4b200\scratchpad\names.txt'):
     p = line.split()
     if len(p) == 2:
         NAMES[int(p[0], 16)] = p[1]

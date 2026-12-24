@@ -128,10 +128,27 @@ static uint32_t s_widget_y = 0x24, s_widget_next = 0x54, s_widget_prev = 0x58;
 /* Sprint (a title hook asks mkb_sprint_query): the key, the speed factor,
  * how long it lasts and how long a full recovery takes (mkb.ini sprint_*). */
 static unsigned short s_sprint_key = VK_LMENU;
+static unsigned short s_air_key = 'V';          /* AIR STRIKE: Holt calls it on the mark (the port counts the presses, mygame airstrike.c) */
+static unsigned short s_mount_key = 'T';        /* WEAPON MOUNTING: rests the gun on the ledge in front (the port counts the presses, mygame high_recoil.c) */
+static unsigned short s_smoke_key = '5';        /* SMOKE GRENADE: throws one (the port counts the presses, mygame smoke.c)  */
+static unsigned short s_fmode_key = 'B';          /* FIRE MODE: Auto / Burst / Single for the sub-machine guns (a press cycles it) */
+static unsigned short s_breath_key = VK_LSHIFT;   /* HOLD BREATH: the keyboard key (mkb.ini breath_key) */
 static float s_sprint_speed = 1.5f, s_sprint_time = 5.0f, s_sprint_recover = 8.0f;
 static void act_snapshot_defaults(void);
 static int  mkb_bindings_line(const char *key, const char *val);
 static unsigned short s_move[4];
+
+/* Read the configured movement keys before controller and gameplay injection. */
+void mkb_freecam_move(float *right, float *forward)
+{
+    int held[4];
+    for (int i = 0; i < 4; ++i)
+        held[i] = s_move[i] && s_move[i] < 256 && (GetAsyncKeyState(s_move[i]) & 0x8000);
+    int x = held[3] - held[2], y = held[0] - held[1];
+    float scale = x && y ? 0.70710678f : 1.0f;
+    *right = x * scale;
+    *forward = y * scale;
+}
 
 /* "space", "g", "3", "mouse2", "wheel", "f5", ... -> key code; 0 if unknown. */
 static unsigned mkb_key_code(const char *s)
@@ -235,6 +252,8 @@ static int mkb_apply_kv(const char *key, const char *val)
         s_menu_value = (int)strtol(val, NULL, 0);
     } else if (!strcmp(key, "sprint_key")) {
         s_sprint_key = (unsigned short)mkb_key_code(val);
+    } else if (!strcmp(key, "breath_key")) {
+        s_breath_key = (unsigned short)mkb_key_code(val);
     } else if (!strcmp(key, "sprint_speed")) {
         d = strtod(val, NULL); if (d >= 1.0 && d <= 4.0) s_sprint_speed = (float)d;
     } else if (!strcmp(key, "sprint_time")) {
@@ -381,6 +400,13 @@ void   mkb_set_invert_y(int on)      { s_cfg.invert_y = on != 0; }
  * InterlockedExchange is the whole protocol: the input thread adds
  * with InterlockedAdd, the poll takes everything with Exchange(0). */
 static volatile LONG s_dx, s_dy;
+extern volatile LONG crate_focus;
+extern volatile DWORD crate_input_until;
+volatile LONG crate_mouse_dx;
+static int crate_owns_mouse(void)
+{
+    return crate_focus==2 && !g_input_block && (LONG)(crate_input_until-GetTickCount())>0;
+}
 static volatile LONG s_wheel;        /* wheel steps since last poll   */
 static volatile LONG s_mouse_btn;    /* 1 L, 2 R, 4 M, 8 X1, 16 X2: held */
 static volatile LONG s_mouse_click;  /* pressed since the last poll      */
@@ -389,13 +415,29 @@ static volatile unsigned char s_vk_tap[256];  /* pressed since the last poll */
 /* F6 / F7 while playing: -1 / +1 steps of the title's own field-of-view setting.
  * The title reads and clears it (mygame recomp_manual.c). */
 volatile LONG g_mkb_fov_steps;
+extern volatile int g_tp_f8;       /* recomp_manual.c: third person is on, F8 switches its aiming mode */
 volatile int g_mkb_aim_held;        /* SCOPE SWAY: the Aim button (left trigger, right mouse) is down in the merged pad state */
+volatile int g_mkb_sniper_scoped;   /* HOLD BREATH: set by the port while a sniper's scope is up */
+static volatile int s_breath_pad;   /* HOLD BREATH: the real pad's R3 is down (hidden from the game while a sniper scope is up) */
 volatile int g_mkb_fire_held;       /* RUN POSE: the Fire button (right trigger, left mouse) is down in the merged pad state */
 volatile unsigned g_mkb_last_btn;     /* ZOOMPROBE: the merged pad state of the last poll (buttons, bits 16-21 = analog A B X Y Black White, 22 LT, 23 RT) */
 volatile LONG g_mkb_zoom_steps;
 volatile int g_mkb_real_pad;          /* WHEELDIAG: 1 while XInput reports a physical pad on game port 0 */
 volatile unsigned g_mkb_rt_presses;   /* fire-rate gate: physical right-trigger presses */
+volatile int g_mkb_aimreload_on = 1;     /* RELOAD WHILE AIMING is on (read by the settings screen) */
+volatile int g_mkb_aimreload_set = -1;
+volatile int g_mkb_aimreload_block;     /* set by the game side: a reload is possible, keep Action from the game while Aim is held */
+volatile unsigned g_mkb_aimreload_press;  /* counts Action presses taken while Aim is held (see above) */   /* the settings screen asks for 0 / 1 here; taken by the next input read */
 volatile double g_mkb_gate_until_ms;    /* fire-rate gate: trigger reads released until this QPC time (ms) */
+/* FIRE MODE: the port sets g_mkb_fmode (0 auto, 1 burst of 3, 2 single) only while a sub-machine gun is in the hands, and
+ * g_mkb_fmode_shots counts the player's gun bullets. The trigger reads released once the shots made since it went down reach
+ * the limit, until it is let go. A press of the fire mode key / pad button counts in g_mkb_fmode_press (the port cycles the mode). */
+volatile int g_mkb_fmode;
+volatile unsigned g_mkb_fmode_shots;
+volatile unsigned g_mkb_fmode_press;
+volatile unsigned g_mkb_airstrike_press;        /* presses of the air strike key / pad button */
+volatile unsigned g_mkb_mount_press;            /* presses of the weapon mount key / pad button */
+volatile unsigned g_mkb_smoke_press;            /* presses of the smoke grenade key / pad button (the port throws) */
 volatile double g_mkb_inject_weapon_until_ms;   /* auto switch weapon: the console B (Change weapon) reads pressed until this QPC time (ms) */
 volatile int g_mkb_scoped;           /* set by the port while a scope is up (game fov under 60 degrees) */      /* scope zoom: wheel notches and numpad +/- in play (+ = zoom in); the port uses them only while a scope is up */
 /* GRENADE MACRO (Recomp Settings > Controls; ini grenade_macro, env RECOMP_GRENADE_MACRO). The grenade control (keys 4 / Up, or the
@@ -444,12 +486,16 @@ static volatile LONG s_thread_up;
  * bound to game actions and nothing rewrites fov_saved.txt / draw_saved.txt behind the launcher's back. */
 static int mkb_dev_keys_on(void)
 {
+#ifdef RECOMP_DEV_BUILD                             /* CMake option RECOMP_DEV_BUILD: the published game has no developer keys at all */
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("RECOMP_DEV_KEYS");
         v = (e && *e && *e != '0') ? 1 : 0;
     }
     return v;
+#else
+    return 0;
+#endif
 }
 
 static void ic_note_kb(void);
@@ -470,8 +516,12 @@ static void mkb_handle_raw(HRAWINPUT h)
         const RAWMOUSE *m = &ri->data.mouse;
 
         if (!(m->usFlags & MOUSE_MOVE_ABSOLUTE)) {
-            if (m->lLastX) InterlockedAdd(&s_dx, m->lLastX);
-            if (m->lLastY) InterlockedAdd(&s_dy, m->lLastY);
+            if (crate_owns_mouse()) {
+                if (m->lLastX) InterlockedAdd(&crate_mouse_dx,m->lLastX);
+            } else {
+                if (m->lLastX) InterlockedAdd(&s_dx, m->lLastX);
+                if (m->lLastY) InterlockedAdd(&s_dy, m->lLastY);
+            }
             ic_note_mouse(m->lLastX, m->lLastY);
         }
         if (m->usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN
@@ -650,11 +700,17 @@ int mkb_native_aim_take(float *yaw, float *pitch)
     double k;
 
     *yaw = *pitch = 0.0f;
+    if (g_input_block) {                 /* F1 panel is up: the mouse is the panel's, throw the movement away */
+        InterlockedExchange(&s_dx, 0);
+        InterlockedExchange(&s_dy, 0);
+        return 0;
+    }
     if (!mkb_enabled() || !s_thread_up || !s_active || !game_is_foreground())
         return 0;
     InterlockedExchange(&s_native_tick, (LONG)GetTickCount());
     dx = InterlockedExchange(&s_dx, 0);
     dy = InterlockedExchange(&s_dy, 0);
+    if (crate_owns_mouse()) return 1; /* drain any look input queued just before opening */
     k = 0.0022 * s_cfg.sens;
     *yaw = (float)(dx * k);
     *pitch = (float)(-dy * k);           /* raw y grows downwards */
@@ -692,6 +748,23 @@ int mkb_sprint_query(float *speed, float *secs, float *recover)
     if (mkb_enabled() && s_pad_l3 && game_is_foreground())
         return 1;
     if (!mkb_enabled() || !s_thread_up || !s_active || !code || !game_is_foreground())
+        return 0;
+    if (code < 0x100)
+        return s_vk_down[code] != 0;
+    if (code < MKB_WHEEL)
+        return (s_mouse_btn >> (code - MKB_MOUSE1)) & 1;
+    return 0;
+}
+
+/* 1 while the player holds the breath: R3 on the pad, the breath key on the keyboard. Only meaningful in a sniper's scope. */
+int mkb_breath_held(void)
+{
+    unsigned code = s_breath_key;
+    if (!g_mkb_sniper_scoped)
+        return 0;
+    if (s_breath_pad)
+        return 1;
+    if (!mkb_enabled() || !s_thread_up || !code || !game_is_foreground())
         return 0;
     if (code < 0x100)
         return s_vk_down[code] != 0;
@@ -748,11 +821,24 @@ static int game_is_foreground(void)
  * WM_SETCURSOR to DefWindowProc, which sets the class cursor), and the
  * pointer is held at the middle of the client area, where a click cannot
  * land on the title bar or another monitor. */
+static HWND hidden_wnd;         /* window whose class cursor we replaced */
+static LONG_PTR saved;          /* its cursor before                     */
+
+/* The menu pointer is changed while the game runs (F1 row Mouse cursor, mygame cursor_style.c): the window class takes the new one, or, while the
+ * aim has the blank one in place, the cursor that is put back afterwards. */
+void mkb_cursor_replace(HWND wnd, HCURSOR c)
+{
+    if (!wnd || !c)
+        return;
+    if (hidden_wnd == wnd)
+        saved = (LONG_PTR)c;
+    else
+        SetClassLongPtrA(wnd, GCLP_HCURSOR, (LONG_PTR)c);
+}
+
 static void mkb_manage_cursor(int capture)
 {
     static HCURSOR blank;
-    static HWND hidden_wnd;     /* window whose class cursor we replaced */
-    static LONG_PTR saved;      /* its cursor before                     */
     static unsigned long last;
 
     unsigned long now = GetTickCount();
@@ -2575,7 +2661,7 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
     if (tap[VK_F5]) InterlockedIncrement(&g_mkb_draw_steps);
     if (tap[VK_F6]) InterlockedDecrement(&g_mkb_fov_steps);
     if (tap[VK_F7]) InterlockedIncrement(&g_mkb_fov_steps);
-    if (tap[VK_F8] && !getenv("RECOMP_MKB_SNAPDIR")) InterlockedIncrement(&g_mkb_pin_toggles);
+    if (tap[VK_F8] && !g_tp_f8 && !getenv("RECOMP_MKB_SNAPDIR")) InterlockedIncrement(&g_mkb_pin_toggles);
     if (tap[VK_F12]) InterlockedIncrement(&g_mkb_cap_toggles);
     }
     if (mkb_dev_keys_on() && tap[VK_F8] && getenv("RECOMP_MKB_SNAPDIR")) {      /* F8: a memory snapshot by hand */
@@ -2879,6 +2965,120 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
         }
     }
 
+    {   /* FIRE MODE: the key's press (the pad's button is counted in mkb_pad_translate) and the burst / single limit */
+        static int prev_key, prev_raw, locked, prev_mode;
+        static unsigned base;
+        unsigned code = s_fmode_key;
+        int key = 0, raw = g_mkb_fire_held, mode = g_mkb_fmode;      /* the trigger as the player holds it (the rate gate above may have released it) */
+        if (code && !in_menu) {
+            if (code < 0x100)
+                key = MK_VK(code);
+            else if (code < MKB_WHEEL)
+                key = (btn >> (code - MKB_MOUSE1)) & 1;
+        }
+        if (key && !prev_key)
+            g_mkb_fmode_press++;
+        prev_key = key;
+        if (mode != prev_mode || in_menu) {         /* a new mode starts clean */
+            prev_mode = mode;
+            locked = 0;
+            base = g_mkb_fmode_shots;
+        }
+        if (mode <= 0 || in_menu || !raw) {
+            locked = 0;
+            base = g_mkb_fmode_shots;
+        } else if (!prev_raw) {
+            locked = 0;
+            base = g_mkb_fmode_shots;
+        } else if (!locked && g_mkb_fmode_shots - base >= (mode == 1 ? 3u : 1u)) {
+            locked = 1;
+        }
+        prev_raw = raw;
+        if (mode > 0 && raw && locked) {
+            pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] = 0;
+            any = 1;
+        }
+    }
+
+    {   /* AIR STRIKE: the key's press (the pad's button is counted in mkb_pad_translate) */
+        static int prev_key;
+        unsigned code = s_air_key;
+        int key = 0;
+        if (code && !in_menu) {
+            if (code < 0x100)
+                key = MK_VK(code);
+            else if (code < MKB_WHEEL)
+                key = (btn >> (code - MKB_MOUSE1)) & 1;
+        }
+        if (key && !prev_key)
+            g_mkb_airstrike_press++;
+        prev_key = key;
+    }
+
+    {   /* WEAPON MOUNT: the key's press (the pad's button is counted in mkb_pad_translate) */
+        static int prev_key;
+        unsigned code = s_mount_key;
+        int key = 0;
+        if (code && !in_menu) {
+            if (code < 0x100)
+                key = MK_VK(code);
+            else if (code < MKB_WHEEL)
+                key = (btn >> (code - MKB_MOUSE1)) & 1;
+        }
+        if (key && !prev_key)
+            g_mkb_mount_press++;
+        prev_key = key;
+    }
+
+    {   /* SMOKE GRENADE: the key's press (the pad's button is counted in mkb_pad_translate) */
+        static int prev_key;
+        unsigned code = s_smoke_key;
+        int key = 0;
+        if (code && !in_menu) {
+            if (code < 0x100)
+                key = MK_VK(code);
+            else if (code < MKB_WHEEL)
+                key = (btn >> (code - MKB_MOUSE1)) & 1;
+        }
+        if (key && !prev_key)
+            g_mkb_smoke_press++;
+        prev_key = key;
+    }
+
+    {   /* RELOAD WHILE AIMING (option state only; the reload itself is done by the game side, game_patches.c aimreload_poll) */
+        static int on = -1;
+        if (on < 0) {
+            const char *e = getenv("RECOMP_AIM_RELOAD");
+            on = !(e && e[0] == '0');
+        }
+        if (g_mkb_aimreload_set >= 0) {
+            on = g_mkb_aimreload_set;
+            g_mkb_aimreload_set = -1;
+        }
+        g_mkb_aimreload_on = on;
+        {   /* the game side says a reload is possible (g_mkb_aimreload_block): Action is then kept from the game while Aim is held,
+             * or it would drop the aim to reload; the press is counted for aimreload_poll instead */
+            static int pa;
+            int a = pState->Gamepad.bAnalogButtons[XBOX_BUTTON_A] > 100, lt = pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] > 100;
+            if (a && lt) {
+                static int dl;
+                if (dl < 10 && !pa) {
+                    dl++;
+                    fprintf(stderr, "[AIMRELOAD] Action pressed with Aim held: on %d block %d\n", on, (int)g_mkb_aimreload_block);
+                }
+            }
+            if (on && g_mkb_aimreload_block && lt && a) {
+                if (!pa)
+                    g_mkb_aimreload_press++;
+                pa = 1;
+                pState->Gamepad.bAnalogButtons[XBOX_BUTTON_A] = 0;
+                any = 1;
+            } else {
+                pa = a && pa;
+            }
+        }
+    }
+
     if (g_mkb_inject_weapon_until_ms > 0.0) {    /* AUTO-SWITCH: the game side asks for a Change weapon press */
         LARGE_INTEGER q, f;
         QueryPerformanceCounter(&q);
@@ -2952,17 +3152,27 @@ static const struct { const char *id, *label; int ctl; } k_act[MKB_ACT_COUNT] = 
     { "pause",      "Pause",             MKC_START },
     { "map",        "Mission map",       MKC_BACK },
     { "sprint",     "Sprint",            -1 },
+    { "firemode",   "Fire mode (SMG)",   -2 },
+    { "smoke",      "Smoke grenade",     -3 },
+    { "mount",      "Mount weapon",      -4 },
+    { "airstrike",  "Air strike",        -5 },
 };
 
 static const signed char k_pad_default[MKB_ACT_COUNT][2] = {
     { PB_A, -1 }, { PB_X, PB_Y }, { PB_B, -1 }, { PB_DLEFT, -1 }, { PB_LB, -1 }, { PB_RB, -1 },
     { PB_LT, -1 }, { PB_RT, -1 }, { PB_DUP, -1 }, { PB_DDOWN, -1 }, { PB_DRIGHT, -1 }, { PB_R3, -1 },
-    { PB_START, -1 }, { PB_BACK, -1 }, { PB_L3, -1 },
+    { PB_START, -1 }, { PB_BACK, -1 }, { PB_L3, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 },
 };
 
 static signed char s_pad_act[MKB_ACT_COUNT][2];
 static unsigned short s_bind_def[MKC_COUNT][4];
-static unsigned short s_sprint_key_def;
+static unsigned short s_sprint_key_def, s_fmode_key_def, s_smoke_key_def, s_mount_key_def, s_air_key_def;
+
+/* the key of a function that is not one of the game's controls (ctl -1 sprint, -2 fire mode) */
+static unsigned short *act_own_key(int ctl)
+{
+    return ctl == -5 ? &s_air_key : ctl == -4 ? &s_mount_key : ctl == -3 ? &s_smoke_key : ctl == -2 ? &s_fmode_key : &s_sprint_key;
+}
 static unsigned short s_move[4] = { 'W', 'S', 'A', 'D' };       /* forward, back, left, right */
 static const unsigned short k_move_def[4] = { 'W', 'S', 'A', 'D' };
 static int s_act_ready;
@@ -2980,6 +3190,10 @@ static void act_snapshot_defaults(void)
 {
     memcpy(s_bind_def, s_bind, sizeof s_bind_def);
     s_sprint_key_def = s_sprint_key;
+    s_fmode_key_def = s_fmode_key;
+    s_smoke_key_def = s_smoke_key;
+    s_air_key_def = s_air_key;
+    s_mount_key_def = s_mount_key;
 }
 
 int mkb_action_count(void)                { return MKB_ACT_COUNT; }
@@ -2992,8 +3206,8 @@ int mkb_action_keys(int a, unsigned short out[4])
     if (a < 0 || a >= MKB_ACT_COUNT)
         return 0;
     if (k_act[a].ctl < 0) {
-        out[0] = s_sprint_key;
-        return s_sprint_key ? 1 : 0;
+        out[0] = *act_own_key(k_act[a].ctl);
+        return out[0] ? 1 : 0;
     }
     for (j = 0; j < 4; j++)
         if (s_bind[k_act[a].ctl][j])
@@ -3011,8 +3225,9 @@ static void act_unbind_code(unsigned code, int except_act, int except_move)
         if (a == except_act)
             continue;
         if (k_act[a].ctl < 0) {
-            if (s_sprint_key == code)
-                s_sprint_key = 0;
+            unsigned short *ok = act_own_key(k_act[a].ctl);
+            if (*ok == code)
+                *ok = 0;
             continue;
         }
         for (j = 0; j < 4; j++)
@@ -3037,7 +3252,7 @@ void mkb_action_set_keys(int a, const unsigned short *keys, int n)
     for (j = 0; j < n && j < 4; j++)
         act_unbind_code(keys[j], a, -1);
     if (k_act[a].ctl < 0) {
-        s_sprint_key = n > 0 ? keys[0] : 0;
+        *act_own_key(k_act[a].ctl) = n > 0 ? keys[0] : 0;
         return;
     }
     memset(s_bind[k_act[a].ctl], 0, sizeof s_bind[0]);
@@ -3095,6 +3310,10 @@ void mkb_bindings_reset(void)
     act_init();
     memcpy(s_bind, s_bind_def, sizeof s_bind);
     s_sprint_key = s_sprint_key_def;
+    s_fmode_key = s_fmode_key_def;
+    s_smoke_key = s_smoke_key_def;
+    s_air_key = s_air_key_def;
+    s_mount_key = s_mount_key_def;
     memcpy(s_move, k_move_def, sizeof s_move);
     memcpy(s_pad_act, k_pad_default, sizeof s_pad_act);
 }
@@ -3223,7 +3442,7 @@ static int mkb_bindings_line(const char *key, const char *val)
                         ks[n++] = (unsigned short)c;
                 }
                 if (k_act[a].ctl < 0) {
-                    s_sprint_key = n ? ks[0] : 0;
+                    *act_own_key(k_act[a].ctl) = n ? ks[0] : 0;
                 } else {
                     memset(s_bind[k_act[a].ctl], 0, sizeof s_bind[0]);
                     for (j = 0; j < n; j++)
@@ -3258,18 +3477,22 @@ static int mkb_bindings_line(const char *key, const char *val)
  * toggles the pad's sprint (the game hook asks mkb_sprint_query). */
 void mkb_pad_translate(XBOX_INPUT_STATE *st)
 {
-    static int prev_sprint;
+    static int prev_sprint, prev_fm, prev_sm, prev_mt;
     unsigned char ph[MKB_PB_COUNT];
     BYTE *an;
     WORD w;
-    int a, k, sp = 0;
+    int a, k, sp = 0, fm = 0, sm = 0, mt = 0, as = 0;
     DWORD now;
 
+    s_breath_pad = 0;
     if (!st || !mkb_enabled() || !s_thread_up)
         return;
     if (mkb_in_menu()) {
         s_pad_l3 = 0;
         prev_sprint = 0;
+        prev_fm = 1;                             /* a button held through a menu is not a press */
+        prev_sm = 1;
+        prev_mt = 1;
         return;
     }
     act_init();
@@ -3281,6 +3504,10 @@ void mkb_pad_translate(XBOX_INPUT_STATE *st)
     ph[PB_LT] = an[XBOX_BUTTON_LTRIGGER];  ph[PB_RT] = an[XBOX_BUTTON_RTRIGGER];
     ph[PB_L3] = (w & XBOX_GAMEPAD_LEFT_THUMB) ? 255 : 0;
     ph[PB_R3] = (w & XBOX_GAMEPAD_RIGHT_THUMB) ? 255 : 0;
+    if (g_mkb_sniper_scoped && ph[PB_R3]) {      /* HOLD BREATH: in a sniper's scope R3 steadies the aim, not the melee */
+        s_breath_pad = 1;
+        ph[PB_R3] = 0;
+    }
     ph[PB_START] = (w & XBOX_GAMEPAD_START) ? 255 : 0;
     ph[PB_BACK] = (w & XBOX_GAMEPAD_BACK) ? 255 : 0;
     ph[PB_DUP] = (w & XBOX_GAMEPAD_DPAD_UP) ? 255 : 0;
@@ -3298,8 +3525,16 @@ void mkb_pad_translate(XBOX_INPUT_STATE *st)
                 val = ph[s_pad_act[a][k]];
         if (!val)
             continue;
-        if (ctl < 0) {
+        if (ctl == -1) {
             sp = 1;
+        } else if (ctl == -2) {
+            fm = 1;
+        } else if (ctl == -3) {
+            sm = 1;
+        } else if (ctl == -4) {
+            mt = 1;
+        } else if (ctl == -5) {
+            as = 1;
         } else if (s_ctl[ctl].analog >= 0) {
             if (val > an[s_ctl[ctl].analog])
                 an[s_ctl[ctl].analog] = val;
@@ -3314,7 +3549,22 @@ void mkb_pad_translate(XBOX_INPUT_STATE *st)
         s_pad_tick = (LONG)now;
     }
     prev_sprint = sp;
-    if (s_pad_l3 && (LONG)(now - (DWORD)s_pad_tick) > 1500)
+    if (fm && !prev_fm)                          /* a press of the fire mode button: the port cycles the mode */
+        g_mkb_fmode_press++;
+    prev_fm = fm;
+    if (sm && !prev_sm)                          /* a press of the smoke grenade button: the port throws one */
+        g_mkb_smoke_press++;
+    prev_sm = sm;
+    if (mt && !prev_mt)                          /* a press of the weapon mount button */
+        g_mkb_mount_press++;
+    prev_mt = mt;
+    {
+        static int prev_as;
+        if (as && !prev_as)                      /* a press of the air strike button */
+            g_mkb_airstrike_press++;
+        prev_as = as;
+    }
+    if (s_pad_l3 &&(LONG)(now - (DWORD)s_pad_tick) > 1500)
         s_pad_l3 = 0;                            /* the move update stopped asking */
 }
 
@@ -3326,6 +3576,34 @@ void mkb_pad_translate(XBOX_INPUT_STATE *st)
 static volatile LONG s_ic_kb_tick, s_ic_pad_tick;   /* GetTickCount of the last real input, 0 = never */
 
 int  mkb_get_icon_mode(void)         { return s_icon_mode; }
+static volatile int s_prompt_dev;               /* the device the prompts follow right now (mkb_icons_poll): 1 pad, 0 keyboard + mouse */
+
+/* The label of the control a function answers to on the device the prompts follow: the first key (Left Ctrl, Space, Mouse 4 ...) or the first
+ * pad button (R3, LB ...), upper case so the overlay font can draw it. Returns 0 when nothing is bound. */
+int mkb_prompt_label(int act, char *out, size_t n)
+{
+    unsigned short keys[4];
+    signed char pb[2];
+    size_t i;
+    out[0] = 0;
+    if (s_prompt_dev) {
+        if (mkb_pad_buttons(act, pb) > 0 && pb[0] >= 0 && pb[0] < MKB_PB_COUNT) {
+            snprintf(out, n, "%s", k_pb_id[pb[0]]);
+            for (i = 0; out[i]; i++)
+                if (out[i] >= 'a' && out[i] <= 'z')
+                    out[i] = (char)(out[i] - 32);
+            return 1;
+        }
+    }
+    if (mkb_action_keys(act, keys) > 0) {
+        mkb_key_label(keys[0], out, n);
+        for (i = 0; out[i]; i++)
+            if (out[i] >= 'a' && out[i] <= 'z')
+                out[i] = (char)(out[i] - 32);
+        return out[0] && out[0] != '-';
+    }
+    return 0;
+}
 void mkb_set_icon_mode(int m)        { s_icon_mode = m < 0 || m > 2 ? 0 : m; }
 int  mkb_get_icon_style(void)        { return s_icon_style; }
 void mkb_set_icon_style(int s)       { s_icon_style = s < 0 ? 0 : s > 4 ? 4 : s; }
@@ -3475,6 +3753,7 @@ void mkb_icons_poll(void)
         }
     }
 
+    s_prompt_dev = dev;
     in_menu = mkb_in_menu();
     memset(&v, 0, sizeof v);
     v.device = dev;

@@ -1,8 +1,8 @@
 import struct, sys
-sys.path.insert(0, r'C:\Users\nsr\AppData\Local\Temp\claude\C--Users-nsr-Downloads-xboxrecomp-0-16-0\52e4b675-681f-4674-9762-57677d5870c9\scratchpad')
+sys.path.insert(0, r'C:\Users\you\AppData\Local\Temp\claude\project\52e4b675-681f-4674-9762-57677d5870c9\scratchpad')
 from shpx import *
 from PIL import Image
-d=open(r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DATA\SHARED\UI\FE\mohfe.viv','rb').read()
+d=open(r'C:\moh-port\mygame\game\DATA\SHARED\UI\FE\mohfe.viv','rb').read()
 sheets={'helpBar':(28316564,115584),'cafela_helpbar':(457388,110720)}
 which=sys.argv[1]
 kind=sys.argv[2]
@@ -29,4 +29,4 @@ for i,(nm,o) in enumerate(zip(names,offs)):
     img=decode(x[o+hdr:o+hdr+w*h],w,h,kind)
     sheet.paste(img,((i%8)*34+1,(i//8)*34+1),img)
 sheet=sheet.resize((sheet.width*3,sheet.height*3),Image.NEAREST)
-sheet.save(r'C:\Users\nsr\AppData\Local\Temp\claude\C--Users-nsr-Downloads-xboxrecomp-0-16-0\52e4b675-681f-4674-9762-57677d5870c9\scratchpad\%s_%s.png'%(which,kind))
+sheet.save(r'C:\Users\you\AppData\Local\Temp\claude\project\52e4b675-681f-4674-9762-57677d5870c9\scratchpad\%s_%s.png'%(which,kind))

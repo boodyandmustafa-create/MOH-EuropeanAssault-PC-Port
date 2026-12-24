@@ -16,9 +16,10 @@ MEDAL OF HONOR: EUROPEAN ASSAULT - REMASTERED (PC PORT)  -  LICENSE
    (see SOURCE.txt).
 
 4. THE GAME ITSELF IS NOT PART OF THIS PACKAGE. Medal of Honor: European Assault, its name, art, music and code
-   are the property of Electronic Arts Inc. This port contains no game data; you must own the game. The
-   cover picture, the launcher music (a menu track of the game), the menu cursor image, and the fonts / language
-   files derived from the game's own are EA's property, included only to credit the game. If the owner asks for
+   are the property of Electronic Arts Inc. This port does not contain the complete game; you must own the
+   game. The cover picture, the launcher music (a menu track of the game), the menu cursor image, the fonts / language
+   files derived from the game's own, and the weapon data in mods\recomp\levelpatch (used to add weapons to the missions
+   of your own copy) are or contain EA's property. No complete mission file is included. If the owner asks for
    them to be removed, they will be removed.
 
 5. Not affiliated with, endorsed by or sponsored by Electronic Arts. All trademarks belong to their owners.

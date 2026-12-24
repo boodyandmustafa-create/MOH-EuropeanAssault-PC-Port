@@ -18,14 +18,21 @@ OUT = os.path.join(ROOT, "github_repo", "source")
 
 SKIP_DIRS = {"ar", "build", "build_pgi", "build_train", "backups", "game", "xboxdata", "captures", "screenshots", "shader_cache",
              "tex_dump", "tools_dbg", "__pycache__", ".git", "release", "out", "bin", "art", "music", "DATA", "textures",
-             "sounds", "HDFont", "screenfx"}
+             "sounds", "HDFont", "screenfx",
+             "hold_editor", "lighting", "tree_preview", "preview"}   # tool pages with models / pictures taken from the game's levels
 SKIP_EXT = {".exe", ".pdb", ".obj", ".o", ".lib", ".dll", ".zip", ".bmp", ".png", ".jpg", ".jpeg", ".wav", ".dds", ".gif",
-            ".mp4", ".ilk", ".exp", ".pkl", ".cso", ".log"}
+            ".mp4", ".ilk", ".exp", ".pkl", ".cso", ".log",
+            ".bin", ".blend", ".blend1", ".jsonl", ".ico"}   # meshes and scenes out of the game's files, the launcher icon (cover art)
+TOOL_SKIP_EXT = {".html", ".json", ".js"}   # in mygame\\tools: generated preview pages and their data
 KEEP_PNG = set()
 
 
 def want(path, name):
     ext = os.path.splitext(name)[1].lower()
+    if ext.startswith(".pre_") or re.match(r"_[a-z]?\.py$", name):      # backups and scratch files
+        return False
+    if ext in TOOL_SKIP_EXT and os.path.normcase(path).startswith(os.path.normcase(HERE)):
+        return False
     if ext in SKIP_EXT and name not in KEEP_PNG:
         return False
     if re.match(r"(play_.*|shot_probe_.*|reload_probe_.*|ai_.*|dump_.*|tex_dump.*)\.(txt|bat|log)$", name) and name != "play_ai_log.bat":
@@ -44,6 +51,45 @@ def copy_tree(src, dst, extra_skip=()):
             d = os.path.join(dst, rel, f) if rel != "." else os.path.join(dst, f)
             os.makedirs(os.path.dirname(d), exist_ok=True)
             shutil.copy2(s, d)
+
+
+def clean_paths():
+    """The author's own folders are replaced in every text file, then the whole tree is checked."""
+    proj = os.path.basename(ROOT)
+    user = os.path.basename(os.path.expanduser("~"))
+    sep = r"(\\\\|\\|/)"
+    subs = [(re.compile(r"(?i)\bC:" + sep + "Users" + sep + re.escape(user) + sep + "Downloads" + sep + re.escape(proj)), r"C:\1moh-port"),
+            (re.compile(r"(?i)/c/Users/" + re.escape(user) + "/Downloads/" + re.escape(proj)), "/c/moh-port"),
+            (re.compile(r"(?i)\bC:" + sep + "Users" + sep + re.escape(user) + r"\b"), r"C:\1Users\2you"),
+            (re.compile(r"(?i)/c/Users/" + re.escape(user) + r"\b"), "/c/Users/you"),
+            (re.compile(r"(?i)C--Users-" + re.escape(user) + r"-[A-Za-z0-9-]*"), "project")]
+    left = re.compile(r"(?i)users[\\/-]+" + re.escape(user) + r"\b")
+    changed, bad = 0, []
+    for dp, dn, fn in os.walk(OUT):
+        for f in fn:
+            p = os.path.join(dp, f)
+            raw = open(p, "rb").read()
+            if len(raw) > 4 << 20:
+                bad.append("too big: " + p)
+            if b"\0" in raw:
+                continue
+            try:
+                t = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                t = raw.decode("latin-1")
+                enc = "latin-1"
+            else:
+                enc = "utf-8"
+            n = t
+            for rx, to in subs:
+                n = rx.sub(to, n)
+            if n != t:
+                open(p, "wb").write(n.encode(enc))
+                changed += 1
+            if left.search(n):
+                bad.append("user path left: " + p)
+    print("paths cleaned in", changed, "files")
+    assert not bad, bad
 
 
 def main():
@@ -122,6 +168,7 @@ def main():
         fh.write("\n".join(rows) + "\n")
     for f in os.listdir(os.path.join(HERE, "source_docs")):
         shutil.copy2(os.path.join(HERE, "source_docs", f), OUT)
+    clean_paths()
     print("staged", OUT, "| marked gen edits:", len(rows))
 
 

@@ -25,6 +25,7 @@
 #include "apu_state.h"
 #include "fpconv.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -305,9 +306,238 @@ void apu_stereo_width_set(int pct)
     s_width = pct <= 0 ? 0.0f : 1.0f;
 }
 
+/* ECHO (room sound). The game thread (echo.c) casts a few rays round the player and publishes how enclosed the place is (0 open air .. 1 closed
+ * room), its size in metres and a reverb time. Two parts, both mixed over the final stereo:
+ *  1. REVERB: a smooth 8-line feedback delay network (Householder matrix, slowly modulated delays, a damping filter in every loop so the highs die
+ *     first, input diffusion, a 150 Hz .. 6 kHz band on the wet signal). This replaces the old Freeverb combs, which rang metallic and harsh.
+ *  2. REPEATS: a real echo, a ping-pong delay (left, right, left ...) where each repeat is quieter and darker than the one before, so a spoken
+ *     word comes back as a fading "bla, bla, bla". The delay follows the room size; the level follows the enclosure squared (closed rooms only).
+ * Level: 0 Off, 1 Low, 2 Medium, 3 High (ini echo, RECOMP_ECHO). Nothing is processed at level 0. */
+#define RV_N 8
+#define RV_DL 4096
+#define RV_PRE 4096
+#define EC_DL 32768
+static const int   k_rv_len[RV_N] = { 1031, 1327, 1523, 1801, 2111, 2437, 2749, 3079 };      /* primes: 21 .. 64 ms */
+static const float k_rv_rate[RV_N] = { 0.31f, 0.43f, 0.37f, 0.53f, 0.29f, 0.47f, 0.41f, 0.59f };   /* delay wobble, Hz */
+static const int   k_rv_apl[4] = { 142, 107, 379, 277 };
+static const float k_rv_sl[RV_N] = { 1, 1, -1, -1, 1, 1, -1, -1 }, k_rv_sr[RV_N] = { 1, -1, 1, -1, -1, 1, -1, 1 };
+static float s_rv_line[RV_N][RV_DL], s_rv_lp[RV_N], s_rv_ph[RV_N], s_rv_g[RV_N];
+static float s_rv_ap[4][512], s_rv_pre[RV_PRE];
+static int   s_rv_ai[4], s_rv_w, s_rv_pi, s_rv_clear = 1;
+static float s_rv_in = 0.3f, s_rv_rt_cur = -1.0f, s_rv_wet, s_rv_pd = 200.0f, s_rv_lo[2], s_rv_hi[2];
+static float s_ec_bl[EC_DL], s_ec_br[EC_DL], s_ec_lpl, s_ec_lpr, s_ec_amt, s_ec_dl = 9600.0f;
+static int   s_ec_w;
+/* The echo is fed from a SEND bus, not from the dry mix: apu_vp.c adds every voice to g_apu_echo_send[] scaled by its class, so each kind of
+ * sound has its own echo level. Classes: 0 dialogue (the software-mix ring's centre bin), 1 music (the ring's other bins), 2 effects (every
+ * hardware voice: shots, steps, grenades). Percent, ini echo_dialogue / echo_music / echo_fx, env RECOMP_ECHO_DIALOGUE / _MUSIC / _FX. */
+float g_apu_echo_send[NUM_SAMPLES_PER_FRAME];
+static volatile float s_echo_cls[3] = { -1.0f, -1.0f, -1.0f };
+float apu_echo_cls(int c)
+{
+    if (s_echo_cls[c] < 0.0f) {
+        static const char *k_env[3] = { "RECOMP_ECHO_DIALOGUE", "RECOMP_ECHO_MUSIC", "RECOMP_ECHO_FX" };
+        static const int k_def[3] = { 150, 0, 60 };
+        const char *e = getenv(k_env[c]);
+        int v = e && *e ? atoi(e) : k_def[c];
+        s_echo_cls[c] = (float)(v < 0 ? 0 : v > 300 ? 300 : v) / 100.0f;
+    }
+    return s_echo_cls[c];
+}
+int  apu_echo_cls_get(int c) { return (int)(apu_echo_cls(c) * 100.0f + 0.5f); }
+void apu_echo_cls_set(int c, int pct) { s_echo_cls[c] = (float)(pct < 0 ? 0 : pct > 300 ? 300 : pct) / 100.0f; }
+static volatile int   s_echo_level = -1;
+static volatile float s_echo_room = 0.0f, s_echo_size = 6.0f, s_echo_rt = 0.5f;
+int apu_echo_get(void)
+{
+    if (s_echo_level < 0) {
+        const char *e = getenv("RECOMP_ECHO");
+        int v = e && *e ? atoi(e) : 2;
+        s_echo_level = v < 0 ? 0 : v > 3 ? 3 : v;
+    }
+    return s_echo_level;
+}
+void apu_echo_set(int lv) { s_echo_level = lv < 0 ? 0 : lv > 3 ? 3 : lv; }
+/* room: 0..1 enclosure, size_m: mean distance to the walls, rt60: seconds */
+void apu_echo_room(float room, float size_m, float rt60)
+{
+    s_echo_room = room < 0.0f ? 0.0f : room > 1.0f ? 1.0f : room;
+    s_echo_size = size_m;
+    s_echo_rt = rt60;
+}
+
+/* once per 32-sample frame: smooth the levels, refresh the loop gains when the reverb time moved. Returns 1 when the effect runs. */
+static int rv_prepare(void)
+{
+    static const float k_lv[4] = { 0.0f, 0.5f, 1.0f, 1.6f };
+    int lv = apu_echo_get();
+    float room = s_echo_room, rt = s_echo_rt, pd, dl, tw, te;
+    tw = k_lv[lv] * 0.50f * room;                           /* reverb level */
+    te = k_lv[lv] * 0.55f * room * room;                    /* repeats: closed rooms only */
+    s_rv_wet += (tw - s_rv_wet) * 0.02f;
+    s_ec_amt += (te - s_ec_amt) * 0.02f;
+    if (lv == 0 && s_rv_wet < 0.0005f && s_ec_amt < 0.0005f) {
+        if (!s_rv_clear) {
+            memset(s_rv_line, 0, sizeof s_rv_line); memset(s_rv_ap, 0, sizeof s_rv_ap); memset(s_rv_pre, 0, sizeof s_rv_pre);
+            memset(s_rv_lp, 0, sizeof s_rv_lp); memset(s_ec_bl, 0, sizeof s_ec_bl); memset(s_ec_br, 0, sizeof s_ec_br);
+            s_rv_lo[0] = s_rv_lo[1] = s_rv_hi[0] = s_rv_hi[1] = s_ec_lpl = s_ec_lpr = 0.0f;
+            s_rv_clear = 1;
+        }
+        return 0;
+    }
+    s_rv_clear = 0;
+    rt = rt < 0.2f ? 0.2f : rt > 2.5f ? 2.5f : rt;
+    if (fabsf(rt - s_rv_rt_cur) > 0.005f) {
+        float gm = 0.0f;
+        int i;
+        s_rv_rt_cur = rt;
+        for (i = 0; i < RV_N; i++) {
+            s_rv_g[i] = powf(10.0f, -3.0f * (float)k_rv_len[i] / (rt * 48000.0f));
+            gm += s_rv_g[i];
+        }
+        gm /= (float)RV_N;
+        s_rv_in = sqrtf(1.0f - gm * gm);                    /* wet RMS = dry RMS at wet 1 */
+    }
+    pd = 2.0f * s_echo_size / 343.0f * 48000.0f * 0.5f;     /* first wall bounce */
+    pd = pd < 96.0f ? 96.0f : pd > 2000.0f ? 2000.0f : pd;
+    s_rv_pd += (pd - s_rv_pd) * 0.01f;
+    dl = (0.09f + 0.012f * s_echo_size) * 48000.0f;         /* time between repeats: 0.12 s in a closet, 0.33 s at 20 m */
+    dl = dl < 5300.0f ? 5300.0f : dl > 21000.0f ? 21000.0f : dl;
+    s_ec_dl += (dl - s_ec_dl) * 0.002f;                     /* slow, so a change of room does not bend the pitch */
+    return 1;
+}
+static inline void rv_sample(float *left, float *right, float in)
+{
+    float x, o[RV_N], sum = 0.0f, wl = 0.0f, wr = 0.0f, a, el, er, fl, fr;
+    int i, k, rp = (s_rv_pi - (int)s_rv_pd) & (RV_PRE - 1);
+
+    /* --- reverb --- */
+    s_rv_pre[s_rv_pi] = in;
+    x = s_rv_pre[rp] + 1e-20f;
+    s_rv_pi = (s_rv_pi + 1) & (RV_PRE - 1);
+    for (k = 0; k < 4; k++) {                               /* input diffusion: smears the clicks of a shot into a cloud */
+        int j = s_rv_ai[k];
+        float b = s_rv_ap[k][j], y = b - 0.6f * x;
+        s_rv_ap[k][j] = x + 0.6f * b;
+        if (++s_rv_ai[k] >= k_rv_apl[k]) s_rv_ai[k] = 0;
+        x = y;
+    }
+    for (i = 0; i < RV_N; i++) {
+        float d = (float)k_rv_len[i] + 6.0f * sinf(s_rv_ph[i]), f, v;
+        int di = (int)d, p0, p1;
+        f = d - (float)di;
+        p0 = (s_rv_w - di) & (RV_DL - 1);
+        p1 = (p0 - 1) & (RV_DL - 1);
+        v = s_rv_line[i][p0] * (1.0f - f) + s_rv_line[i][p1] * f;
+        s_rv_ph[i] += 6.2831853f * k_rv_rate[i] / 48000.0f;
+        if (s_rv_ph[i] > 6.2831853f) s_rv_ph[i] -= 6.2831853f;
+        s_rv_lp[i] += 0.6f * (v - s_rv_lp[i]);              /* damping: each trip round the loop loses some highs */
+        o[i] = s_rv_lp[i] * s_rv_g[i];
+        sum += o[i];
+    }
+    sum *= 0.25f;                                           /* Householder: x - 2/N * sum(x), energy preserving */
+    for (i = 0; i < RV_N; i++) {
+        s_rv_line[i][s_rv_w] = o[i] - sum + x * s_rv_in * ((i & 1) ? -1.0f : 1.0f) * 0.7071f;
+        wl += k_rv_sl[i] * o[i];
+        wr += k_rv_sr[i] * o[i];
+    }
+    s_rv_w = (s_rv_w + 1) & (RV_DL - 1);
+    wl *= 0.3536f; wr *= 0.3536f;
+    s_rv_lo[0] += 0.02f * (wl - s_rv_lo[0]); wl -= s_rv_lo[0];     /* low cut ~150 Hz: no mud */
+    s_rv_lo[1] += 0.02f * (wr - s_rv_lo[1]); wr -= s_rv_lo[1];
+    s_rv_hi[0] += 0.55f * (wl - s_rv_hi[0]); wl = s_rv_hi[0];      /* high cut ~6 kHz: no hiss, no harshness */
+    s_rv_hi[1] += 0.55f * (wr - s_rv_hi[1]); wr = s_rv_hi[1];
+
+    /* --- repeats: ping-pong, every pass quieter (x0.5) and darker --- */
+    a = s_ec_dl;
+    {
+        int di = (int)a, p0, p1;
+        float f = a - (float)di;
+        p0 = (s_ec_w - di) & (EC_DL - 1);
+        p1 = (p0 - 1) & (EC_DL - 1);
+        el = s_ec_bl[p0] * (1.0f - f) + s_ec_bl[p1] * f;
+        er = s_ec_br[p0] * (1.0f - f) + s_ec_br[p1] * f;
+    }
+    s_ec_lpl += 0.45f * (el - s_ec_lpl);
+    s_ec_lpr += 0.45f * (er - s_ec_lpr);
+    fl = in * 0.7f + s_ec_lpr * 0.5f + 1e-20f;              /* the right repeat feeds the left one ... */
+    fr = s_ec_lpl * 0.5f + 1e-20f;                          /* ... and the left feeds the right: left, right, left ... */
+    s_ec_bl[s_ec_w] = fl;
+    s_ec_br[s_ec_w] = fr;
+    s_ec_w = (s_ec_w + 1) & (EC_DL - 1);
+
+    *left  += s_rv_wet * wl + s_ec_amt * s_ec_lpl;
+    *right += s_rv_wet * wr + s_ec_amt * s_ec_lpr;
+}
+
+/* HEADPHONE SURROUND. The game mixes every sound over six bins (FL FR FC LFE RL RR). The plain stereo fold sends a rear sound to one ear at -3 dB, so
+ * front and back sound the same. Here each bin becomes a virtual speaker round the head (FL -30, FR +30, FC 0, RL -110, RR +110 degrees) and each speaker
+ * is rendered to two ears with the cues the brain uses: the far ear hears it later (a fractional delay, the Woodworth head model), duller (a one-pole
+ * low-pass, the head's shadow) and quieter; a speaker behind is also darkened a little and made quieter (the ear's own shadow), which is what tells
+ * front from back. Level 0 off, 1 low .. 3 high = how much of the result replaces the plain fold. Five delay lines, a few multiply-adds per sample. */
+static volatile int s_hp_level = -1;
+int apu_surround_get(void)
+{
+    if (s_hp_level < 0) {
+        const char *e = getenv("RECOMP_SURROUND");
+        int v = e && *e ? atoi(e) : 0;
+        s_hp_level = v < 0 ? 0 : v > 3 ? 3 : v;
+    }
+    return s_hp_level;
+}
+void apu_surround_set(int v) { s_hp_level = v < 0 ? 0 : v > 3 ? 3 : v; }
+
+typedef struct {
+    int   bin, rear, side;          /* side: -1 left speaker, +1 right speaker */
+    float dly, af, gf, ar, gr;      /* far-ear delay (samples), far low-pass coef, far gain, rear low-pass coef, rear gain */
+    float dl[64], zf, zr;
+    int   w;
+} HpSpk;
+static HpSpk s_hp[4];
+static int   s_hp_ready;
+static void hp_setup(void)
+{
+    static const int   bins[4] = { 0, 1, 4, 5 };
+    static const float azd[4]  = { -30.0f, 30.0f, -110.0f, 110.0f };
+    int k;
+    for (k = 0; k < 4; k++) {
+        HpSpk *s = &s_hp[k];
+        float a = azd[k] * 0.0174533f, sn = sinf(a), as = fabsf(sn), phi = asinf(as);
+        memset(s, 0, sizeof *s);
+        s->bin = bins[k]; s->rear = k >= 2; s->side = azd[k] < 0.0f ? -1 : 1;
+        s->dly = 0.000255f * (as + phi) * 48000.0f;
+        s->af  = expf(-6.2831853f * (12000.0f - 10000.0f * as) / 48000.0f);
+        s->gf  = 1.0f - 0.4f * as;
+        s->ar  = expf(-6.2831853f * 5500.0f / 48000.0f);
+        s->gr  = s->rear ? 0.85f : 1.0f;
+    }
+    s_hp_ready = 1;
+}
+static void hp_render(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], int i, float *hl, float *hr)
+{
+    int k;
+    float l = 0.7071f * mixbins[2][i] + 0.5f * mixbins[3][i], r = l;
+    for (k = 0; k < 4; k++) {
+        HpSpk *s = &s_hp[k];
+        float x = mixbins[s->bin][i], fe, pos, fr;
+        int i0, i1;
+        if (s->rear) { s->zr += (1.0f - s->ar) * (x - s->zr); x = s->zr; }
+        s->dl[s->w & 63] = x;
+        pos = (float)s->w - s->dly;
+        i0 = (int)floorf(pos); fr = pos - (float)i0; i1 = i0 + 1;
+        fe = s->dl[i0 & 63] * (1.0f - fr) + s->dl[i1 & 63] * fr;
+        s->zf += (1.0f - s->af) * (fe - s->zf);
+        fe = s->zf * s->gf * s->gr;
+        x *= s->gr;
+        s->w++;
+        if (s->side < 0) { l += x; r += fe; } else { r += x; l += fe; }
+    }
+    *hl = l; *hr = r;
+}
+
 void mcpx_apu_dsp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
+    int rv_on = rv_prepare();
     if (s_width < 0.0f) (void)apu_stereo_width_get();
     /* Bypass DSP: take mixbin 0 (front-left) and mixbin 1 (front-right)
      * and write them directly to the monitor frame buffer as the final
@@ -373,6 +603,16 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
                         if (b & 1) right += mixbins[b][i];
                         else       left  += mixbins[b][i];
                     }
+                    if (apu_surround_get() > 0) {
+                        static const float mixv[4] = { 0.0f, 0.5f, 0.8f, 1.0f };
+                        float s = mixv[apu_surround_get() & 3], hl, hr, ex_l = 0.0f, ex_r = 0.0f;
+                        int b;
+                        if (!s_hp_ready) hp_setup();
+                        hp_render(mixbins, i, &hl, &hr);
+                        for (b = 6; b < NUM_MIXBINS; ++b) { if (b & 1) ex_r += mixbins[b][i]; else ex_l += mixbins[b][i]; }
+                        left  += s * (hl + ex_l - left);
+                        right += s * (hr + ex_r - right);
+                    }
                 } else {
                     for (int b = 0; b < NUM_MIXBINS; ++b) {
                         if (b & 1) right += mixbins[b][i];
@@ -392,6 +632,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
                 left = m + s;
                 right = m - s;
             }
+            if (rv_on) rv_sample(&left, &right, g_apu_echo_send[i]);
 
             /* Clamp to [-1, 1] range */
             if (left > 1.0f) left = 1.0f;
@@ -420,6 +661,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
         }
     }
 
+    memset(g_apu_echo_send, 0, sizeof g_apu_echo_send);     /* the echo send bus is rebuilt every frame */
     g_dbg.gp.cycles = 0;
     g_dbg.ep.cycles = 0;
 }

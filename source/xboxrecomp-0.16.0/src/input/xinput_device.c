@@ -59,6 +59,33 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
 
 static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS] = { FALSE };
 static DWORD g_last_packet[XBOX_MAX_CONTROLLERS] = { 0 };
+/* The lock reads the mapped Action and look stick after keyboard/pad merge. */
+volatile LONG crate_focus, crate_axis, crate_use, crate_cancel;
+volatile DWORD crate_input_until;
+static void crate_input(XBOX_INPUT_STATE *state)
+{
+    static int held;
+    XBOX_GAMEPAD *p=&state->Gamepad;
+    int down=p->bAnalogButtons[XBOX_BUTTON_A]>30;
+    int focus=crate_focus;
+    if(focus && (LONG)(crate_input_until-GetTickCount())>0){
+        DWORD pid=0;
+        GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+        if(pid!=GetCurrentProcessId()){InterlockedExchange(&crate_cancel,1);return;}
+        down |= (GetAsyncKeyState('E')&0x8000)!=0;
+        if(down&&!held) InterlockedExchange(&crate_use,1);
+        p->bAnalogButtons[XBOX_BUTTON_A]=0;
+        if(focus==2){
+            if(p->wButtons&XBOX_GAMEPAD_BACK || p->bAnalogButtons[XBOX_BUTTON_B]>30 || (GetAsyncKeyState(VK_BACK)&0x8000))
+                InterlockedExchange(&crate_cancel,1);
+            crate_axis=p->sThumbRX;
+            p->wButtons &= XBOX_GAMEPAD_START;
+            memset(p->bAnalogButtons,0,sizeof p->bAnalogButtons);
+            p->sThumbLX=p->sThumbLY=p->sThumbRX=p->sThumbRY=0;
+        }
+    } else crate_axis=0;
+    held=down;
+}
 
 /* The keyboard on port 0 (RECOMP_KEYBOARD=1) comes from keyboard.c, shared
  * with the SDL backend; the GDI window in fb_present.c records the keys. */
@@ -98,19 +125,32 @@ volatile int g_pad_rt_down;   /* the right trigger of port 0 as the game last re
 static DWORD input_get_state(DWORD dwPort, XBOX_INPUT_STATE *pState);
 
 extern volatile int g_recomp_rt_last, g_recomp_input_log, g_recomp_dup_down;
+volatile DWORD g_stg_release_until;
+volatile int g_stg_input;
+volatile unsigned g_stg_masked;
 extern volatile unsigned g_recomp_dup_press, g_recomp_b_press, g_recomp_a_press;
 void (*g_xbox_input_filter)(XBOX_INPUT_STATE *pState);
 volatile long g_input_block;                 /* the settings overlay owns the input */
 volatile unsigned long g_input_inject_b_until;
 
+volatile int winter_mp_run[4];
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     DWORD r = input_get_state(dwPort, pState);
+    if(dwPort>0 && dwPort<4){
+        static int down[4];
+        int ok=pState && r==ERROR_SUCCESS && !g_input_block;
+        int click=ok && (pState->Gamepad.wButtons & XBOX_GAMEPAD_LEFT_THUMB);
+        if(!ok || pState->Gamepad.sThumbLY<4500) winter_mp_run[dwPort]=0;
+        else if(click && !down[dwPort]) winter_mp_run[dwPort]=!winter_mp_run[dwPort];
+        down[dwPort]=click;
+    }
     if (dwPort == 0)
         mkb_icons_poll();
     if (dwPort == 0 && pState && r == ERROR_SUCCESS) {
         if (g_xbox_input_filter && !g_input_block)
             g_xbox_input_filter(pState);
+        if (!g_input_block) crate_input(pState);
         if (g_input_block) {
             memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
         } else if ((long)(g_input_inject_b_until - GetTickCount()) > 0) {
@@ -123,6 +163,12 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         static unsigned short wprev;
         static unsigned char aprev[8];
         int d = (pState->Gamepad.wButtons & 1) != 0, b = pState->Gamepad.bAnalogButtons[XBOX_BUTTON_B] > 40, k;
+        g_stg_input=pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER];
+        if(g_stg_release_until && (LONG)(g_stg_release_until-GetTickCount())>0 && g_stg_input>40){
+            pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER]=0;
+            pState->dwPacketNumber++;
+            g_stg_masked++;
+        }
         g_recomp_rt_last = pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER];
         if (d && !g_recomp_dup_down)
             g_recomp_dup_press++;

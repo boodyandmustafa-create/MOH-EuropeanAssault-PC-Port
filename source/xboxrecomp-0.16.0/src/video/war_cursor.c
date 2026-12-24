@@ -668,4 +668,43 @@ HCURSOR recomp_war_cursor(void)
     return cur;
 }
 
+/* A cursor style picked at run time (mygame cursor_style.c): path = a picture / .cur, NULL = the original one. Applies at once. */
+extern void mkb_cursor_replace(HWND wnd, HCURSOR c);
+extern void *xbox_FramebufferWindowHwnd(void);
+void recomp_war_cursor_choose(const char *path)
+{
+    static HCURSOR custom;
+    HCURSOR n = path && path[0] ? cursor_from_file(path) : NULL, old = custom;
+    HWND w = (HWND)xbox_FramebufferWindowHwnd();
+    if (!n)
+        n = recomp_war_cursor();
+    if (!n)
+        n = LoadCursorA(NULL, IDC_ARROW);
+    custom = (path && path[0]) ? n : NULL;
+    if (w) {
+        HCURSOR cur_now = GetCursor();
+        mkb_cursor_replace(w, n);
+        if (cur_now && cur_now == old) {                /* the pointer is showing right now: change it without waiting for a move */
+            POINT p;
+            RECT r;
+            if (GetCursorPos(&p) && GetClientRect(w, &r)) {
+                ScreenToClient(w, &p);
+                if (PtInRect(&r, p))
+                    SetCursor(n);
+            }
+        }
+    }
+    if (old && old != n)
+        DestroyCursor(old);
+}
+
+/* Called once the window exists: puts the saved cursor style on it. */
+extern const char *game_cursor_style_path(void);                 /* mygame cursor_style.c */
+void recomp_war_cursor_startup(void)
+{
+    const char *p = game_cursor_style_path();
+    if (p && p[0])
+        recomp_war_cursor_choose(p);
+}
+
 #endif

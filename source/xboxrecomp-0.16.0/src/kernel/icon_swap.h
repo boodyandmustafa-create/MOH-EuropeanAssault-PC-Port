@@ -15,6 +15,7 @@
 #define XBOXRECOMP_ICON_SWAP_H
 
 #include <stdint.h>
+#include <wchar.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,7 +56,7 @@ int icon_swap_fill(int ic, uint32_t *dst, uint32_t w, uint32_t h);
 int icon_swap_match_sheet(uint32_t w, uint32_t h, uint32_t fmt, uint64_t hash);
 int icon_swap_fill_sheet(uint32_t *dst, uint32_t w, uint32_t h);
 
-/* Sharp icons: when mods\buttons holds the button sheets (xbox.png ...), an icon texture (a match result, 100 = the prompt
+/* Sharp icons: when mods\recomp\buttons holds the button sheets (xbox.png ...), an icon texture (a match result, 100 = the prompt
  * sheet) is laid out at icon_swap_hires_size (128 px per cell instead of 32) and level 0 is filled by icon_swap_fill_hires
  * (always 1 on success; the caller makes the other mips). hires_ok = the sheets are there. */
 int icon_swap_hires_ok(void);
@@ -68,7 +69,13 @@ int icon_swap_fill_hires(int code, uint32_t *dst, uint32_t w, uint32_t h);
 uint32_t *texmod_load(uint64_t hash, uint32_t *w, uint32_t *h);
 int texmod_has(uint64_t hash);                      /* a picture for this hash exists (the HUD run icon needs its sheet) */
 void texmod_downsample(const uint32_t *src, uint32_t sw, uint32_t sh, uint32_t *dst);
-uint32_t *stain_atlas_load(uint32_t *w, uint32_t *h);   /* mods\blood\atlas.png (blood_stain.c), straight ARGB malloc or NULL */
+uint32_t *stain_atlas_load(uint32_t *w, uint32_t *h);   /* mods\recomp\blood\atlas.png (blood_stain.c), straight ARGB malloc or NULL */
+uint32_t *heal_atlas_load(uint32_t *w, uint32_t *h);    /* mods\recomp\heal\heal_atlas.png (nv2a_gpu.c sprites), straight ARGB malloc or NULL */
+uint32_t *heal_bandage_load(uint32_t *w, uint32_t *h);  /* mods\recomp\heal\bandage.png (the heal bandage's gauze), straight ARGB malloc or NULL */
+uint32_t *heal_syringe_load(uint32_t *w, uint32_t *h);  /* mods\recomp\heal\syringe.png (nv2a_pb_exec.c, the heal syringe), straight ARGB malloc or NULL */
+/* Packed roughness/metallic/normal map for the first-person weapon: mods\recomp\weaponmat\<file>, straight ARGB malloc or NULL.
+ * Kept out of the hash-scanned mods\textures folder so it can never replace an albedo. */
+uint32_t *weaponmat_load(const char *file, uint32_t *w, uint32_t *h);
 /* The same pictures loaded by worker threads, mip chain included (see icon_swap.c). 0 = none for this hash, 1 = not
  * ready yet, 2 = ready: *buf (malloc, the caller's) holds every level, level 0 = *w x *h, *total texels in all;
  * 3 = could not be read. A ready picture bigger than max_bytes is left for a later call. */
@@ -76,6 +83,14 @@ int texmod_async_take(uint64_t hash, uint64_t max_bytes, uint32_t **buf, uint32_
 
 /* Executor thread: write a decoded texture to the dump folder (RECOMP_TEX_DUMP), once per hash. */
 void icon_swap_dump(const uint32_t *argb, uint32_t w, uint32_t h, uint32_t fmt, uint64_t hash);
+/* Every file path the game opens (kernel_file.c, wide). With the dump on, a level's level_a.str starts writing that level's
+ * own textures to tex_dump\<code> - <name>\ (see icon_swap.c); icon_swap_dump then only keeps what no game file holds. */
+void icon_swap_dump_path(const wchar_t *path);
+/* Recomp Settings "Extract all textures": every level and the shared art to tex_dump, from the files on disk (a thread). Returns 1 when
+ * started. _status: 0 idle, 1 running, 2 finished; steps done / total, new files written. */
+int icon_swap_dump_all(int as_dds);
+int icon_swap_dump_all_status(int *done, int *total, int *written);
+extern volatile uint32_t g_movie_last_tick;       /* GetTickCount() of the last movie frame callback, 0 = none yet */
 
 #ifdef __cplusplus
 }

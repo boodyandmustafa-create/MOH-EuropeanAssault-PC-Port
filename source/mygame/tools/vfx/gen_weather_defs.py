@@ -3,7 +3,7 @@ dust ones) from every level_a.str and writes src/weather_defs.h (names relative 
 explosion defs). Usage: python gen_weather_defs.py"""
 import glob, re, os
 
-root = r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame'
+root = r'C:\moh-port\mygame'
 names = set()
 pat = re.compile(rb'file:.z:.moh4.data.shared.vfx.(prefabs.[A-Za-z0-9_\\/]*(?:rain|weather)[A-Za-z0-9_]*\.xdd)', re.I)
 for f in glob.glob(os.path.join(root, 'game', 'DATA', '*', '*', 'level_a.str')):

@@ -1,5 +1,5 @@
 import sys, re
-sys.path.insert(0, r'C:\Users\nsr\AppData\Local\Temp\claude\C--Users-nsr-Downloads-xboxrecomp-0-16-0\59a4f805-b616-4f02-9e26-c1442ad4b200\scratchpad')
+sys.path.insert(0, r'C:\Users\you\AppData\Local\Temp\claude\project\59a4f805-b616-4f02-9e26-c1442ad4b200\scratchpad')
 from handler import load_func, cases, body_summary
 
 fname, sub = sys.argv[1], sys.argv[2]

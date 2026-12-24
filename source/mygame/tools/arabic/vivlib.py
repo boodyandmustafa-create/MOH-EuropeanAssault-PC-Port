@@ -64,7 +64,7 @@ def build_viv(files, orig=None):
 
 
 if __name__ == "__main__":
-    root = r"C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DATA"
+    root = r"C:\moh-port\mygame\game\DATA"
     bad = 0
     for dp, dn, fn in os.walk(root):
         for f in fn:

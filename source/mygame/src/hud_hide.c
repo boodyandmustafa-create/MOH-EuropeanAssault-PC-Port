@@ -18,6 +18,8 @@
 #include <ctype.h>
 
 int game_save_root_w(WCHAR *out, DWORD n);
+extern int game_hitstyle_available(void);                                 /* hit_style.c */
+extern void game_hitstyle_geometry(int *w, int *h, int *radius);
 
 enum { OP_LINK, OP_OWN, OP_ALPHA, OP_REPARENT };
 typedef struct { int file; int op; const char *name; const char *arg; } HhOp;   /* file 0 = shared\hud2.xml, 1 = SP\hud2.xml */
@@ -108,6 +110,7 @@ int hudhide_count(void)                  { return HH_N; }
 const char *hudhide_label(int i)         { return k_items[i].label; }
 const char *hudhide_tip(int i)           { return k_items[i].tip; }
 int hudhide_get(int i)                   { hh_init(); return i >= 0 && i < HH_N ? s_hide[i] : 0; }
+int hudhide_ring_hidden(void)            { hh_init(); return s_hide[hh_idx("healthring")]; }   /* armor.c: no grey layer over a hidden ring */
 void hudhide_set(int i, int v)           { hh_init(); if (i >= 0 && i < HH_N) { s_hide[i] = v ? 1 : 0; hh_cells(); } }
 
 void hudhide_ini_write(FILE *f)
@@ -265,7 +268,7 @@ void hudhide_rewrite(const WCHAR *rel, WCHAR *host, DWORD host_size)
 {
     static const WCHAR *k_tail[2] = { L"DATA\\HUD\\shared\\hud2.xml", L"DATA\\HUD\\SP\\hud2.xml" };
     static const WCHAR *k_out[2] = { L"hud2_shared_hide.xml", L"hud2_sp_hide.xml" };
-    int file = -1, i, k, any = 0;
+    int file = -1, i, k, any = 0, want_hit;
     Buf b = { 0 };
     FILE *f;
     long sz;
@@ -291,7 +294,8 @@ void hudhide_rewrite(const WCHAR *rel, WCHAR *host, DWORD host_size)
         for (k = 0; k < 3; k++)
             if (s_hide[i] && k_items[i].ops[k].name && k_items[i].ops[k].file == file)
                 any = 1;
-    if (!any)
+    want_hit = file == 0 && game_hitstyle_available() != 0;      /* a chosen damage direction style: its element is made bigger and opaque below */
+    if (!any && !want_hit)
         return;
     f = _wfopen(host, L"rb");
     if (!f)
@@ -317,6 +321,21 @@ void hudhide_rewrite(const WCHAR *rel, WCHAR *host, DWORD host_size)
             for (k = 0; k < 3; k++)
                 if (k_items[i].ops[k].name && k_items[i].ops[k].file == file)
                     apply_op(&b, &k_items[i].ops[k]);
+    if (want_hit) {                                            /* <hitindicator name="hit_indicator" width height radius alpha>: size and opacity of the mark */
+        size_t ts, te;
+        if (find_tag(&b, "name=\"hit_indicator\"", 0, &ts, &te)) {
+            int hw, hh, hr;
+            game_hitstyle_geometry(&hw, &hh, &hr);
+            tag_number(&b, ts, te, "width", hw, 1);
+            find_tag(&b, "name=\"hit_indicator\"", 0, &ts, &te);
+            tag_number(&b, ts, te, "height", hh, 1);
+            find_tag(&b, "name=\"hit_indicator\"", 0, &ts, &te);
+            tag_number(&b, ts, te, "radius", hr, 1);
+            find_tag(&b, "name=\"hit_indicator\"", 0, &ts, &te);
+            tag_number(&b, ts, te, "alpha", 255, 1);
+            fprintf(stderr, "[HITSTYLE] hud2.xml hit_indicator: %d x %d, radius %d, opaque\n", hw, hh, hr);
+        }
+    }
     if (!game_save_root_w(base, MAX_PATH)) {
         free(b.p);
         return;
