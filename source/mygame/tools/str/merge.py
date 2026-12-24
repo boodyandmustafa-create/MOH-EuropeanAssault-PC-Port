@@ -25,6 +25,26 @@ def merge(target, donor, names):
         h, c = struct.unpack_from("<II", out, 24 + 8 * i)
         if h in cnt:
             struct.pack_into("<II", out, 24 + 8 * i, h, c + cnt[h])
+    # donor anim clips the added records use: they get NEW keys that sort after every target clip, so the target
+    # bank's clip indices never change (the game also reaches clips by table index, not only by key)
+    import animbank
+    tb = [r for r in tr if r[2] == 0x7c5686d5]
+    db = [r for r in dr if r[2] == 0x7c5686d5]
+    keys, rename = set(), {}
+    if len(tb) == 1 and len(db) == 1 and not os.environ.get("BANKMERGE"):
+        tk = {k for k, o in animbank.Bank(td[tb[0][0] + 32:tb[0][0] + tb[0][3]]).tab}
+        dk = {k for k, o in animbank.Bank(dd[db[0][0] + 32:db[0][0] + db[0][3]]).tab}
+        for r in want:
+            body = dd[r[0] + 16:r[0] + r[3]]
+            for (w,) in struct.iter_unpack("<I", body[:len(body) // 4 * 4]):
+                if w in dk and w not in tk:
+                    keys.add(w)
+        # 0xFFC00000 | low 22 bits: above every target key, and none of these words occurs in the XBE or either level
+        rename = {k: 0xFFC00000 | (k & 0x3FFFFF) for k in keys}
+        assert not keys or min(rename.values()) > max(tk)
+        assert len(set(rename.values())) == len(rename)
+        for v in rename.values():
+            assert td.find(struct.pack("<I", v)) < 0 and dd.find(struct.pack("<I", v)) < 0, "new clip key %08x already used" % v
     parts = []
     for r in want:
         rec = dd[r[0]:r[0] + r[3]]
@@ -32,9 +52,43 @@ def merge(target, donor, names):
             body, c = rebase_body(rec[16:])
             rec = rec[:16] + body
             print("rebased %d ptrs in %08x type %08x" % (c, r[1], r[2]))
+        if rename:
+            rec = bytearray(rec); nren = 0
+            for i in range(16, len(rec) - 3, 4):
+                w = struct.unpack_from("<I", rec, i)[0]
+                if w in rename:
+                    struct.pack_into("<I", rec, i, rename[w]); nren += 1
+            rec = bytes(rec)
+            if nren:
+                print("renamed %d clip keys in %08x type %08x" % (nren, r[1], r[2]))
         parts.append(rec)
     add = b"".join(parts)
     out += add
+    # animation clips the added anim records use live in the level's ONE animation bank (type 7c5686d5, named by the
+    # manifest 26ed4dc8): merge them into the target bank in place (same name, same file position), every bank pointer
+    # relocated by a full object-graph walk (animbank.py), then each clip checked against its source
+    if len(tb) == 1 and len(db) == 1 and not os.environ.get("BANKMERGE"):
+        tb, db = tb[0], db[0]
+        tpay = td[tb[0] + 32:tb[0] + tb[3]]
+        dpay = dd[db[0] + 32:db[0] + db[3]]
+        if keys:
+            # written in the loader's construction order (animbank.load_order): any other layout leaves objects unbuilt in game
+            npay, added, nobj = animbank.merge_stream(tpay, dpay, sorted(keys), rename)
+            nclips, bad = animbank.verify(npay, tpay, dpay, rename)
+            order, skipped = animbank.load_order(npay)
+            if skipped or len(order) != len(animbank.Bank(npay).objs):
+                raise SystemExit("bank load order check FAILED: %d objects, %d built, %d skipped refs"
+                                 % (len(animbank.Bank(npay).objs), len(order), len(skipped)))
+            print("BANK load order: all %d objects built by the game's loader" % len(order))
+            if bad:
+                raise SystemExit("bank merge check FAILED: %d of %d clips differ" % (bad, nclips))
+            body = bytearray(td[tb[0] + 16:tb[0] + 32])
+            struct.pack_into("<I", body, 12, len(npay))
+            rec = bytearray(td[tb[0]:tb[0] + 16]) + body + npay
+            struct.pack_into("<I", rec, 8, len(rec))
+            out = out[:tb[0]] + rec + out[tb[0] + tb[3]:]
+            print("BANK %08x: +%d clips (%d objects), %d clips all checked equal to source, %d -> %d bytes"
+                  % (tb[1], len(added), nobj, nclips, tb[3], len(rec)))
     bm = os.environ.get("BANKMERGE")           # BANKMERGE=<target bank name>:<donor bank name>:<new name> (hex): clips the added anims use, merged into a new bank
     if bm:
         import bankmerge
@@ -55,6 +109,24 @@ def merge(target, donor, names):
             r0 = [x for x in tr if x[1] == tb][0]
             out = out[:r0[0]] + bytearray(rec) + out[r0[0] + r0[3]:]
             print("BANKINPLACE: bank %08x replaced at file offset %x, %d -> %d bytes" % (tb, r0[0], r0[3], len(rec)))
+            shift = len(rec) - r0[3]                 # the level's only FILE OFFSETS are the 0x02 pointers into the shared block
+            if shift:                                # (0x4F0000..0x540000); every one of them sits BELOW the bank (max 0x53F174 vs
+                cut, fixed = r0[0] + r0[3], 0         # bank 0x8D3960), so growing the bank moves no pointer at all. The old pass shifted
+                pos = 24 + 8 * n                     # EVERY 0x02 word past the bank: that also hit packed 16-bit pairs in the animation
+                while pos + 16 <= len(out):          # data (e.g. 0x02BFBFBF) and crashed the load; 2026-11-21, 6672 false moves.
+                    nm, typ, size, tag = struct.unpack_from("<IIII", out, pos)
+                    if size < 16 or pos + size > len(out) or typ not in types:
+                        break
+                    if pos != r0[0]:                             # the new bank: its own offsets are body-relative, not file offsets
+                        b0 = pos + 16
+                        for i in range((size - 16) // 4):
+                            w = struct.unpack_from("<I", out, b0 + 4 * i)[0]
+                            t = w & 0xffffff
+                            if (w >> 24) == 2 and 0x4f0000 <= t < 0x540000 and t >= cut:
+                                struct.pack_into("<I", out, b0 + 4 * i, (w + shift) & 0xffffffff)
+                                fixed += 1
+                    pos += size
+                print("BANKINPLACE: %d shared-block file-offset words moved by +%x" % (fixed, shift))
         else:
             out += rec
             for i in range(n):
@@ -78,7 +150,7 @@ if __name__ == "__main__":
     target, donor = sys.argv[1], sys.argv[2]
     names = [int(x, 16) if x.startswith("0x") else zlib.crc32(x.encode()) & 0xffffffff for x in sys.argv[3:]]  # 0x... = raw record name hash (e.g. an animation bank)
     data, want = merge(target, donor, names)
-    outp = r"C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\mods\levelpatch"
+    outp = r"C:\moh-port\mygame\mods\recomp\levelpatch"
     os.makedirs(outp, exist_ok=True)
     fn = os.path.join(outp, "%s_level_a.str" % target)
     open(fn, "wb").write(data)

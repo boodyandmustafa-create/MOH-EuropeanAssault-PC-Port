@@ -1,5 +1,5 @@
 import struct, sys, re
-xbe = open(r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DEFAULT.XBE', 'rb').read()
+xbe = open(r'C:\moh-port\mygame\game\DEFAULT.XBE', 'rb').read()
 base = struct.unpack_from('<I', xbe, 0x104)[0]
 nsec = struct.unpack_from('<I', xbe, 0x11C)[0]
 secp = struct.unpack_from('<I', xbe, 0x120)[0] - base

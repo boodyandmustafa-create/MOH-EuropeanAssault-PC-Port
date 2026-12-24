@@ -126,6 +126,27 @@ void nv2a_vsh_constant_word(uint32_t word)
     }
 }
 
+/* A run of _CONSTANT words at once (2026-12-22: word by word they were 6 - 8 % of the render thread). Same state after it as count calls of
+ * the above; the version only says "changed", so one bump for a run does. */
+void nv2a_vsh_constant_words(const uint32_t *w, uint32_t count)
+{
+    uint32_t at = s_const_load * 4u + s_const_word, room, n;
+    if (vsh_dump_enabled() || s_const_load >= NV2A_VSH_CONSTANTS) {
+        while (count--)
+            nv2a_vsh_constant_word(*w++);
+        return;
+    }
+    room = NV2A_VSH_CONSTANTS * 4u - at;
+    n = count < room ? count : room;
+    if (memcmp(&s_const[0][0] + at, w, (size_t)n * 4)) {
+        memcpy(&s_const[0][0] + at, w, (size_t)n * 4);
+        s_const_version++;
+    }
+    at += count;                                    /* words past the last constant are dropped, the position still moves */
+    s_const_load = at / 4u;
+    s_const_word = at & 3u;
+}
+
 void nv2a_vsh_set_constant(uint32_t index, const float v[4])
 {
     if (index < NV2A_VSH_CONSTANTS && memcmp(s_const[index], v, sizeof s_const[index])) {
@@ -871,4 +892,71 @@ const float (*nv2a_vsh_constants(uint32_t *version))[4]
 {
     *version = s_const_version;
     return (const float (*)[4])s_const;
+}
+
+/* One vertex through a GIVEN program and constant file (a draw's own, as nv2a_gpu_draw_program got them), position only. Same
+ * arithmetic as nv2a_vsh_run; nothing global is read or written (no c[] writes). Used by the gibs: their pieces go through the very
+ * transform the game's world draw of this frame used. Returns 0 if the program has no final instruction within n. */
+int nv2a_vsh_run_pos(const uint32_t (*prog)[4], uint32_t n, const float (*cst)[4], const float in[NV2A_VSH_INPUTS][4], float pos[4])
+{
+    static const float zero[4] = { 0, 0, 0, 0 };
+    vec4 temp[12], opos;
+    int a0 = 0;
+    uint32_t s;
+    memset(temp, 0, sizeof temp);
+    memset(&opos, 0, sizeof opos);
+    for (s = 0; s < n && s < NV2A_VSH_SLOTS; s++) {
+        const uint32_t *ins = prog[s];
+        uint32_t mac = field(ins, 1, 21, 4), ilu = field(ins, 1, 25, 3);
+        uint32_t mac_mask = field(ins, 3, 24, 4), ilu_mask = field(ins, 3, 16, 4), tdst = field(ins, 3, 20, 4);
+        uint32_t omask = field(ins, 3, 12, 4), oaddr = field(ins, 3, 3, 8);
+        vec4 src[3], mres = {{0, 0, 0, 0}}, ires = {{0, 0, 0, 0}};
+        int k;
+        for (k = 0; k < 3; k++) {
+            uint32_t neg, swz, mux, reg;
+            const float *p;
+            if (k == 0) {
+                neg = field(ins, 1, 8, 1); swz = field(ins, 1, 0, 8);
+                mux = field(ins, 2, 26, 2); reg = field(ins, 2, 28, 4);
+            } else if (k == 1) {
+                neg = field(ins, 2, 25, 1); swz = field(ins, 2, 17, 8);
+                mux = field(ins, 2, 11, 2); reg = field(ins, 2, 13, 4);
+            } else {
+                neg = field(ins, 2, 10, 1); swz = field(ins, 2, 2, 8);
+                mux = field(ins, 3, 28, 2);
+                reg = (field(ins, 2, 0, 2) << 2) | field(ins, 3, 30, 2);
+            }
+            if (mux == 1)
+                p = reg == 12 ? opos.v : (reg < 12 ? temp[reg].v : temp[0].v);
+            else if (mux == 2)
+                p = in[field(ins, 1, 9, 4)];
+            else {
+                int ci = (int)field(ins, 1, 13, 8) + (field(ins, 3, 1, 1) ? a0 : 0);
+                p = (ci < 0 || ci >= NV2A_VSH_CONSTANTS) ? zero : cst[ci];
+            }
+            src[k].v[0] = p[(swz >> 6) & 3]; src[k].v[1] = p[(swz >> 4) & 3];
+            src[k].v[2] = p[(swz >> 2) & 3]; src[k].v[3] = p[swz & 3];
+            if (neg) { src[k].v[0] = -src[k].v[0]; src[k].v[1] = -src[k].v[1]; src[k].v[2] = -src[k].v[2]; src[k].v[3] = -src[k].v[3]; }
+        }
+        if (mac)
+            mres = run_mac(mac, src[0], src[1], src[2], &a0);
+        if (ilu)
+            ires = run_ilu(ilu, src[2]);
+        if (mac && mac != 13 && mac_mask) {
+            float *d = tdst == 12 ? opos.v : (tdst < 12 ? temp[tdst].v : NULL);
+            if (d) write_masked(d, &mres, mac_mask);
+        }
+        if (ilu && ilu_mask) {
+            uint32_t it = mac ? 1u : tdst;
+            float *d = it == 12 ? opos.v : (it < 12 ? temp[it].v : NULL);
+            if (d) write_masked(d, &ires, ilu_mask);
+        }
+        if (omask && field(ins, 3, 11, 1) && oaddr == 0)
+            write_masked(opos.v, field(ins, 3, 2, 1) ? &ires : &mres, omask);
+        if (field(ins, 3, 0, 1)) {
+            memcpy(pos, opos.v, 4 * sizeof(float));
+            return 1;
+        }
+    }
+    return 0;
 }

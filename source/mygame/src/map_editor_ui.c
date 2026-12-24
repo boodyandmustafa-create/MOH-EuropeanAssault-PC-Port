@@ -190,8 +190,18 @@ static void ed_ui_publish(void)
         t->loaded = 1;
         t->team = 100;
     }
+    int mp_bazooka = ed_mp_bazooka_test();
+    if (mp_bazooka && n < ED_NUI && ed_prop_find(ed_mp_bazooka_path) < 0) {
+        EdUiItem *t = &s_ui_tmp[n++];
+        strcpy(t->path, ed_mp_bazooka_path);
+        t->loaded = 1;
+        t->team = 100;
+    }
     for (j = 0; j < s_pt_gn && n < ED_NUI; j++) {       /* kinds seen in other levels (grey): this level never made one */
         EdUiItem *t;
+        if (mp_bazooka && ((!ed_all_weapons() && s_pt_g[j].hash == 0xD0F068B4u) || s_pt_g[j].hash == 0x03157301u ||
+                           s_pt_g[j].hash == 0x9A888FD9u))
+            continue;
         if (ed_prop_find(s_pt_g[j].path) >= 0)
             continue;
         t = &s_ui_tmp[n++];
@@ -283,7 +293,8 @@ static void ed_ui_requests(const float *eye, const float *fwd)
         }
         return;
     }
-    if (ed_prop_find(path) >= 0 || ed_prop_global(path) >= 0) {     /* a pickup kind (Props tab), of this level or seen in another */
+    if (ed_prop_find(path) >= 0 || ed_prop_global(path) >= 0 ||
+        (ed_mp_bazooka_test() && !strcmp(path, ed_mp_bazooka_path))) {
         char nm[40];
         const char *b = strrchr(path, '\\');
         size_t l;
@@ -305,8 +316,14 @@ static void ed_ui_requests(const float *eye, const float *fwd)
                 snprintf(msg, sizeof msg, "Editor: the limit of %d props is reached (Clear removes the saved ones)", ED_NPP);
             else if (ed_place_prop(path, tgt, 1))
                 snprintf(msg, sizeof msg, "Editor: %s placed (%d of %d props)", nm, s_ed_npp, ED_NPP);
-            else if (ed_prop_find(path) < 0)
+            else if (ed_mp_bazooka_test() && !strcmp(path, ed_mp_bazooka_path))
+                snprintf(msg, sizeof msg, "M9 pickup failed. See play_log_%s.txt", ed_all_weapons() ? "allweapons" : "mpbazooka");
+            else if (ed_prop_find(path) < 0 && !ed_kind_resident(ed_kind_hash(path)) && ed_native && !ed_ready)
+                snprintf(msg, sizeof msg, "Editor: %s belongs to another mission. Prepare this one first: Launcher > Advanced > weapons", nm);
+            else if (ed_prop_find(path) < 0 && !ed_kind_resident(ed_kind_hash(path)))
                 snprintf(msg, sizeof msg, "Editor: %s needs data this level does not have (its weapon is made by another level only)", nm);
+            else if (ed_prop_find(path) < 0)            /* the game's pickup pool (0x3DB900, count +8 / limit +4) said no */
+                snprintf(msg, sizeof msg, "Editor: %s not made: the game's limit of pickups on the ground is full (remove some, or Clear)", nm);
             else
                 snprintf(msg, sizeof msg, "Editor: could not make %s here", nm);
             recomp_osd_show(msg);

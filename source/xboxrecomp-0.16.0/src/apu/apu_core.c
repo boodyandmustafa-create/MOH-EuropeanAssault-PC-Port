@@ -711,9 +711,12 @@ static struct {
 
 static int hs_on(void)
 {
-    if (g_hs.on < 0)
-        g_hs.on = apu_env_on("RECOMP_APU_TRACE") ||
-                  apu_env_on("RECOMP_AUDIO_HOST");
+    /* 2 = the light watch, always on since 2026-12-23: the same accounts, one [SOUND] line every 10 s, so that a session in which the sound broke up
+     * can be read from the log. RECOMP_AUDIO_HOST=1 = every second and every spell, =0 = nothing. */
+    if (g_hs.on < 0) {
+        const char *e = getenv("RECOMP_AUDIO_HOST");
+        g_hs.on = apu_env_on("RECOMP_APU_TRACE") || apu_env_on("RECOMP_AUDIO_HOST") ? 1 : e && *e == '0' ? 0 : 2;
+    }
     return g_hs.on;
 }
 
@@ -736,7 +739,7 @@ static void hs_trap(bool trapped)
             g_hs.trap_long++;
         if (dur > g_hs.trap_max_us)
             g_hs.trap_max_us = dur;
-        if (dur > 20000)
+        if (dur > 20000 && (g_hs.on == 1 || g_hs.trap_long <= 40))
             fprintf(stderr, "[AUDIO-HOST] trap spell %.1f ms ending at wav=%llu\n",
                     dur / 1000.0, (unsigned long long)g_hs.submitted);
         g_hs.trap_start_us = 0;
@@ -783,14 +786,14 @@ static void hs_submit(int n, int ok, int q)
      * at, pauses included. */
     if (!g_hs.first_submit_us) {
         g_hs.first_submit_us = now;
-        fprintf(stderr, "[APU] first submit t=%.6f\n", now / 1e6);
+        if (g_hs.on == 1) fprintf(stderr, "[APU] first submit t=%.6f\n", now / 1e6);
     }
     if (g_hs.acct.t0_us == 0) {
         apu_starve_rebase(&g_hs.acct, now, played);
         g_hs.underruns_seen = xa2_underruns();
         g_hs.last_submit_us = now;
         g_hs.q_min = q;
-        g_hs.next_report_us = now + 1000000;
+        g_hs.next_report_us = now + (g_hs.on == 1 ? 1000000 : 10000000);
     }
 
     gap = now - g_hs.last_submit_us;
@@ -807,7 +810,7 @@ static void hs_submit(int n, int ok, int q)
     if (lost) {
         g_hs.starves++;
         g_hs.starved_ms += lost / 48.0;
-        fprintf(stderr, "[AUDIO-HOST] starve wav=%llu ms=%.1f queued=%d gap_ms=%.1f trapped=%d\n",
+        if (g_hs.on == 1 || g_hs.starves <= 40) fprintf(stderr, "[AUDIO-HOST] starve wav=%llu ms=%.1f queued=%d gap_ms=%.1f trapped=%d\n",
                 (unsigned long long)g_hs.submitted, lost / 48.0, q, gap / 1000.0,
                 g_hs.trap_start_us != 0);
     }
@@ -816,7 +819,17 @@ static void hs_submit(int n, int ok, int q)
         fprintf(stderr, "[AUDIO-HOST] refused wav=%llu queued=%d\n",
                 (unsigned long long)g_hs.submitted, q);
 
-    if (now >= g_hs.next_report_us) {
+    if (now >= g_hs.next_report_us && g_hs.on == 2) {
+        extern unsigned vp_ring_stale_total(unsigned *blocks);
+        unsigned blocks = 0, stale = vp_ring_stale_total(&blocks);
+        fprintf(stderr, "[SOUND] output: silent holes %u (%.1f ms in all), longest pause between two hand-overs %.1f ms, least queued %d samples, longest wait for the game %.1f ms"
+                " | music blocks played %u, of them an old one again %u (since the start)\n",
+                g_hs.starves, g_hs.starved_ms, g_hs.gap_max_us / 1000.0, g_hs.q_min, g_hs.trap_max_us / 1000.0, blocks, stale);
+        g_hs.gap_max_us = 0;
+        g_hs.trap_max_us = 0;
+        g_hs.q_min = q;
+        g_hs.next_report_us = now + 10000000;
+    } else if (now >= g_hs.next_report_us) {
         fprintf(stderr, "[AUDIO-HOST] wav=%llu played=%llu starves=%u starved_ms=%.1f pending_ms=%.1f"
                 " deficit=%lld refused=%u gap_max_ms=%.1f q_min=%d trap_spells=%u trap_long=%u"
                 " trap_max_ms=%.1f underruns=%u\n",

@@ -41,6 +41,7 @@ void nv2a_vsh_set_load_slot(uint32_t slot);           /* _PROGRAM_LOAD      */
 void nv2a_vsh_program_word(uint32_t word);            /* _PROGRAM(i)        */
 void nv2a_vsh_set_start_slot(uint32_t slot);          /* _PROGRAM_START     */
 void nv2a_vsh_set_constant_load(uint32_t index);      /* _CONSTANT_LOAD     */
+void nv2a_vsh_constant_words(const uint32_t *w, uint32_t count);   /* a run of them */
 void nv2a_vsh_constant_word(uint32_t word);           /* _CONSTANT(i)       */
 void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
 /* Whether programs may write c[] (CXT_WRITE): results then depend on order. */
@@ -70,6 +71,8 @@ uint32_t nv2a_vsh_inputs_used(void);
 const uint32_t (*nv2a_vsh_program(uint32_t *n, uint32_t *version))[4];
 const float (*nv2a_vsh_constants(uint32_t *version))[4];
 void nv2a_vsh_dump_current(void);          /* disassembly, to stderr */
+/* oPos of one vertex through a given program (n instructions) and constant file; touches no global state. */
+int nv2a_vsh_run_pos(const uint32_t (*prog)[4], uint32_t n, const float (*cst)[4], const float in[NV2A_VSH_INPUTS][4], float pos[4]);
 
 /* Direct access, for the self-test. */
 void nv2a_vsh_set_constant(uint32_t index, const float v[4]);

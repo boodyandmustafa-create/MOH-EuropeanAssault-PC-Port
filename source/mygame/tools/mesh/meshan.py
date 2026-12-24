@@ -1,6 +1,6 @@
 import os, struct, sys
 import numpy as np
-D = r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\mesh_dump'
+D = r'C:\moh-port\mygame\mesh_dump'
 
 def load(fn):
     b = open(os.path.join(D, fn), 'rb').read()

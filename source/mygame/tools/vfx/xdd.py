@@ -1,6 +1,6 @@
 import struct, sys, re, zlib
 
-LEVEL = r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DATA\1\1_1\level_a.str'
+LEVEL = r'C:\moh-port\mygame\game\DATA\1\1_1\level_a.str'
 
 
 def find_defs(d):

@@ -75,7 +75,7 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
 ### ساعدنا في العثور على الكراشات
 
 - إذا كرشت اللعبة، افتح issue في GitHub وأرفق `crash.txt` و`crash.dmp` و`play_log.txt` من مجلد اللعبة. اذكر كم لعبت من الوقت
-  وهل تستخدم برامج تراكب (RTSS، Discord، Steam، ReShade).
+  وهل تستخدم برامج تراكب (RTSS، Discord، Steam).
 - زر **Report a problem** في المشغّل صار يبني لك `MoH_report.zip` (اللوغات والإعدادات ومعلومات النظام، مع حذف اسم مستخدم ويندوز).
 - إذا صارت أجزاء من الأرض سوداء تماماً، اضغط **F2** وهي سوداء وأرفق `play_log.txt` ولقطة الشاشة.
 

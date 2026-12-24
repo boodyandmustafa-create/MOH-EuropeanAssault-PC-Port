@@ -30,7 +30,11 @@ set(KERNEL_SOURCES
     nv2a_flip_hold.c
     nv2a_vsh_interp.c
     nv2a_combiner.c
+    gpu_busy.c
     nv2a_gpu.c
+    screen_filter.c
+    lens_water.c
+    weapon_water.c
     icon_swap.c
 )
 

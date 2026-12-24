@@ -4,8 +4,8 @@ Everything in this folder is what the port is made of, **except the game itself*
 
 | Folder | What it is |
 |---|---|
-| `mygame/src/` | The port: `main.c`, `game_patches.c` (the fixes and features hooked into the game), `recomp_settings.c` (the in-game Recomp Settings screen), `recomp_manual.c` (hand-lifted functions and overrides), `ai_tuning.c` / `ai_aim.c` (enemy count, difficulty tables, AI tuning files, aim measurement), `rc_env.*` |
-| `mygame/launcher/` | The launcher (`launcher.cpp`, `options.txt` = the option table, `lang/en.txt` and `lang/ar.txt` = its texts) |
+| `mygame/src/` | The port: `main.c`, `game_patches.c` (the fixes and features hooked into the game), `recomp_settings.c` (the in-game Recomp Settings screen), `recomp_manual.c` (hand-lifted functions and overrides), `ai_tuning.c` / `ai_aim.c` (enemy count, difficulty tables, AI tuning files, aim measurement), `rc_env.*`, and one file per larger feature: `coop.c`, `kill_cam.c`, `dead_eye.c`, `airstrike.c`, `blood_flow.c`, `gibs.c`, `echo.c`, `hud_editor.c` and others |
+| `mygame/launcher/` | The launcher (`launcher.cpp`, `options.txt` = the option table, `lang/en.txt` and `lang/ar.txt` = its texts, `iso_install.h` = install from ISO, `weapons_build.h` = "All weapons in every mission") |
 | `mygame/languages/arabic/recomp_menu.txt` | The Arabic text of the Recomp Settings screen |
 | `mygame/mods/` | The mod file formats (README files and examples): `weapons\`, `ai\` |
 | `mygame/tools/` | The scripts used to find things in the game (CRC32 field names, fonts, icons, Arabic pack builder, screen effects) |
@@ -27,6 +27,10 @@ functions replaced by the hand-written versions in `recomp_manual.c` / `game_pat
 is not automated in this repository yet, so a first build will be slower than the released one until it is.
 Questions and help are welcome in the issues.
 
+Also not here, because they are or contain the game's art, sound or models: the pictures, sounds and meshes in `mods\recomp` (the ones the
+port uses are in the release download), the weapon data for "All weapons in every mission", the launcher's cover picture, music and icon.
+`mygame\launcher\launcher.rc` needs a `launcher.ico`: put any icon with that name beside it.
+
 ## Building (once you have a `gen`)
 
 ```
@@ -41,6 +45,7 @@ cmake --build mygame\build --config Release --target your_game_recomp
 
 The developer diagnostics (AI probes, shot and projectile logs, aim measurement) are compiled out of the normal
 build. A diagnostic build uses its own build folder: `cmake -S mygame -B mygame\build_diag -DRECOMP_DIAG=ON`.
+The developer hotkeys are left out too; `-DRECOMP_DEV_BUILD=ON` brings them back.
 
 ## Licence of the port's own code
 

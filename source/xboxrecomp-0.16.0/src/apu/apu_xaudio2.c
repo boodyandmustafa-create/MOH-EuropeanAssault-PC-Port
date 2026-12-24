@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "apu_xaudio2.h"
 
 /* The XAudio2 backend is Windows-only. On POSIX hosts apu_sdl2.c provides
@@ -303,7 +304,8 @@ uint64_t xa2_samples_played(void)
  * thread, so playing one costs the game thread a few calls. The caller keeps the sample buffer alive while it plays
  * (the effects are loaded once at start-up and never freed). */
 #define XA2_SFX_GENERAL 6                      /* voices 0..5 serve xa2_sfx_play; the last one is kept for the breathing loop */
-#define XA2_SFX_VOICES  (XA2_SFX_GENERAL + 1)
+#define XA2_SFX_RADIO   (XA2_SFX_GENERAL + 1)  /* Holt and HQ (holt_voice.c): a voice each, so a fight never swallows a line and HQ does not cut Holt's echo */
+#define XA2_SFX_VOICES  (XA2_SFX_GENERAL + 3)
 static IXAudio2SourceVoice *g_sfx_v[XA2_SFX_VOICES];
 static int                  g_sfx_loop[XA2_SFX_VOICES];
 static int                  g_sfx_tried = 0;
@@ -364,6 +366,24 @@ int xa2_sfx_play(const int16_t *stereo48k, int frames, float vol, float pan, int
     return i + 1;
 }
 
+/* The radio voices (who: 0 Holt, 1 HQ): one line each at a time, a new one cuts that speaker's old one. Returns 0 only when XAudio2 is
+ * not there or refuses the buffer. */
+int xa2_sfx_radio_play(int who, const int16_t *stereo48k, int frames, float vol)
+{
+    XAUDIO2_BUFFER xb;
+    IXAudio2SourceVoice *v;
+    if (!stereo48k || frames <= 0 || !xa2_sfx_ready()) return 0;
+    v = g_sfx_v[XA2_SFX_RADIO + (who ? 1 : 0)];
+    IXAudio2SourceVoice_Stop(v, 0, XAUDIO2_COMMIT_NOW);
+    IXAudio2SourceVoice_FlushSourceBuffers(v);
+    IXAudio2SourceVoice_Start(v, 0, XAUDIO2_COMMIT_NOW);
+    v->lpVtbl->SetVolume(v, vol, XAUDIO2_COMMIT_NOW);
+    memset(&xb, 0, sizeof xb);
+    xb.AudioBytes = (UINT32)frames * 4u;
+    xb.pAudioData = (const BYTE *)stereo48k;
+    return SUCCEEDED(IXAudio2SourceVoice_SubmitSourceBuffer(v, &xb, NULL));
+}
+
 /* The breathing voice: one clip at a time, volume changed while it plays (fade in / out). */
 int xa2_sfx_breath_busy(void)
 {
@@ -401,9 +421,178 @@ void xa2_sfx_breath_stop(void)
     IXAudio2SourceVoice_Start(v, 0, XAUDIO2_COMMIT_NOW);
 }
 
+/* ---- The sky planes' voice bank: mono 32 kHz sources of their own, so a flyby, an engine loop and a boom never take a voice the pain,
+ * whiz and breath sounds need. Volume, pan and pitch can follow the plane while a voice plays. ---- */
+#define XA2_PL_VOICES 21 /* last source is reserved for player breathing */
+#define XA2_PL_RATE   32000
+static IXAudio2SourceVoice *g_pl_v[XA2_PL_VOICES];
+static unsigned             g_pl_serial[XA2_PL_VOICES];
+static float                g_pl_vol[XA2_PL_VOICES];
+static int                  g_pl_tried, g_pl_mute;
+
+static int xa2_pl_ready(void)
+{
+    WAVEFORMATEX wfx = { 0 };
+    int i;
+
+    if (g_pl_v[0]) return 1;
+    if (g_pl_tried || !g_xa2_initialized || !g_xa2) return 0;
+    g_pl_tried = 1;
+    wfx.wFormatTag      = WAVE_FORMAT_PCM;
+    wfx.nChannels       = 1;
+    wfx.nSamplesPerSec  = XA2_PL_RATE;
+    wfx.wBitsPerSample  = 16;
+    wfx.nBlockAlign     = 2;
+    wfx.nAvgBytesPerSec = XA2_PL_RATE * 2;
+    for (i = 0; i < XA2_PL_VOICES; i++) {
+        if (FAILED(IXAudio2_CreateSourceVoice(g_xa2, &g_pl_v[i], &wfx, XAUDIO2_VOICE_USEFILTER, 4.0f, NULL, NULL, NULL))) {
+            fprintf(stderr, "[XA2] plane voice %d failed\n", i);
+            while (i-- > 0) { g_pl_v[i]->lpVtbl->DestroyVoice(g_pl_v[i]); g_pl_v[i] = NULL; }
+            return 0;
+        }
+        IXAudio2SourceVoice_Start(g_pl_v[i], 0, XAUDIO2_COMMIT_NOW);
+    }
+    return 1;
+}
+
+static void xa2_pl_apply(int i, float vol, float pan, float pitch)
+{
+    float m[2];
+    if (vol < 0.0f) vol = 0.0f;
+    if (pan < -1.0f) pan = -1.0f;
+    if (pan > 1.0f) pan = 1.0f;
+    if (pitch < 0.25f) pitch = 0.25f;
+    if (pitch > 3.5f) pitch = 3.5f;
+    m[0] = pan > 0.0f ? 1.0f - pan * 0.85f : 1.0f;      /* equal-gain balance, never fully dead on the far side (a plane far to one side is still heard a little) */
+    m[1] = pan < 0.0f ? 1.0f + pan * 0.85f : 1.0f;
+    g_pl_vol[i] = vol;
+    g_pl_v[i]->lpVtbl->SetVolume(g_pl_v[i], g_pl_mute && i!=XA2_PL_VOICES-1 ? 0.0f : vol, XAUDIO2_COMMIT_NOW);
+    g_pl_v[i]->lpVtbl->SetOutputMatrix(g_pl_v[i], NULL, 1, 2, m, XAUDIO2_COMMIT_NOW);
+    IXAudio2SourceVoice_SetFrequencyRatio(g_pl_v[i], pitch, XAUDIO2_COMMIT_NOW);
+}
+
+/* a low-pass on one plane voice (walls and roofs between the player and the sound): cutoff in Hz at the 32 kHz source rate; 5300 or more = open */
+static void xa2_pl_lowpass(int i, float hz)
+{
+    XAUDIO2_FILTER_PARAMETERS fp;
+    if (hz > 5300.0f) hz = 5300.0f;
+    if (hz < 150.0f) hz = 150.0f;
+    fp.Type = LowPassFilter;
+    fp.Frequency = 2.0f * sinf(3.14159265f * hz / (float)XA2_PL_RATE);
+    if (fp.Frequency > 1.0f) fp.Frequency = 1.0f;
+    fp.OneOverQ = 1.4142f;
+    g_pl_v[i]->lpVtbl->SetFilterParameters(g_pl_v[i], &fp, XAUDIO2_COMMIT_NOW);
+}
+
+static int xa2_pl_index(int handle)
+{
+    int i = (handle & 255) - 1;
+    if (i < 0 || i >= XA2_PL_VOICES || !g_pl_v[i]) return -1;
+    if ((unsigned)(handle >> 8) != (g_pl_serial[i] & 0xFFFFFFu)) return -1;
+    return i;
+}
+
+static int xa2_bank_play(const int16_t *mono32k, int frames, float vol, float pan, float pitch, int loop,int breath)
+{
+    XAUDIO2_VOICE_STATE st;
+    XAUDIO2_BUFFER xb;
+    int i;
+
+    if (!mono32k || frames <= 0 || !xa2_pl_ready()) return 0;
+    int end=breath?XA2_PL_VOICES:XA2_PL_VOICES-1;
+    for (i = breath?end-1:0; i < end; i++) {
+        IXAudio2SourceVoice_GetState(g_pl_v[i], &st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+        if (st.BuffersQueued == 0) break;
+    }
+    if (i == end) return 0;
+    xa2_pl_apply(i, vol, pan, pitch);
+    xa2_pl_lowpass(i, 5300.0f);                         /* a reused voice starts open */
+    memset(&xb, 0, sizeof xb);
+    xb.AudioBytes = (UINT32)frames * 2u;
+    xb.pAudioData = (const BYTE *)mono32k;
+    if (loop) xb.LoopCount = XAUDIO2_LOOP_INFINITE;
+    if (FAILED(IXAudio2SourceVoice_SubmitSourceBuffer(g_pl_v[i], &xb, NULL))) return 0;
+    g_pl_serial[i]++;
+    return (int)((g_pl_serial[i] & 0xFFFFFFu) << 8) | (i + 1);
+}
+
+int xa2_pl_play(const int16_t *mono32k,int frames,float vol,float pan,float pitch,int loop){
+    return xa2_bank_play(mono32k,frames,vol,pan,pitch,loop,0);
+}
+void xa2_breath_pause(int pause){
+    static int paused;
+    IXAudio2SourceVoice *v=g_pl_v[XA2_PL_VOICES-1];
+    if(!v || paused==pause)return;
+    if(pause)IXAudio2SourceVoice_Stop(v,0,XAUDIO2_COMMIT_NOW);
+    else IXAudio2SourceVoice_Start(v,0,XAUDIO2_COMMIT_NOW);
+    paused=pause;
+}
+int xa2_breath_play(const int16_t *pcm,int frames,float vol,int loop){
+    return xa2_bank_play(pcm,frames,vol,0,1,loop,1);
+}
+void xa2_pl_set(int handle, float vol, float pan, float pitch)
+{
+    int i = xa2_pl_index(handle);
+    if (i >= 0) xa2_pl_apply(i, vol, pan, pitch);
+}
+
+void xa2_pl_filter(int handle, float hz)
+{
+    int i = xa2_pl_index(handle);
+    if (i >= 0) xa2_pl_lowpass(i, hz);
+}
+
+int xa2_pl_busy(int handle)
+{
+    XAUDIO2_VOICE_STATE st;
+    int i = xa2_pl_index(handle);
+    if (i < 0) return 0;
+    IXAudio2SourceVoice_GetState(g_pl_v[i], &st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+    return st.BuffersQueued != 0;
+}
+
+static void xa2_pl_halt(int i)
+{
+    IXAudio2SourceVoice_Stop(g_pl_v[i], 0, XAUDIO2_COMMIT_NOW);
+    IXAudio2SourceVoice_FlushSourceBuffers(g_pl_v[i]);
+    IXAudio2SourceVoice_Start(g_pl_v[i], 0, XAUDIO2_COMMIT_NOW);
+}
+
+void xa2_pl_stop(int handle)
+{
+    int i = xa2_pl_index(handle);
+    if (i >= 0) xa2_pl_halt(i);
+}
+
+void xa2_pl_stop_all(void)
+{
+    int i;
+    for (i = 0; i < XA2_PL_VOICES-1; i++)
+        if (g_pl_v[i]) xa2_pl_halt(i);
+}
+
+/* silence every plane voice (the pause menu) without losing their place; unmuting brings the volumes back */
+void xa2_pl_mute(int on)
+{
+    int i;
+    on = on ? 1 : 0;
+    if (on == g_pl_mute) return;
+    g_pl_mute = on;
+    for (i = 0; i < XA2_PL_VOICES-1; i++)
+        if (g_pl_v[i]) g_pl_v[i]->lpVtbl->SetVolume(g_pl_v[i], on ? 0.0f : g_pl_vol[i], XAUDIO2_COMMIT_NOW);
+}
+
 static void xa2_sfx_shutdown(void)
 {
     int i;
+    for (i = 0; i < XA2_PL_VOICES; i++) {
+        if (g_pl_v[i]) {
+            IXAudio2SourceVoice_Stop(g_pl_v[i], 0, XAUDIO2_COMMIT_NOW);
+            g_pl_v[i]->lpVtbl->DestroyVoice(g_pl_v[i]);
+            g_pl_v[i] = NULL;
+        }
+    }
+    g_pl_tried = 0;
     for (i = 0; i < XA2_SFX_VOICES; i++) {
         if (g_sfx_v[i]) {
             IXAudio2SourceVoice_Stop(g_sfx_v[i], 0, XAUDIO2_COMMIT_NOW);

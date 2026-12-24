@@ -1,6 +1,6 @@
 import struct, bisect, collections
 from walk import walk
-B = r"C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DATA"
+B = r"C:\moh-port\mygame\game\DATA"
 def lv(l):
     return walk(B + "\%s\%s\level_a.str" % (l.split("_")[0], l))
 def bank(d, rr, h):

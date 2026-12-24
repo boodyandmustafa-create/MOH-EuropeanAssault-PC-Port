@@ -122,7 +122,7 @@ class Xfn:
 if __name__ == "__main__":
     import os, sys
     from vivlib import read_viv
-    root = r"C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DATA"
+    root = r"C:\moh-port\mygame\game\DATA"
     bad = 0
     for v in ("SHARED/UI/FE/realfont.viv", "SHARED/UI/FE/realftFE.viv"):
         _, ents, _, _, fl = read_viv(os.path.join(root, v))

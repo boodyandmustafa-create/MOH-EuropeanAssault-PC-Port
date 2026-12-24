@@ -23,7 +23,7 @@ This port is built on the following work. Each keeps its own licence and copyrig
 4. Microsoft DirectX 11, XAudio2, Windows GDI+ and the Visual C++ runtime are parts of Windows / Microsoft
    redistributables and are not included.
 
-5. Fonts: the sharper menu / HUD fonts (mods\HDFont, mods\textures\*_hd.png) were drawn with the Windows fonts
+5. Fonts: the sharper menu / HUD fonts (mods\HDFont, mods\recomp\textures\*_hd.png) were drawn with the Windows fonts
    Impact and Courier New (Monotype / Microsoft) and from the game's own glyphs.
 
 6. Medal of Honor: European Assault  -  Copyright Electronic Arts Inc. All rights reserved.

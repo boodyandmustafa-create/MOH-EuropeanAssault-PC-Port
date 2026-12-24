@@ -1,0 +1,2 @@
+// The picture of Launcher.exe (Explorer, desktop, taskbar). launcher.cpp loads it by the same number.
+1 ICON "launcher.ico"

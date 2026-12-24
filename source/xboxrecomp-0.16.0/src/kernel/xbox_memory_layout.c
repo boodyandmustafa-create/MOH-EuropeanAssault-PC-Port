@@ -1073,7 +1073,7 @@ static void *g_mcpx_regs = NULL;
  * emulated APU. Once that happens they are no longer plain memory, and the
  * counter ticking below must leave them alone -- writing through the pointer
  * faults, and the emulated APU owns those registers anyway. */
-static int g_apu_mmio_trapped = 0;
+int g_apu_mmio_trapped = 0;             /* also read by apu_mmio_hook.c (xbox_ApuRead32 / xbox_ApuWrite32) */
 
 /*
  * GPU completion fences the title waits on in guest memory rather than in the
@@ -1481,10 +1481,13 @@ static void nv2a_ack_busy_bits(int flip_held)
          * vblank and the DPC's read of PMC_INTR_0 took the vblank away
          * from the DPC: no ack, no count, and the title's present at
          * vblank slipped a frame. */
-        if (xbox_VblankAckHeld()) {
+        if (!(*r & mask))
+            continue;                    /* (nothing to clear: the clock below is not read for it, every register of every call was 0.13 ms a frame) */
+        if ((NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0 || NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
+            && xbox_VblankAckHeld()) {
             if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
                 mask &= ~NV2A_ACK_PMC_INTR_PCRTC;
-            else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
+            else
                 mask &= ~NV2A_ACK_PCRTC_INTR_VBLANK;
         }
         /* Interlocked: the vblank-ack thread and the guest change other
@@ -4454,8 +4457,16 @@ void xbox_FreeThreadStack(uint32_t stack_top)
  * buffers, for one). Keeping one megabyte back
  * changes nothing that is placed below 15 MB. A request whose range ends
  * below 16 MB can use the reserve; any other request skips it. */
-#define CONTIG_LOW_RESERVE_START ((15u << 20) / CONTIG_PAGE)
 #define CONTIG_LOW_RESERVE_END   ((16u << 20) / CONTIG_PAGE)
+/* Keep a full MiB for 24-bit requests even with the 51 MiB weapon heap.
+ * Both layouts end the main heap at 63 MiB, below GPU instance memory. */
+static uint32_t contig_reserve_end(void)
+{
+    static uint32_t end;
+    if (!end)
+        end = getenv("RECOMP_ALL_WEAPONS_1_2") ? (12u << 20) / CONTIG_PAGE : CONTIG_LOW_RESERVE_END;
+    return end;
+}
 
 /* Physical page 0 is never handed out. The real kernel keeps it, and the
  * XDK's USB stack relies on that: XPP carves its host controller structures
@@ -4586,15 +4597,17 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
     if (limit > CONTIG_USABLE) limit = CONTIG_USABLE;
 
     contig_lock();
+    const uint32_t reserve_end = contig_reserve_end();
+    const uint32_t reserve_start = reserve_end - (1u << 20) / CONTIG_PAGE;
     if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
     for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
         int avoid = pass == 0;
         p = (lo_page + align_pages - 1) & ~(align_pages - 1);
         while ((uint64_t)p + n <= limit) {
             /* A request free to go above 16 MB steps over the low reserve. */
-            if (limit > CONTIG_LOW_RESERVE_END && p < CONTIG_LOW_RESERVE_END
-                    && p + n > CONTIG_LOW_RESERVE_START) {
-                p = (CONTIG_LOW_RESERVE_END + align_pages - 1) & ~(align_pages - 1);
+            if (limit > CONTIG_LOW_RESERVE_END && p < reserve_end
+                    && p + n > reserve_start) {
+                p = (reserve_end + align_pages - 1) & ~(align_pages - 1);
                 continue;
             }
             for (q = p; q < p + n && contig_page_free(q, avoid); q++)
@@ -4679,10 +4692,19 @@ int xbox_ContiguousFree(uint32_t va)
     if (va < XBOX_CONTIG_BASE
             || (uint64_t)va >= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
         return 0;
-    /* Ours, but kept: without RECOMP_HEAP_RECLAIM contiguous memory is never
-     * reused, and 1 stops the caller handing it to the general heap. */
-    if (!xbox_HeapReclaimEnabled())
-        return 1;
+    /* Ours. Contiguous memory is given back by default (RECOMP_CONTIG_RECLAIM=0 keeps the old never-free behaviour): MoH European
+     * Assault frees each level's textures and surfaces here, and with every free ignored the 64 MB window ran dry after five or six
+     * level loads (log: "arena exhausted ... frees=0"), the next allocations came back NULL and the ground drew black. A 1 here also
+     * stops the caller handing the block to the general heap. */
+    {
+        static int on = -1;
+        if (on < 0) {
+            const char *e = getenv("RECOMP_CONTIG_RECLAIM");
+            on = !(e && atoi(e) == 0) || xbox_HeapReclaimEnabled();
+        }
+        if (!on)
+            return 1;
+    }
     first = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
 
     contig_lock();

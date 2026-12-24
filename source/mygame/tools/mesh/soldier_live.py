@@ -7,7 +7,7 @@ import os, struct, sys, math
 import numpy as np
 import bpy
 
-ROOT = r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame'
+ROOT = r'C:\moh-port\mygame'
 argv = sys.argv[sys.argv.index('--') + 1:]
 TH = int(argv[0], 16)
 SHOW = '--show' in argv

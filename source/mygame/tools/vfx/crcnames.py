@@ -1,8 +1,8 @@
 import re, sys, zlib, struct
-sys.path.insert(0, r'C:\Users\nsr\AppData\Local\Temp\claude\C--Users-nsr-Downloads-xboxrecomp-0-16-0\59a4f805-b616-4f02-9e26-c1442ad4b200\scratchpad')
+sys.path.insert(0, r'C:\Users\you\AppData\Local\Temp\claude\project\59a4f805-b616-4f02-9e26-c1442ad4b200\scratchpad')
 from xbestr import xbe, off2va
 
-GEN = r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\src\recomp\gen'
+GEN = r'C:\moh-port\mygame\src\recomp\gen'
 
 # all hex immediates in handler functions
 def consts(fname, sub):

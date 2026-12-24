@@ -21,6 +21,12 @@ add_compile_definitions(
     NOMINMAX
 )
 
+# Developer hotkeys (fog, draw distance, marks in the log...). OFF for the published game: they are not compiled at all.
+option(RECOMP_DEV_BUILD "developer hotkeys, act with RECOMP_DEV_KEYS=1" OFF)
+if(RECOMP_DEV_BUILD)
+    add_compile_definitions(RECOMP_DEV_BUILD)
+endif()
+
 # Diagnostic build (separate build dir): every direct call of the recompiled game counts itself in
 # recomp_call_profile_hit (game_patches.c); F10 in game writes the counts to profile_<n>.txt. Slower.
 option(RECOMP_CALL_PROFILE "count every direct call, F10 dumps the counts" OFF)
@@ -94,8 +100,24 @@ set(GAME_SOURCES
     src/net_menu.c
     src/recomp_manual.c
     src/game_patches.c
+    src/fast_paths.c
+    src/speech.c
+    src/comp_center.c
+    src/ground_weapon.c
     src/recomp_settings.c
     src/hud_hide.c
+    src/hud_diag.c
+    src/hud_layout.c
+    src/weapon_icon.c
+    src/hud_editor.c
+    src/hit_style.c
+    src/hm_style.c
+    src/cursor_style.c
+    src/style_thumb.c src/xh_style.c src/filter_preview.c src/squad_marker.c
+    src/blood_puff.c
+    src/blood_flow.c
+    src/blood_pool.c
+    src/planes_raid.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
     # src/custom_renderer.c
@@ -111,6 +133,10 @@ add_executable(${PROJECT_NAME} WIN32
     ${GAME_SOURCES}
     ${RECOMP_GEN_SOURCES}
 )
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/res/game.rc")
+    target_sources(${PROJECT_NAME} PRIVATE res/game.rc)
+endif()
 
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
@@ -144,6 +170,8 @@ if(MSVC)
         $<$<CONFIG:Release>:/DEBUG> $<$<CONFIG:Release>:/OPT:REF>
         $<$<CONFIG:Release>:/OPT:ICF>
     )
+    # Names for the static functions of the hand-written files too (a sampler blamed a neighbour for one of them).
+    set_source_files_properties(src/recomp_manual.c src/game_patches.c src/main.c PROPERTIES COMPILE_OPTIONS /Zi)
     # The generated code files can be very large. Increase object file section limit.
     target_compile_options(${PROJECT_NAME} PRIVATE /bigobj)
     # Every guest memory access (MEM32 & co) is volatile. Under MSVC's default
@@ -159,12 +187,59 @@ if(MSVC)
     # only, PGI = instrumented (play it, it writes *.pgc beside the exe), PGO = optimised with the recorded profile.
     # Use a separate build directory; the normal build/ is not touched.
     if(RECOMP_PGO)
+        set(RECOMP_RENDER_SOURCES)
+        foreach(_f nv2a_pb_scan.c nv2a_pb_exec.c nv2a_vsh_interp.c nv2a_combiner.c nv2a_gpu.c)
+            list(APPEND RECOMP_RENDER_SOURCES ${XBOXRECOMP_DIR}/src/kernel/${_f})
+        endforeach()
         target_compile_options(${PROJECT_NAME} PRIVATE /GL)
         if(RECOMP_PGO STREQUAL "PGI")
             target_compile_definitions(${PROJECT_NAME} PRIVATE RECOMP_PGI=1)
             target_link_options(${PROJECT_NAME} PRIVATE /LTCG:PGINSTRUMENT)
+            # The render thread's code (the executor and the D3D11 part, in the kernel library) is trained too: since 2026-12-23.
+            set_property(SOURCE ${RECOMP_RENDER_SOURCES} TARGET_DIRECTORY xbox_kernel APPEND PROPERTY COMPILE_OPTIONS /GL)
         elseif(RECOMP_PGO STREQUAL "PGO")
-            target_link_options(${PROJECT_NAME} PRIVATE /LTCG:PGOPTIMIZE)
+            target_link_options(${PROJECT_NAME} PRIVATE /LTCG:PGUPDATE)
+            # PGUPDATE, not PGOPTIMIZE: files and functions may have changed since the training run (PGOPTIMIZE stops with LNK1269).
+            # Code without a profile is compiled for SIZE there. A hand-written file therefore takes part only while it is byte for byte
+            # the one that was trained (its MD5 is in RECOMP_PGO_TRAINED, written by tools_dbg/train_files.py when the training build is
+            # made); one that changed since is compiled for speed the ordinary way, as all of them were before 2026-12-23.
+            set(RECOMP_PGO_TRAINED "${CMAKE_CURRENT_SOURCE_DIR}/backups/pgo_profile_current/trained_files.txt" CACHE FILEPATH "MD5 list of the trained files")
+            set(_trained "")
+            if(EXISTS "${RECOMP_PGO_TRAINED}")
+                file(STRINGS "${RECOMP_PGO_TRAINED}" _trained)
+            endif()
+            file(GLOB _incs ${XBOXRECOMP_DIR}/src/kernel/nv2a_*.inc)
+            set(_incs_ok TRUE)
+            foreach(_f IN LISTS _incs)
+                file(MD5 "${_f}" _m)
+                if(NOT "${_m}" IN_LIST _trained)
+                    set(_incs_ok FALSE)
+                endif()
+            endforeach()
+            set(_untrained "")
+            get_target_property(_srcs ${PROJECT_NAME} SOURCES)
+            foreach(_f IN LISTS _srcs)
+                if(_f MATCHES "\\.c$" AND NOT _f MATCHES "recomp/gen/")
+                    get_filename_component(_a "${_f}" ABSOLUTE)
+                    file(MD5 "${_a}" _m)
+                    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_a}")
+                    if(NOT "${_m}" IN_LIST _trained)
+                        set_property(SOURCE ${_f} APPEND PROPERTY COMPILE_OPTIONS /GL-)
+                        list(APPEND _untrained "${_f}")
+                    endif()
+                endif()
+            endforeach()
+            foreach(_f IN LISTS RECOMP_RENDER_SOURCES)
+                file(MD5 "${_f}" _m)
+                set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_f}")
+                if("${_m}" IN_LIST _trained AND (_incs_ok OR NOT _f MATCHES "nv2a_(gpu|pb_exec)"))
+                    set_property(SOURCE ${_f} TARGET_DIRECTORY xbox_kernel APPEND PROPERTY COMPILE_OPTIONS /GL)
+                else()
+                    list(APPEND _untrained "${_f}")
+                endif()
+            endforeach()
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_incs})
+            message(STATUS "PGO: hand-written files without a profile (changed since the training): ${_untrained}")
         else()
             target_link_options(${PROJECT_NAME} PRIVATE /LTCG)
         endif()

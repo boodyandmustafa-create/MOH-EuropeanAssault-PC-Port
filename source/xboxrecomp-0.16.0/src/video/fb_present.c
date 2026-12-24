@@ -297,22 +297,28 @@ static void fb_toggle_fullscreen(HWND h)
 volatile LONG g_fb_capture_request;
 volatile LONG g_audio_mark;             /* F8: marker for the RECOMP_APU_3D log */
 volatile LONG g_screenshot_request;     /* F12: save the next presented picture as screenshots\*.png (nv2a_gpu.c) */
+volatile LONG g_exec_dump_req;          /* F12 / F2: the game's render-queue dump of the next frames (recomp_manual.c, [XD] lines) */
 
 /* F8 / F9 below are developer keys: RECOMP_DEV_KEYS=1 only. */
 int (*g_net_address_key)(unsigned);
 static int fb_dev_keys(void)
 {
+#ifdef RECOMP_DEV_BUILD                             /* CMake option RECOMP_DEV_BUILD: the published game has no developer keys at all */
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("RECOMP_DEV_KEYS");
         v = (e && *e && *e != '0') ? 1 : 0;
     }
     return v;
+#else
+    return 0;
+#endif
 }
 
 static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    if (m == WM_KEYDOWN && w == VK_F8 && !(l & (1 << 30)) && fb_dev_keys()) {
+    extern volatile int g_tp_f8;
+    if (m == WM_KEYDOWN && w == VK_F8 && !g_tp_f8 && !(l & (1 << 30)) && fb_dev_keys()) {
         InterlockedIncrement(&g_audio_mark);
         return 0;
     }
@@ -326,10 +332,12 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     if (m == WM_KEYDOWN && w == VK_F2 && !(l & (1 << 30))) {
         InterlockedExchange(&g_fb_capture_request, 2);
         InterlockedExchange(&g_screenshot_request, 1);
+        InterlockedExchange(&g_exec_dump_req, 1);
         return 0;
     }
     if (m == WM_KEYDOWN && w == VK_F12 && !(l & (1 << 30))) {
         InterlockedExchange(&g_screenshot_request, 1);
+        InterlockedExchange(&g_exec_dump_req, 1);
         return 0;
     }
     /* First press only (bit 30: the key was already down), and with Alt held
@@ -809,6 +817,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         wc.hCursor       = recomp_war_cursor();   /* the round; NULL = the system arrow */
         if (!wc.hCursor)
             wc.hCursor   = LoadCursorA(NULL, IDC_ARROW);
+        wc.hIcon         = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));   /* the game's res/game.rc; NULL without one = as before */
         wc.lpszClassName = "XboxRecompFramebuffer";
         RegisterClassA(&wc);
     }
@@ -846,6 +855,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         return 0;
     }
     s_hwnd = hwnd;
+    recomp_war_cursor_startup();                /* the saved cursor style (F1 Mouse cursor) */
     { extern void recomp_screenfx_set_game_window(void *); recomp_screenfx_set_game_window(hwnd); } /* SCREEN-FX */
     hdc = GetDC(hwnd);
     {

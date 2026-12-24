@@ -107,8 +107,42 @@ typedef struct {
     int scope_mask;             /* preserve the viewport edges of a scoped HUD */
     float hud_anchor_x;         /* quarter viewport campaign-space origin */
     float hud_shift;            /* ... and moved by this fraction of the picture width (edge anchoring, per batch) */
+    float hud_ys, hud_yo;       /* CO-OP split HUD: y times hud_ys plus hud_yo of the picture height (0 = off) */
+    int hand;                   /* with weapon: the player's hands / arms (texture hash), which get no weapon light or reflection */
     int weapon;                 /* a first-person weapon draw (inside the stream markers of the weapon pass): lit by nv2a_gpu_weapon_* */
+    int chrain;                 /* a skinned character draw (soldier) outside the weapon pass, while it is wet: gets the lean rain variant (nv2a_gpu_chrain_*) */
+    int pickup_glint;
+    int parallax;              /* an opaque world surface (wall, floor, ground): its texture may get parallax (nv2a_gpu_parallax_level) */
+    uint64_t plx_hash, plx_phash;   /* with parallax: the stage-0 texture's hash and its decoded-pixel hash (<hash>_h.png in mods\textures names a height map) */
 } Nv2aGpuProgram;
+
+/* A batch kept by the executor's geometry memory (nv2a_geo.inc): the inputs and triangles nv2a_gpu_draw_program is given when it is drawn again
+ * unchanged. gen, vbase and ibase are nv2a_gpu.c's: where the card's own memory holds them (gen 0 = nowhere yet). */
+typedef struct {
+    const float (*vin)[4];
+    const uint32_t *gi;
+    uint32_t nv, ngi, nused, uses;
+    uint32_t gen, vbase, ibase;
+} Nv2aGpuGeo;
+/* The kept batch the next nv2a_gpu_draw_program calls may be drawing (they compare the pointers), NULL = none. */
+void nv2a_gpu_geo(Nv2aGpuGeo *g);
+
+/* PARALLAX: level 0 Off, 1 Low, 2 Medium, 3 High. world_view: the game side reports the tan of the world view's half angles (across /
+ * down) every frame; parallax_level is 0 while the setting is off or no world view was reported lately (a menu). */
+void nv2a_gpu_parallax_config(int level);
+int  nv2a_gpu_parallax_level(void);
+void nv2a_gpu_world_view(float tan_h, float tan_v);
+
+/* AMBIENT OCCLUSION: level 0 Off .. 3 High. ao_proj: the camera's projection matrix (16 floats) every frame, for the depth -> view depth mapping;
+ * ao_pass: the executor reached the weapon pass's begin marker (the world is drawn): the AO runs here, once a frame. */
+void nv2a_gpu_ao_config(int level);
+int  nv2a_gpu_ao_level(void);
+void nv2a_gpu_pd_late(void);    /* the weapon pass ended: copy the plane (the weapon's depth) for the puff shaders */
+int  nv2a_gpu_filter_active(void);   /* a screen filter is on: the weapon pass end marker must run nv2a_gpu_filter_pass */
+void nv2a_gpu_filter_pass(void);     /* the weapon pass ended: filter the finished world and gun (before the HUD) */
+int  nv2a_gpu_pd_on(void);      /* a blood puff / smoke cloud is on screen: the world's depth is being copied (the world's last batch must be flushed before the weapon clear) */
+void nv2a_gpu_ao_proj(const float *m);
+void nv2a_gpu_ao_pass(void);
 
 /* WEAPON LIGHTING (the first-person weapon, like a modern shooter): the game side puts a marker (a NO_OPERATION method with
  * magic 0x57504Cxx) into the pushbuffer where the weapon pass begins and ends; the executor sets g_nv_wpn_pass while it is
@@ -117,9 +151,13 @@ typedef struct {
 extern volatile int g_nv_wpn_pass;
 void nv2a_gpu_weapon_config(int level);
 int  nv2a_gpu_weapon_level(void);
+void nv2a_gpu_weapon_dirt_config(int kind, int level);     /* kind 0 blood, 1 dust, 2 rain on the weapon: each its own setting, 0 off .. 3 high */
+int  nv2a_gpu_weapon_dirt_level(int kind);
+int  nv2a_gpu_weapon_active(void);                         /* light, blood, dust or rain is on */
 void nv2a_gpu_weapon_view(float tan_h, float tan_v);   /* tan of the weapon pass projection's half angles, across / down (game side) */
 void nv2a_gpu_weapon_trigger(int kind, float strength);   /* 0 = blood, 1 = dust; any thread */
 void nv2a_gpu_weapon_rain(float strength);                /* 0 = dry; any thread, every ~100 ms while it rains */
+int  nv2a_gpu_chrain_on(void);                            /* rain on soldiers (skinned characters) follows Weapon rain: on AND wet right now; the executor only marks character draws then (a dry level costs nothing) */
 void nv2a_gpu_weapon_get_tan(float *h, float *v);          /* what the weapon shader uses (for the log) */
 void nv2a_gpu_weapon_clean(void);                         /* wipe the weapon (a level load) */
 void nv2a_gpu_weapon_blood_color(float r, float g, float b);   /* the blood colour setting, 0..1 */
@@ -177,8 +215,32 @@ void nv2a_gpu_present_stop(void);   /* back to the window thread */
 /* HUD bar drawn into the presented picture (any thread, call every frame it is wanted; gone 200 ms after the last call).
  * x, y = top-left, h = height, aspect = width / height, all fractions of the picture; fill 0..1 rises from the bottom. */
 void nv2a_gpu_hud_bar(float x, float y, float h, float aspect, float fill);
+/* Armor: a grey layer over the game's green health ring (mygame armor.c). cx, cy, rx, ry = the centre and the radii of the middle of
+ * the band as fractions of the picture's width / height; fill 0..1 of the 320 degree arc (it starts under the medkit tile at the bottom of the ring and
+ * runs clockwise); flash 0..1 = a bright moment. Call it every frame it is wanted (any thread; gone 200 ms after the last call). */
+void nv2a_gpu_hud_ring(float cx, float cy, float rx, float ry, float fill, float flash);
+/* Sprites from mods\recomp\heal\heal_atlas.png (the heal animation, mygame heal_anim.c). Each item: the sprite's rectangle in the atlas (ax, ay, aw, ah),
+ * its pivot inside it (px, py), the pivot's place on the 1920 x 1080 reference screen (x, y: the reference is fitted to the picture's height and
+ * centred, so an ultrawide picture shows the same size), rotation (radians, clockwise), scale (sx, sy), alpha, reveal (0..1 of the width, 1 = all).
+ * Drawn in array order. Call it every frame it is wanted (any thread; gone 200 ms after the last call); n = 0 clears; n = -1 only loads the atlas. */
+typedef struct { float ax, ay, aw, ah, px, py, x, y, rot, sx, sy, a, rv; } NvSprite;
+void nv2a_gpu_hud_sprites(const NvSprite *it, int n);
+void nv2a_gpu_hud_wpnicon(int cell, float cx, float cy, float h, float alpha);   /* weapon_icon.c: one cell of mods\recomp\hud\weapon_icons.png (256 x 96 cells, 4 per row) centred at (cx, cy) as picture fractions, h = height fraction; every frame wanted, gone 150 ms later; cell < 0 clears */
+int  nv2a_gpu_hud_sprites_ready(void);          /* 1 = the atlas is loaded (known after the first present that wanted it), -1 = not found */
 /* Hit marker drawn into the presented picture: an X at the centre for about 320 ms; kind 1 = white (hit), 2 = red (kill). */
 void nv2a_gpu_hud_hitmark(int kind);
+void nv2a_gpu_hud_crosshair(float cx, float cy);
+/* Dead Eye marks (mygame dead_eye.c): n small red X's at picture positions xy[2n] (0..1, x right, y down); call it every frame they are wanted
+ * (any thread; gone 200 ms after the last call); n = 0 clears at once. */
+void nv2a_gpu_hud_marks(int n, const float *xy);
+/* A whole page the game side painted (BGRA, top-down, w x h) drawn over the presented picture, alpha 0..1. Call it as
+ * often as wanted (the page stays 300 ms after the last call); changed = the pixels are new. NULL closes it at once. */
+void nv2a_gpu_hud_bitmap(const void *bgra, int w, int h, float alpha, int changed);
+/* A negative alpha means the page's own alpha byte decides, pixel by pixel (a page of pieces over the picture). */
+/* A copy of the presented picture for the game side (the fifth line of the Options screen reads the menu's own
+ * selection band from it). Ask for one, then read: dst holds w * h * 4 bytes; 1 = a copy not read yet. */
+void nv2a_gpu_grab(void);
+int  nv2a_gpu_grab_read(void *dst, int cap, int *w, int *h);
 
 /* Ultrawide (RECOMP_ASPECT = "21:9", "2.37" or "auto"; see nv2a_gpu.c). recomp_wide_target: the configured gameplay shape (0 =
  * plain 16:9). recomp_wide_frame: the game side says the gameplay picture it is drawing now has this shape (0 = normal).

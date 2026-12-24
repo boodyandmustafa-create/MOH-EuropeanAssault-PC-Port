@@ -5,7 +5,7 @@ from vivlib import read_viv
 from xfnlib import Xfn
 import arfont, arshape, preview
 
-root = r"C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DATA"
+root = r"C:\moh-port\mygame\game\DATA"
 ttf = r"C:\Windows\Fonts\tahomabd.ttf"
 out = sys.argv[1]
 _, _, _, _, fl = read_viv(os.path.join(root, "SHARED/UI/FE/realfont.viv"))

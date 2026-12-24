@@ -54,6 +54,11 @@ int mkb_native_aim_take(float *yaw, float *pitch);
  * sprint_recover). The hook keeps the stamina. */
 int mkb_sprint_query(float *speed, float *secs, float *recover);
 
+/* Hold breath (sniper scope): 1 while R3 on the pad or the breath key (mkb.ini breath_key, default Left Shift) is down and
+ * the port says a sniper's scope is up (g_mkb_sniper_scoped). R3 is hidden from the game in that case. */
+int mkb_breath_held(void);
+extern volatile int g_mkb_sniper_scoped;
+
 /*
  * Merge the mouse+keyboard virtual pad on top of *pState, in place.
  * Buttons OR in, analog buttons take the larger value, and the aim
@@ -104,7 +109,7 @@ void mkb_sprint_pad_moving(int moving, int tired);
  * Keyboard / mouse: up to four key codes per function (VK codes, MKB mouse buttons 0x100.., the
  * wheel 0x105); the movement keys are separate. Gamepad: up to two physical buttons per function
  * (the MKB_PB_* indices, -1 = none). */
-#define MKB_ACT_COUNT 15
+#define MKB_ACT_COUNT 19
 #define MKB_PB_COUNT  16
 int  mkb_action_count(void);
 const char *mkb_action_label(int a);
@@ -129,6 +134,7 @@ void mkb_set_icon_style(int style);
 void mkb_set_icon_style_name(const char *value);
 void mkb_note_pad(const XBOX_INPUT_STATE *raw);
 void mkb_icons_poll(void);
+int  mkb_prompt_label(int act, char *out, size_t n);   /* the control a function (MKB_ACT_*, index in the list: melee = 11) answers to on the device in use, upper case */
 
 /* The pad, translated in place by those bindings (not in menus); call before the keyboard merge. */
 void mkb_pad_translate(XBOX_INPUT_STATE *pState);

@@ -274,6 +274,10 @@ def install_presentation(gen):
                 end = body.index("    PUSH32(esp, esi);",start) + len("    PUSH32(esp, esi);")
                 if end-start>500 or f"loc_{edit:08X}: ;" not in body[start:start+6000]:
                     sys.exit("Unexpected movie callback layout")
+                # Upstream 0.9.4 already installs the callback in its generated code.
+                callback = body[start:body.index(f"loc_{edit:08X}: ;", start)]
+                if "game_movie_skip_pressed" in callback and f"goto loc_{edit:08X};" in callback:
+                    continue
                 marker = body[start:end]
                 edit = ("\n    { extern int game_movie_skip_pressed(void); "
                         f"if (game_movie_skip_pressed()) goto loc_{edit:08X}; }}")

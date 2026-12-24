@@ -234,7 +234,8 @@ void game_ai_probe(uint32_t id, uint32_t ret, uint32_t self)
  * soldier + 0x2C60 (soldier class vtable 0x317008): +0x98 = maximum, +0x9C = current, +0x88 = 3 once it reached zero.
  * Every change of that value goes through sub_00016BE0(this = meter, float delta); a hit is a negative delta. The hook
  * line in recomp_0000.c (marker DMG-MODE) calls game_meter_add before the add, and this code may rewrite the delta:
- *   Normal      nothing changes (a Damage line in mods\weapons\<Name>.txt works).
+ *   Both modes apply distance scaling to selected player shots after calculating damage.
+ *   Normal      uses the game's damage (including weapon mods).
  *               Low damage ignores such a Damage line: the hit count is fixed, whatever the file says.
  *   Low damage  the bullet that hit is known from game_hit_confirm (ballistics row = bullet + 0x174; row +0 = the weapon's
  *               id, row +8 = base damage). Light guns (pistols, SMGs, MGs): 7 hits to kill, 3 for a head shot. Heavy
@@ -248,6 +249,9 @@ void game_ai_probe(uint32_t id, uint32_t ret, uint32_t self)
  * the sprint hook) then looks at the victim's meter: dead -> red X, alive -> white X, both drawn by nv2a_gpu_hud_hitmark.
  * ============================================================ */
 extern void nv2a_gpu_hud_hitmark(int kind);
+extern void nv2a_gpu_hud_hitmark_at(int kind, float cy);
+extern void nv2a_gpu_hud_hitmark_xy(int kind, float dx, float cy);
+int game_coop_shooter_view(uint32_t shooter);     /* coop.c: co-op split screen half of the shooter (1 top, 2 bottom, 0 none) */
 uint32_t game_pc_get(void);
 int recomp_menu_up(void);
 
@@ -319,10 +323,10 @@ static float dm_hits(float a)
 }
 
 /* the bullets that reached a soldier (game_hit_confirm runs before the damage is applied), newest last */
-static struct { uint32_t meter; DWORD t; float base; int heavy; } s_blt[8];
+static struct { uint32_t meter; DWORD t; float base, scale; int heavy; } s_blt[8];
 static int s_blt_n;
 
-static int dm_bullet_for(uint32_t meter, float *base, int *heavy)
+static int dm_bullet_for(uint32_t meter, float *base, int *heavy, float *scale)
 {
     int i;
     DWORD now = GetTickCount();
@@ -331,13 +335,35 @@ static int dm_bullet_for(uint32_t meter, float *base, int *heavy)
         if (s_blt[k].meter == meter && (int)(now - s_blt[k].t) < 500) {
             *base = s_blt[k].base;
             *heavy = s_blt[k].heavy;
+            if (now - s_blt[k].t < 50)
+                *scale = s_blt[k].scale;
+            s_blt[k].meter = 0;
             return 1;
         }
     }
     return 0;
 }
 
-static void dm_note_bullet(uint32_t victim, uint32_t bullet)
+static float dm_distance_scale(const char *name, uint32_t player, uint32_t victim)
+{
+    static const char *const guns[] = {
+        "45Auto", "MP45Auto", "Thompson", "MP40", "PPSH", "Stg", "Bar"
+    };
+    float sum = 0, a, b;
+    unsigned i;
+    if (!player || player == victim) return 1.0f;
+    for (i = 0; i < sizeof guns / sizeof guns[0]; ++i)
+        if (!_stricmp(name, guns[i])) break;
+    if (i == sizeof guns / sizeof guns[0]) return 1.0f;
+    for (i = 0x60; i <= 0x68; i += 4) {
+        if (!dm_rdf(player + i, &a) || !dm_rdf(victim + i, &b)) return 1.0f;
+        sum += (a-b)*(a-b);
+    }
+    if (!(sum > 400.0f && sum < 1000000.0f)) return 1.0f;
+    return sum >= 3600.0f ? 0.5f : 1.0f - (sqrtf(sum) - 20.0f) / 80.0f;
+}
+
+static void dm_note_bullet(uint32_t victim, uint32_t bullet, uint32_t player)
 {
     uint32_t row = 0, id = 0;
     float base = 0.0f, range = 0.0f;
@@ -352,6 +378,7 @@ static void dm_note_bullet(uint32_t victim, uint32_t bullet)
     s_blt[s_blt_n & 7].t = GetTickCount();
     s_blt[s_blt_n & 7].base = base;
     s_blt[s_blt_n & 7].heavy = heavy;
+    s_blt[s_blt_n & 7].scale = dm_distance_scale(nm, player, victim);
     s_blt_n++;
     if (logged < 30) {
         logged++;
@@ -359,6 +386,11 @@ static void dm_note_bullet(uint32_t victim, uint32_t bullet)
                 (double)base, (double)range, heavy ? "heavy" : "light");
     }
 }
+
+/* CORPSE PAIN (apu_vp.c): the tick of the last hit on a body that was already dead. The game still plays its own pain voice (three layers of clips
+ * with the same start, found in the sound log) for every bullet or blast into a corpse; the sound mixer silences exactly those clips while this
+ * tick is fresh (400 ms). RECOMP_CORPSE_PAIN=1 keeps the game's voice. */
+volatile unsigned long g_corpse_hit_tick;
 
 void game_meter_add(uint32_t meter, uint32_t sp)
 {
@@ -379,7 +411,8 @@ void game_meter_add(uint32_t meter, uint32_t sp)
         return;
     a = -d;
     nd = d;
-    known = dm_bullet_for(meter, &base, &heavy);
+    float scale = 1.0f;
+    known = dm_bullet_for(meter, &base, &heavy, &scale);
     if (s_dm) {
         if (known && base > 0.01f) {
             head = a >= base * 3.0f;                    /* a head shot is 5x the row's damage */
@@ -394,8 +427,22 @@ void game_meter_add(uint32_t meter, uint32_t sp)
             if (a > share)
                 nd = -share;
         }
-        if (nd != d) {
+    }
+    nd *= scale;
+    if (nd != d) {
             uint32_t w;
+            memcpy(&w, &nd, 4);
+            __try {
+                *(volatile uint32_t *)((uintptr_t)(sp + 4u) + g_xbox_mem_offset) = w;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                return;
+            }
+    }
+    {   /* MELEE COUNTER (melee_counter.c): after a successful counter, the player's own melee (a hit with no known bullet) kills that enemy */
+        extern int game_qte_counter_kill(uint32_t sol, int known_bullet);
+        if (cur > 0.0f && game_qte_counter_kill(meter - 0x2C60u, known)) {
+            uint32_t w;
+            nd = -(cur + mx);
             memcpy(&w, &nd, 4);
             __try {
                 *(volatile uint32_t *)((uintptr_t)(sp + 4u) + g_xbox_mem_offset) = w;
@@ -404,10 +451,39 @@ void game_meter_add(uint32_t meter, uint32_t sp)
             }
         }
     }
+    {   /* A DOWNED ENEMY IS FINISHED: a soldier who falls (state 2, health about 2) never dies by himself, the game takes only 1/1000 of a bullet off him
+         * (-0.006 / -0.012 a hit, the log), so he lies there "alive" and every bullet into the body plays the game's pain voice again. The first such bullet
+         * kills him properly: the game then treats him as the corpse he already looks like (team 19, no more hit voices). */
+        uint32_t st2 = 0, tm2 = 0;
+        static unsigned fin_n;
+        if (cur > 0.0f && nd < 0.0f && nd > -0.2f && dm_rd(meter + 0x88u, &st2) && st2 == 2u && dm_rd(meter - 0x2C60u + 0xD8u, &tm2) && tm2 == 3u) {
+            uint32_t w;
+            nd = -(cur + mx);
+            memcpy(&w, &nd, 4);
+            __try {
+                *(volatile uint32_t *)((uintptr_t)(sp + 4u) + g_xbox_mem_offset) = w;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                return;
+            }
+            if (fin_n++ < 30)
+                fprintf(stderr, "[FINISH] downed enemy %08X (health %g) finished by a bullet\n", meter - 0x2C60u, (double)cur);
+        }
+    }
     {   /* PAIN SOUNDS (game_sfx.c): the final hit size decides pain or scream; a soldier who is already down makes no sound */
-        uint32_t st = 0;
-        if (cur > 0.0f && !(dm_rd(meter + 0x88u, &st) && st == 3u))
-            game_pain_event(meter - 0x2C60u, cur + nd <= 0.0f);
+        uint32_t st = 0, tm = 0;
+        if (cur > 0.0f && !(dm_rd(meter + 0x88u, &st) && st == 3u) && !(dm_rd(meter - 0x2C60u + 0xD8u, &tm) && tm == 19u)
+            ) {   /* team 19 = a dead body; state 2 = down and dying (health above 0, every bullet a tiny hit): no pain sound and no scream, but the death effects below still run */
+            if (st < 2u && (nd < -0.05f || cur + nd <= 0.0f))
+                game_pain_event(meter - 0x2C60u, cur + nd <= 0.0f);
+            if (game_decap_get() && getenv("RECOMP_DECAP_LOG"))
+                fprintf(stderr, "[PAINDBG] t=%lu soldier %08X team %u state %u health %g hit %g -> queued\n", (unsigned long)GetTickCount(), meter - 0x2C60u, tm, st, (double)cur, (double)nd);
+            if (cur + nd <= 0.0f) {
+                extern void game_armor_enemy_died(uint32_t sol);       /* armor.c: maybe a shield pickup */
+                game_armor_enemy_died(meter - 0x2C60u);
+                { extern void game_smoke_enemy_died(uint32_t sol); game_smoke_enemy_died(meter - 0x2C60u); }       /* smoke.c: maybe a smoke grenade */
+            }
+        } else
+            g_corpse_hit_tick = GetTickCount();                     /* damage into a body that was already dead (a blast, a bullet): see g_corpse_hit_tick */
     }
     if (logged < 40) {
         logged++;
@@ -417,7 +493,23 @@ void game_meter_add(uint32_t meter, uint32_t sp)
     }
 }
 
-static struct { uint32_t meter; DWORD t; float before; } s_pend[4];
+/* KILL CAM (kill_cam.c): how much damage a bullet of this ballistics row is going to do to this soldier, by the same rules as game_meter_add
+ * (Normal: the row's damage, x5 for the head; Low damage: a share of his maximum health). 0 = unknown. */
+float game_hit_damage_pred(uint32_t victim, float base, int heavy, int head)
+{
+    float mx = 0.0f;
+    if (s_dm < 0)
+        dm_init();
+    if (!dm_rdf(victim + 0x2C60u + 0x98u, &mx) || !(mx > 1.0f) || !(mx < 100000.0f))
+        return 0.0f;
+    if (!s_dm)
+        return base * (head ? 5.0f : 1.0f);
+    if (heavy)
+        return head ? mx * 1.001f : mx * 0.5005f;
+    return mx / (head ? 3.0f : 7.0f) * 1.001f;
+}
+
+static struct { uint32_t meter; DWORD t; float before; int heavy, enemy, view; } s_pend[4];
 static int s_npend;
 
 void game_hit_confirm(uint32_t victim, uint32_t bullet)
@@ -425,17 +517,21 @@ void game_hit_confirm(uint32_t victim, uint32_t bullet)
     uint32_t shooter = 0, alt = 0, st = 0, pc = game_pc_get();
     float cur = 1.0f;
     static int logged_mine, logged_other;
-    int mine;
+    int mine, view;
 
     if (s_dm < 0)
         dm_init();
-    if (s_dm)
-        dm_note_bullet(victim, bullet);
-    if (!s_hm)
+    int have_shooter = dm_rd(bullet + 0x180u, &shooter);
+    if (pc && (uint32_t)(shooter - pc) < 0x400u)
+        dm_note_bullet(victim, bullet, pc);
+    else if (s_dm)
+        dm_note_bullet(victim, bullet, 0);
+    if (!s_hm && game_killcam_get() <= 0)       /* the kill camera waits for the same confirmed kill as the red X */
         return;
-    if (!dm_rd(bullet + 0x180u, &shooter))
+    if (!have_shooter)
         return;
-    mine = pc && (uint32_t)(shooter - pc) < 0x400u;
+    view = game_coop_shooter_view(shooter);
+    mine = (pc && (uint32_t)(shooter - pc) < 0x400u) || view;
     /* every line carries both owner candidates; other shooters are only logged when they sit near the player object, so a
      * wrong window shows up in one run instead of being hidden behind the first 12 enemy shots */
     if (mine ? logged_mine < 12 : (logged_other < 12 && pc && (uint32_t)(shooter - pc + 0x10000u) < 0x20000u)) {
@@ -454,18 +550,348 @@ void game_hit_confirm(uint32_t victim, uint32_t bullet)
         s_pend[s_npend].meter = victim + 0x2C60u;
         s_pend[s_npend].t = GetTickCount();
         s_pend[s_npend].before = cur;
+        s_pend[s_npend].heavy = 0;
+        s_pend[s_npend].view = view;
+        { uint32_t tm = 0; s_pend[s_npend].enemy = dm_rd(victim + 0xD8u, &tm) && tm == 3u; }      /* the team while he is still alive (a dead soldier may lose it) */
+        {   /* the weapon class, for the kill camera's "Long shots" mode */
+            uint32_t row = 0, id = 0;
+            float range = 0.0f;
+            char nm[32] = "";
+            if (dm_rd(bullet + 0x174u, &row) && dm_rd(row, &id) && dm_rdf(row + 0x14u, &range))
+                s_pend[s_npend].heavy = game_weapon_is_heavy(id, nm, sizeof nm) || range >= 200.0f;
+        }
         s_npend++;
+    }
+}
+
+/* DISMEMBERMENT (Recomp Settings "Dismemberment", renderer side: nv2a_pb_exec.c dc_hook). sub_000FB7C0 (a soldier is hit by a bullet) reads
+ * the hit zone from the ray test (esp + 0xC4, a number 0..20) and maps it to a damage class with the byte table at 0xFC070
+ * (0 0 1 2 2 2 2 2 2 1 1 1 1 3 3 3 3 3 3 1 1): zones 0 and 1 go to the class that has the helmet roll, so they are the head. The hook
+ * (marker DECAP, at loc_000FB8C4) calls game_decap_zone; when the player's bullet hit an enemy's head and the soldier is dead 10 ms later
+ * (the damage is applied by then), his feet position goes to the renderer, which draws him without a head and throws a blood burst.
+ * A body that was already dead is taken at once. RECOMP_DECAP_ZONES=<mask> changes which zones count (default 3 = zones 0 and 1),
+ * RECOMP_DECAP_LOG=1 logs every zone the player's bullets hit. */
+extern void nv2a_decap_set(int id, float x, float y, float z);
+extern void nv2a_decap_drop(int id);
+extern void nv2a_decap_cut(int id, int kind, float hx, float hy, float hz);
+extern void nv2a_decap_clear(void);
+static int s_dcp_on = -1;
+static void game_decap_forget(void);
+int  game_decap_get(void)
+{
+    if (s_dcp_on < 0) {
+        const char *e = getenv("RECOMP_DECAP");
+        s_dcp_on = e && e[0] == '1';
+    }
+    return s_dcp_on;
+}
+void game_decap_set(int on)
+{
+    game_decap_get();
+    s_dcp_on = on ? 1 : 0;
+    if (!on) {
+        game_decap_forget();
+        nv2a_decap_clear();                             /* heads come back at once */
+        { void game_gib_clear(void); game_gib_clear(); }/* and the bodies that were blown apart */
+    }
+}
+
+static struct { uint32_t victim; DWORD t; int kind; float hit[3]; } s_dcq[12];     /* kind: 0 head, 1 arm, 2 leg */
+static int s_ndcq;
+
+static int dcp_dead(uint32_t victim)
+{
+    uint32_t st = 0;
+    float cur = 1.0f;
+    if (dm_rd(victim + 0x2C60u + 0x88u, &st) && st == 3u)
+        return 1;
+    return dm_rdf(victim + 0x2C60u + 0x9Cu, &cur) && cur <= 0.0f;
+}
+
+/* the co-op work calls a renderer function that may not exist yet; used only when nothing else defines it */
+void dbg_coopbody_stub(int i, int on, float x, float y, float z, float yaw) { (void)i; (void)on; (void)x; (void)y; (void)z; (void)yaw; }
+#pragma comment(linker, "/alternatename:nv2a_coopbody_player=dbg_coopbody_stub")
+
+/* DIAGNOSTIC: every indirect call inside the soldier OnHit sub_000FB7C0 (patched in recomp_0029.c): which one makes the pain voice on a corpse */
+void game_dbg_icall(uint32_t target, uint32_t site)
+{
+    static int lg = -1, n;
+    if (lg < 0) {
+        const char *l = getenv("RECOMP_DECAP_LOG");
+        lg = l && l[0] == '1';
+    }
+    if (lg > 0 && n < 6000) {
+        n++;
+        fprintf(stderr, "[ICALL] t=%lu site %05X -> target %08X\n", (unsigned long)GetTickCount(), site, target);
+    }
+}
+
+/* sub_000FB7C0 delivers the hit to the soldier's own damage handler (sub_000F9F70, pain animation and voice); for a dead body (team 19 / state 3)
+ * that is skipped, so a shot corpse makes no pain voice. Only while the Dismemberment switch is on. Blood and impact effects are other calls. */
+/* this hit's soldier, and whether he was ALREADY dead before it (game_corpse_hit_note, at the start of OnHit, before the damage: the
+ * killing shot still reads "alive", so his death cry plays) */
+static uint32_t s_ch_victim;
+static int s_ch_dead;
+static DWORD s_ch_tick;
+
+/* 2026-12-18 (his QUIET test, 12 hits on 2 corpses): the game's pain voice played after EVERY hit on a dead body (enemy 1: pair 1A06.. /
+ * 7BF5.. 30976 frames ~210 ms after the hit; enemy 2: 0EA7.. / 4F83.. 22144 at the hit + 5A32.. 32832). The old test (team 19 or state 3)
+ * never matched: kept bodies stay team 3 with state != 3, only their health is <= 0 ("dead" in [DECAP]). Now: skipped whenever the soldier
+ * was already dead before this hit (game_corpse_hit_note), whatever the Dismemberment switch. RECOMP_CORPSE_HITMSG=1 gives the game's way. */
+int game_decap_skip_hit(uint32_t victim)
+{
+    static int lg = -1, n;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_CORPSE_HITMSG");
+        on = !(e && e[0] == '1');
+    }
+    if (!on || victim != s_ch_victim || !s_ch_dead || GetTickCount() - s_ch_tick > 200u)
+        return 0;
+    if (lg < 0) {
+        const char *l = getenv("RECOMP_DECAP_LOG");
+        lg = l && l[0] == '1';
+    }
+    if (lg > 0 && n < 40) {
+        n++;
+        fprintf(stderr, "[DECAP] hit on dead body %08X: damage handler skipped\n", victim);
+    }
+    return 1;
+}
+
+/* CORPSE HIT VOICE (2026-12-18, his quiet test of A72B466F): skipping the FBAED message did not stop it. The voice comes from OnHit's
+ * direct call at FBC99: sub_0002D910(health <= 0, soldier) = the game's audio "soldier hit" event (type 8, class + distance to the
+ * listener); the sound system then picks a voice by chance (3 clips of ~18000 frames on 7 of 17 corpse hits). Our "blood on every hit"
+ * hook (game_blood_all) sends corpse hits down this path. Skip the event when the soldier was already dead before this hit; the killing
+ * shot still reads alive, so the death cry stays. RECOMP_CORPSE_HITMSG=1 gives the game's way. */
+int game_corpse_hitsnd_skip(uint32_t victim)
+{
+    static int lg = -1, n;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_CORPSE_HITMSG");
+        on = !(e && e[0] == '1');
+    }
+    if (!on || victim != s_ch_victim || !s_ch_dead || GetTickCount() - s_ch_tick > 200u)
+        return 0;
+    if (lg < 0) {
+        const char *l = getenv("RECOMP_DECAP_LOG");
+        lg = l && l[0] == '1';
+    }
+    if (lg > 0 && n < 40) {
+        n++;
+        fprintf(stderr, "[DECAP] hit on dead body %08X: hit voice event skipped\n", victim);
+    }
+    return 1;
+}
+
+/* BULLET IN CLOTH (2026-12-15): every bullet of the player that hits a soldier (alive or dead) lets a puff of dust and fibres out of the body,
+ * back along the line to the shooter's eye (blood_puff.c blood_puff_cloth). RECOMP_CLOTHFX=0 turns it off (default on). */
+static int s_cloth_on = -1;
+int game_cloth_fx_get(void)
+{
+    if (s_cloth_on < 0) {
+        const char *e = getenv("RECOMP_CLOTHFX");
+        s_cloth_on = !(e && e[0] == '0');
+    }
+    return s_cloth_on;
+}
+void game_cloth_fx_set(int on) { game_cloth_fx_get(); s_cloth_on = on ? 1 : 0; }
+static void game_cloth_hit(float hx, float hy, float hz, uint32_t pc, int dead)
+{
+    extern void nv2a_hole_add(float x, float y, float z, float size, float ex, float ey, float ez, int dead);
+    static unsigned seed = 12345u;
+    float sz, ex = 0.0f, ey = 0.0f, ez = 0.0f, fx = 0.0f, fy = 0.0f, fz = 0.0f;
+    uint32_t stance = 2;
+    if (!(hx - hx == 0.0f && hy - hy == 0.0f && hz - hz == 0.0f) || (hx == 0.0f && hy == 0.0f && hz == 0.0f))
+        return;
+    seed = seed * 1664525u + 1013904223u;
+    sz = 0.8f + 0.5f * (float)((seed >> 8) & 0xFFFFu) / 65535.0f;
+    /* the shooter's eye (feet + eye height by stance): the renderer aims a ray from it through the hit point at the body's real triangles */
+    {
+        static const float eye_h[3] = { 0.55f, 1.15f, 1.62f };          /* prone, crouched, standing */
+        union { uint32_t u; float f; } nan_bits;
+        nan_bits.u = 0x7FC00000u;
+        ex = nan_bits.f;
+        if (pc && dm_rdf(pc + 0x60u, &fx) && dm_rdf(pc + 0x64u, &fy) && dm_rdf(pc + 0x68u, &fz) && fx - fx == 0.0f && fy - fy == 0.0f && fz - fz == 0.0f
+            && !(fx == 0.0f && fy == 0.0f && fz == 0.0f)) {
+            dm_rd(pc + 0x3F8u, &stance);
+            if (stance > 2u)
+                stance = 2u;
+            ex = fx; ey = fy; ez = fz + eye_h[stance];
+        }
+    }
+    nv2a_hole_add(hx, hy, hz, sz, ex, ey, ez, dead);             /* the renderer finds the body's surface and pins a torn hole on it (nv2a_pb_exec.c BULLET HOLES) */
+}
+
+/* OnHit (sub_000FB7C0, right after its ray test passed): a bullet really hit a soldier who is already dead (team 19 or health 0) -> g_corpse_hit_tick */
+void game_corpse_hit_note(uint32_t victim)
+{
+    uint32_t tm = 0;
+    s_ch_victim = victim;
+    s_ch_dead = (dm_rd(victim + 0xD8u, &tm) && tm == 19u) || dcp_dead(victim);
+    s_ch_tick = GetTickCount();
+    if (s_ch_dead)
+        g_corpse_hit_tick = s_ch_tick;
+}
+
+void game_decap_zone(uint32_t victim, uint32_t bullet, uint32_t zone, float hx, float hy, float hz)
+{
+    static int mask = -1, lg = -1, logged, limbs = -1;
+    uint32_t shooter = 0, pc = game_pc_get(), tm = 0;
+    int mine, i, kind;
+    if (!s_dcp_on && game_decap_get() == 0 && !game_cloth_fx_get())
+        return;
+    if (mask < 0) {
+        const char *e = getenv("RECOMP_DECAP_ZONES"), *l = getenv("RECOMP_DECAP_LOG"), *lb = getenv("RECOMP_DECAP_LIMBS");
+        mask = e && e[0] ? (int)strtoul(e, NULL, 0) : 3;
+        lg = l && l[0] == '1';
+        limbs = !(lb && lb[0] == '0');
+    }
+    if (!dm_rd(bullet + 0x180u, &shooter))
+        return;
+    mine = (pc && (uint32_t)(shooter - pc) < 0x400u) || game_coop_shooter_view(shooter);
+    if (!mine || victim == pc)
+        return;
+    {   /* blown to pieces (gibs.c): there is no body to hit */
+        static int gib_is_gibbed(uint32_t v);
+        if (gib_is_gibbed(victim))
+            return;
+    }
+    dm_rd(victim + 0xD8u, &tm);
+    if (game_cloth_fx_get() && tm != 6u)
+        game_cloth_hit(hx, hy, hz, pc, tm == 19u || dcp_dead(victim));
+    if (!s_dcp_on && game_decap_get() == 0)
+        return;
+    kind = zone < 32 && (mask >> zone & 1) ? 0 : (limbs && zone >= 3u && zone <= 8u) ? 1 : (limbs && zone >= 13u && zone <= 18u) ? 2 : -1;
+    if (lg && logged < 300) {
+        float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+        logged++;
+        dm_rdf(victim + 0x60u, &fx); dm_rdf(victim + 0x64u, &fy); dm_rdf(victim + 0x68u, &fz);
+        fprintf(stderr, "[DECAP] t=%lu player's bullet hit soldier %08X (team %u, %s) in zone %u -> %s; hit %.2f %.2f %.2f, relative to his feet %.2f %.2f %.2f\n", (unsigned long)GetTickCount(), victim, tm,
+                dcp_dead(victim) ? "dead" : "alive", zone, kind == 0 ? "head" : kind == 1 ? "arm" : kind == 2 ? "leg" : "not cut", (double)hx, (double)hy, (double)hz,
+                (double)(hx - fx), (double)(hy - fy), (double)(hz - fz));
+    }
+    if (kind < 0 || tm == 6u)                                           /* not a part that comes off, or a squad mate */
+        return;
+    for (i = 0; i < s_ndcq; i++)
+        if (s_dcq[i].victim == victim && s_dcq[i].kind == kind)
+            return;
+    if (s_ndcq < 12) {
+        s_dcq[s_ndcq].victim = victim;
+        s_dcq[s_ndcq].t = GetTickCount();
+        s_dcq[s_ndcq].kind = kind;
+        s_dcq[s_ndcq].hit[0] = hx; s_dcq[s_ndcq].hit[1] = hy; s_dcq[s_ndcq].hit[2] = hz;
+        s_ndcq++;
+    }
+}
+
+/* The headless soldiers, by object pointer (the identity the renderer cannot see): slot number = the renderer's entry id. Every frame each
+ * one that is still a dead soldier sends its feet position, so the renderer follows the body however it slides or rolls. An object that
+ * is not a soldier any more or is alive again (the address was reused) is dropped. */
+#define DCL_MAX 104                             /* = DC_MAX of nv2a_pb_exec.c */
+static uint32_t s_dcl[DCL_MAX];
+static void game_decap_forget(void) { memset(s_dcl, 0, sizeof s_dcl); }
+
+/* The floor under each severed piece's landing place, found with the world ray (the renderer asks, this thread answers). Before this the piece
+ * came to rest at the soldier object's z, which can be well above the ground: it hung in the air. */
+static int st_ray(const float a[3], const float b[3], float p[3], float n[3], int *n_ok);       /* blood_stain.c, included later */
+static int st_hit_is_soldier(void);
+static void game_decap_floor(void)
+{
+    extern int nv2a_decap_floor_want(int *slot, int *li, float q[3], float from[3]);
+    extern void nv2a_decap_throw_scale(int slot, int li, float k);
+    extern void nv2a_decap_floor_set(int slot, int li, float z);
+    static int logged;
+    int i, k, slot, li, nok;
+    float q[3], from[3], a[3], b[3], p[3], n[3];
+    for (i = 0; i < 3 && nv2a_decap_floor_want(&slot, &li, q, from); i++) {
+        if (!(fabsf(q[0]) < 100000.0f && fabsf(q[1]) < 100000.0f && fabsf(q[2]) < 100000.0f))
+            continue;
+        {   /* a thrown piece stops short of a wall */
+            float dx = q[0] - from[0], dy = q[1] - from[1], len = sqrtf(dx * dx + dy * dy);
+            if (len > 0.3f && st_ray(from, q, p, n, &nok) && !st_hit_is_soldier() && (!nok || fabsf(n[2]) < 0.6f)) {
+                float hx = p[0] - from[0], hy = p[1] - from[1], f = (sqrtf(hx * hx + hy * hy) - 0.2f) / len;
+                f = f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
+                q[0] = from[0] + dx * f; q[1] = from[1] + dy * f;
+                nv2a_decap_throw_scale(slot, li, f);
+            }
+        }
+        a[0] = b[0] = q[0]; a[1] = b[1] = q[1]; a[2] = q[2] + 0.35f; b[2] = q[2] - 4.0f;
+        for (k = 0; k < 4; k++) {
+            if (!st_ray(a, b, p, n, &nok)) {
+                if (logged < 20) { logged++; fprintf(stderr, "[LIMB] piece %d: no floor found under %.2f %.2f %.2f\n", li, (double)q[0], (double)q[1], (double)q[2]); }
+                break;
+            }
+            if (st_hit_is_soldier() || (nok && n[2] < 0.4f)) {      /* a body, or the side of something: go on below it */
+                a[2] = p[2] - 0.05f;
+                continue;
+            }
+            nv2a_decap_floor_set(slot, li, p[2]);
+            if (logged < 20) { logged++; fprintf(stderr, "[LIMB] piece %d: floor %.2f under %.2f %.2f %.2f\n", li, (double)p[2], (double)q[0], (double)q[1], (double)q[2]); }
+            break;
+        }
+    }
+}
+
+static void game_decap_poll(void)
+{
+    int i, j;
+    DWORD now;
+    float p[3];
+    now = GetTickCount();
+    for (i = j = 0; i < s_ndcq; i++) {                  /* new head shots: commit once the damage was applied and he is dead */
+        uint32_t v = s_dcq[i].victim;
+        if ((int)(now - s_dcq[i].t) < 10) {
+            s_dcq[j++] = s_dcq[i];
+            continue;
+        }
+        if (dcp_dead(v)) {
+            int k, free_k = -1, slot = -1;
+            for (k = 0; k < DCL_MAX; k++) {
+                if (s_dcl[k] == v) { free_k = -2; slot = k; break; }
+                if (!s_dcl[k] && free_k < 0) free_k = k;
+            }
+            if (free_k >= 0) {
+                float q[3];
+                s_dcl[free_k] = v;
+                slot = free_k;
+                { extern void nv2a_sol_forget(uint32_t obj); nv2a_sol_forget(v); }      /* no longer one of "the other soldiers" (gibs.c gb_soldiers_publish) */
+                if (dm_rdf(v + 0x60u, &q[0]) && dm_rdf(v + 0x64u, &q[1]) && dm_rdf(v + 0x68u, &q[2]))
+                    nv2a_decap_set(slot, q[0], q[1], q[2]);          /* the entry must exist before the cut */
+                fprintf(stderr, "[DECAP] soldier %08X lost his %s (entry %d)\n", v, s_dcq[i].kind == 0 ? "head" : s_dcq[i].kind == 1 ? "arm" : "leg", free_k);
+            } else if (slot >= 0)
+                fprintf(stderr, "[DECAP] soldier %08X (entry %d) loses his %s\n", v, slot, s_dcq[i].kind == 0 ? "head" : s_dcq[i].kind == 1 ? "arm" : "leg");
+            if (slot >= 0)
+                nv2a_decap_cut(slot, s_dcq[i].kind, s_dcq[i].hit[0], s_dcq[i].hit[1], s_dcq[i].hit[2]);
+        }
+    }
+    s_ndcq = j;
+    game_decap_floor();
+    for (i = 0; i < DCL_MAX; i++) {
+        uint32_t v = s_dcl[i], vt = 0, tm = 0;
+        if (!v)
+            continue;
+        if (!(dm_rd(v, &vt) && vt == 0x317008u) || !(dcp_dead(v) || (dm_rd(v + 0xD8u, &tm) && tm == 19u)) ||
+            !dm_rdf(v + 0x60u, &p[0]) || !dm_rdf(v + 0x64u, &p[1]) || !dm_rdf(v + 0x68u, &p[2]) || !(fabsf(p[0]) < 100000.0f) || !(fabsf(p[1]) < 100000.0f)) {
+            s_dcl[i] = 0;
+            nv2a_decap_drop(i);
+            continue;
+        }
+        nv2a_decap_set(i, p[0], p[1], p[2]);
     }
 }
 
 /* once per frame: shows the marker for the hits recorded at least 10 ms ago (the damage has been applied by then) */
 void game_hitmark_poll(void)
 {
-    int i, j, kind = 0;
+    int i, j, kind = 0, view = 0;
     DWORD now;
     static int logged;
 
     game_pain_poll();                                   /* pain / scream sounds and the player's health (game_sfx.c) */
+    { extern void game_holt_poll(void); game_holt_poll(); }   /* plays Holt's rendered order (holt_voice.c) */
+    game_decap_poll();
     if (!s_npend)
         return;
     now = GetTickCount();
@@ -486,14 +912,71 @@ void game_hitmark_poll(void)
                     (double)s_pend[i].before, (double)cur, (double)mx, st,
                     (st == 3u || cur <= 0.0f) ? "red X" : cur < s_pend[i].before - 0.001f ? "white X" : "no marker");
         }
-        if (st == 3u || cur <= 0.0f)
+        if (st == 3u || cur <= 0.0f) {
             kind = 2;
-        else if (cur < s_pend[i].before - 0.001f && !kind)
+            view = s_pend[i].view;
+            game_kc_confirmed(s_pend[i].meter - 0x2C60u, s_pend[i].heavy, s_pend[i].enemy);
+        } else if (cur < s_pend[i].before - 0.001f && !kind) {
             kind = 1;
+            view = s_pend[i].view;
+        }
     }
     s_npend = j;
-    if (kind && !recomp_menu_up())
-        nv2a_gpu_hud_hitmark(kind);
+    if (kind && s_hm && !recomp_menu_up()) {
+        if (view)               /* co-op split screen: the centre of the shooter's half */
+            nv2a_gpu_hud_hitmark_at(kind, view == 2 ? 0.75f : 0.25f);
+        else {                  /* the marker sits where the leaned barrel's bullets go (the middle when the view does not lean or the scope is up) */
+            extern int game_autolean_crosshair(float *dx, float *cy);
+            extern int game_scope_up(void);
+            float dx, cy;
+            if (!game_scope_up() && game_autolean_crosshair(&dx, &cy))
+                nv2a_gpu_hud_hitmark_xy(kind, dx, cy);
+            else
+                nv2a_gpu_hud_hitmark(kind);
+        }
+    }
+}
+
+/* AIM ASSIST (Recomp Settings row "Aim assist", ini aim_assist, env RECOMP_AIM_ASSIST; 1 = the game's own, 0 = off).
+ * The one single-player assist the game has: sub_0010EBE0 (CharacterCollision.cpp) builds every character's hit volumes and, outside
+ * multiplayer, multiplies their size by 4 factors per body-piece group taken from 4 floats x 4 difficulties at 0x376680..0x3766BC
+ * (Green 2 / 1.5 / 1 / 1.5, Veteran 1.5 / 1.25 / 1.25 / 1.25, Elite and Hero all 1): on the easy levels the enemies are simply easier to hit.
+ * Off sets all 16 factors to 1.0 (the Elite / Hero sizes). The volumes are built when a character type is first needed, so a change
+ * made in the menu reaches the characters created after it (a new level or a restart); the ini value is applied at the start. */
+#define AA_FIRST 0x376680u
+#define AA_COUNT 16u
+static int s_aa_on = -1;
+static uint32_t s_aa_orig[AA_COUNT];
+static int s_aa_have;
+
+static void aa_apply(void)
+{
+    uint32_t i;
+    float one = 1.0f;
+    if (!s_aa_have)
+        return;
+    for (i = 0; i < AA_COUNT; i++) {
+        if (s_aa_on)
+            *ait_word(AA_FIRST + i * 4) = s_aa_orig[i];
+        else
+            memcpy(ait_word(AA_FIRST + i * 4), &one, 4);
+    }
+}
+
+int game_aimassist_get(void)
+{
+    if (s_aa_on < 0) {
+        const char *e = getenv("RECOMP_AIM_ASSIST");
+        s_aa_on = (e && e[0] >= '0' && e[0] <= '9') ? e[0] - '0' : 1;   /* 0 Off, 1 On (the game's own), 2..9 = pull x3..x10 */
+    }
+    return s_aa_on;
+}
+
+void game_aimassist_set(int on)
+{
+    game_aimassist_get();
+    s_aa_on = on < 0 ? 0 : on > 9 ? 9 : on;
+    aa_apply();
 }
 
 void game_ai_tuning_loaded(void)
@@ -506,21 +989,32 @@ void game_ai_tuning_loaded(void)
     s_ait_loads++;
     if (lg && lg[0] == '1' && s_ait_loads <= 12)
         ait_dump();
-    if (e && e[0] == '0')
-        return;
-    snprintf(root, sizeof root, "%s", d && d[0] ? d : "mods");
-    snprintf(path, sizeof path, "%s\\ai\\tuning.txt", root);
-    ait_apply_file(path);
-    snprintf(pat, sizeof pat, "%s\\*", root);
-    h = FindFirstFileA(pat, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.') {
-                snprintf(path, sizeof path, "%s\\%s\\ai\\tuning.txt", root, fd.cFileName);
-                ait_apply_file(path);
-            }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+    if (!(e && e[0] == '0')) {
+        snprintf(root, sizeof root, "%s", d && d[0] ? d : "mods");
+        snprintf(path, sizeof path, "%s\\ai\\tuning.txt", root);
+        ait_apply_file(path);
+        snprintf(pat, sizeof pat, "%s\\*", root);
+        h = FindFirstFileA(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.') {
+                    snprintf(path, sizeof path, "%s\\%s\\ai\\tuning.txt", root, fd.cFileName);
+                    ait_apply_file(path);
+                }
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+    }
+    {   /* AIM ASSIST: remember what the game and the mods left in the factor table, then apply the row */
+        uint32_t i;
+        for (i = 0; i < AA_COUNT; i++)
+            s_aa_orig[i] = *ait_word(AA_FIRST + i * 4);
+        s_aa_have = 1;
+        game_aimassist_get();
+        aa_apply();
+        if (!s_aa_on)
+            fprintf(stderr, "[AIMASSIST] off: the 16 hit-volume factors at 376680 set to 1.0 (were %g %g %g %g ...)\n",
+                    (double)*(float *)&s_aa_orig[0], (double)*(float *)&s_aa_orig[1], (double)*(float *)&s_aa_orig[2], (double)*(float *)&s_aa_orig[3]);
     }
     if (lg && lg[0] == '1' && s_ait_loads <= 12)
         ait_dump();                         /* second section: the values after the mods were applied */
@@ -1002,4 +1496,74 @@ void game_friend_aim(uint32_t owner, uint32_t dir)
         d[i] += fr_rand() * 0.09f * len;           /* about 5 degrees each axis */
         memcpy((void *)((uintptr_t)dir + 4u * (uintptr_t)i + g_xbox_mem_offset), &d[i], 4);
     }
+}
+
+/* FF-PROBE (friendly fire research): the bullet contact handler sub_00186830 reaches its OnHit call for this bullet / body pair.
+ * RECOMP_FF_PROBE=1 logs the first contacts whose body is a soldier (vtable 0x317008): team, bullet owner, owner team. */
+void game_ff_probe(uint32_t bullet, uint32_t body, uint32_t flag)
+{
+    static int on = -1;
+    static int n;
+    uint32_t vt = 0, team = 0, owner = 0, oteam = 0;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_FF_PROBE");
+        on = e && *e && *e != '0';
+    }
+    if (!on || n >= 150 || body < 0x80000000u || body >= 0x84000000u)
+        return;
+    if (!dm_rd(body, &vt) || vt != 0x317008u)
+        return;
+    dm_rd(body + 0xD8u, &team);
+    dm_rd(bullet + 0x180u, &owner);
+    if (owner >= 0x80000000u && owner < 0x84000000u)
+        dm_rd(owner + 0xD8u, &oteam);
+    {   /* every distinct (caller, shooter team, victim team) is logged once; the repeats of squad / enemy fire are dropped */
+        static uint32_t seen[64][3];
+        static int ns;
+        int i;
+        for (i = 0; i < ns; i++)
+            if (seen[i][0] == flag && seen[i][1] == oteam && seen[i][2] == team)
+                break;
+        if (i < ns) {
+            if ((oteam == 6 && team == 3) || (oteam == 3 && team == 6))
+                return;
+        } else if (ns < 64) {
+            seen[ns][0] = flag; seen[ns][1] = oteam; seen[ns][2] = team; ns++;
+        }
+    }
+    n++;
+    fprintf(stderr, "[FFPROBE] bullet %08X owner %08X (team %u) -> soldier %08X team %u flag %u\n", bullet, owner, oteam, body, team, flag);
+}
+
+/* FF-PROBE 2: bullet slot +0x44 (sub_001835B0) entry: who calls it (return address) and what body it is told about. One line per
+ * distinct (caller, body vtable, body team, owner is soldier-class). */
+void game_ff_probe2(uint32_t bullet, uint32_t rec, uint32_t ret)
+{
+    static int on = -1;
+    static uint32_t seen[64][4];
+    static int ns;
+    uint32_t other = 0, vt = 0, team = 0, owner = 0, ovt = 0;
+    int i;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_FF_PROBE");
+        on = e && *e && *e != '0';
+    }
+    if (!on || ns >= 64 || rec < 0x80000000u || rec >= 0x84000000u)
+        return;
+    if (!dm_rd(rec, &other))
+        return;
+    if (other == bullet)
+        dm_rd(rec + 4u, &other);
+    if (other < 0x80000000u || other >= 0x84000000u || !dm_rd(other, &vt))
+        return;
+    if (vt == 0x317008u)
+        dm_rd(other + 0xD8u, &team);
+    dm_rd(bullet + 0x180u, &owner);
+    if (owner >= 0x80000000u && owner < 0x84000000u)
+        dm_rd(owner, &ovt);
+    for (i = 0; i < ns; i++)
+        if (seen[i][0] == ret && seen[i][1] == vt && seen[i][2] == team && seen[i][3] == ovt)
+            return;
+    seen[ns][0] = ret; seen[ns][1] = vt; seen[ns][2] = team; seen[ns][3] = ovt; ns++;
+    fprintf(stderr, "[FFPROBE2] caller %08X bullet %08X owner %08X (vt %08X) -> body %08X vt %08X team %u\n", ret, bullet, owner, ovt, other, vt, team);
 }

@@ -133,6 +133,8 @@ extern ptrdiff_t g_xbox_mem_offset;
 #define YOUR_GAME_ENTRY_POINT   0x001EF095  /* XBE entry point VA */
 #define YOUR_GAME_XBE_PATH      "game\\default.xbe"
 #define YOUR_GAME_DIR            "game"
+static char g_game_dir[MAX_PATH * 2] = YOUR_GAME_DIR;      /* --game <folder> overrides both */
+static char g_xbe_path[MAX_PATH * 2] = YOUR_GAME_XBE_PATH;
 
 /* ── Forward declarations ──────────────────────────────────── */
 
@@ -159,6 +161,7 @@ extern void xbe_entry_point(void);
  * timer resolution, which the game's pacing depends on. */
 extern volatile uint32_t g_game_frames;
 extern float game_draw_mult_now(void);
+#include <psapi.h>
 #define SAMP_MAX 300000u
 #define SAMP_CLASSES 9
 static HANDLE s_samp_target;
@@ -238,9 +241,11 @@ static int samp_cmp(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
+static FILE *samp_open(const char *name, const char *mode);
+
 static void samp_dump(void)
 {
-    FILE *f = fopen("samples_game.txt", "w");
+    FILE *f = samp_open("samples_game.txt", "w");
     HMODULE exe = GetModuleHandleA(NULL);
     uint64_t total = 0;
     int c;
@@ -297,13 +302,96 @@ static void samp_dump(void)
     fclose(f);
 }
 
+/* Host call stacks of the game loop and of the executor (the thread that turns the pushbuffer into D3D calls), raw, to
+ * samples_stacks.bin: a sample that lands in a DLL says nothing until its caller is known (a VirtualQuery of ours once read as
+ * "waiting in ntdll"). Records: frame, tick, which thread, count, then SAMP_HOST return addresses. samples_mods.txt has
+ * the module bases; tools_dbg/stacks.py reads both. */
+#define SAMP_HOST 14
+extern volatile unsigned long g_nv2a_exec_tid;      /* nv2a_gpu.c */
+typedef struct { uint32_t frame, tick, who, n; uint64_t rip[SAMP_HOST]; } SampStack;
+static SampStack *s_samp_st;
+static uint32_t s_samp_nst;
+static DWORD s_samp_self;                           /* the recorder's own thread */
+#define SAMP_ST_MAX 16384u
+
+static void samp_stack(CONTEXT *cx, uint32_t who)       /* the thread is suspended: no allocation, no lock */
+{
+    SampStack *s;
+    if (!s_samp_st || s_samp_nst >= SAMP_ST_MAX)
+        return;
+    s = &s_samp_st[s_samp_nst++];
+    memset(s, 0, sizeof *s);
+    s->frame = g_game_frames;
+    s->tick = GetTickCount();
+    s->who = who;
+    __try {
+        while (s->n < SAMP_HOST && cx->Rip) {
+            DWORD64 base = 0, hdata = 0;
+            PVOID ectx = NULL;
+            PRUNTIME_FUNCTION fe;
+            s->rip[s->n++] = cx->Rip;
+            fe = RtlLookupFunctionEntry(cx->Rip, &base, NULL);
+            if (!fe) {
+                cx->Rip = *(DWORD64 *)cx->Rsp;
+                cx->Rsp += 8;
+            } else {
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, cx->Rip, fe, cx, &ectx, &hdata, NULL);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+/* Where the files go: the game's folder, or measure\\auto_<date_time>\\ for a session recorded because perf_record.on exists. */
+static char s_samp_dir[80];
+static FILE *samp_open(const char *name, const char *mode)
+{
+    char p[160];
+    _snprintf(p, sizeof p - 1, "%s%s", s_samp_dir, name);
+    p[sizeof p - 1] = 0;
+    return fopen(p, mode);
+}
+
+static void samp_stack_dump(void)
+{
+    static int first = 1;
+    FILE *f = samp_open("samples_stacks.bin", first ? "wb" : "ab");
+    HMODULE mods[512];
+    DWORD need = 0, i;
+    first = 0;
+    if (f) {
+        fwrite(s_samp_st, sizeof *s_samp_st, s_samp_nst, f);
+        fclose(f);
+    }
+    s_samp_nst = 0;
+    f = samp_open("samples_mods.txt", "w");
+    if (!f)
+        return;
+    if (K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need))
+        for (i = 0; i < need / sizeof mods[0] && i < 512; i++) {
+            MODULEINFO mi;
+            char nm[MAX_PATH] = "?";
+            if (!K32GetModuleInformation(GetCurrentProcess(), mods[i], &mi, sizeof mi))
+                continue;
+            GetModuleFileNameA(mods[i], nm, sizeof nm);
+            fprintf(f, "%llx %lx %s\n", (unsigned long long)(uintptr_t)mods[i], (unsigned long)mi.SizeOfImage, nm);
+        }
+    fclose(f);
+}
+
 static DWORD WINAPI samp_thread(LPVOID arg)
 {
+    HANDLE exec = NULL;
+    unsigned long exec_tid = 0;
     LONGLONG step;
     LARGE_INTEGER qf, t0, now, next;
+    /* a high resolution waitable timer sleeps to the next sample without touching the system's timer resolution (the spin below
+     * held a whole hardware thread); Windows before 10 1803 has none and keeps the spin */
+    HANDLE wt = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     uint32_t last_frames = g_game_frames;
     double frame_ms = 10.0;
     DWORD last_dump = GetTickCount();
+    s_samp_self = GetCurrentThreadId();
     QueryPerformanceFrequency(&qf);
     step = qf.QuadPart / (int)(intptr_t)arg;
     QueryPerformanceCounter(&t0);
@@ -315,6 +403,15 @@ static DWORD WINAPI samp_thread(LPVOID arg)
         float dm;
         int cls;
         next.QuadPart += step;
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart - next.QuadPart > qf.QuadPart / 10)      /* fell behind (a load, a debugger): no burst to catch up */
+            next = now;
+        if (wt && next.QuadPart > now.QuadPart) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG)((double)(next.QuadPart - now.QuadPart) * 1e7 / (double)qf.QuadPart);
+            if (due.QuadPart < 0 && SetWaitableTimer(wt, &due, 0, NULL, NULL, FALSE))
+                WaitForSingleObject(wt, 100);
+        }
         do {
             YieldProcessor();
             QueryPerformanceCounter(&now);
@@ -352,11 +449,28 @@ static DWORD WINAPI samp_thread(LPVOID arg)
             if (s_samp_ebp_ptr)
                 samp_walk(s_samp_fr[s_samp_nfr].ret, &s_samp_fr[s_samp_nfr].n);
             s_samp_nfr++;
+            cx.ContextFlags = CONTEXT_FULL;
+            if (GetThreadContext(s_samp_target, &cx))
+                samp_stack(&cx, 0);
         }
         ResumeThread(s_samp_target);
+        if (g_nv2a_exec_tid && g_nv2a_exec_tid != exec_tid) {
+            if (exec)
+                CloseHandle(exec);
+            exec_tid = g_nv2a_exec_tid;
+            exec = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, exec_tid);
+        }
+        if (exec && exec_tid != s_samp_tid && SuspendThread(exec) != (DWORD)-1) {
+            memset(&cx, 0, sizeof cx);
+            cx.ContextFlags = CONTEXT_FULL;
+            if (GetThreadContext(exec, &cx))
+                samp_stack(&cx, 1);
+            ResumeThread(exec);
+        }
         if (GetTickCount() - last_dump > 15000) {
             last_dump = GetTickCount();
             samp_dump();
+            samp_stack_dump();
         }
     }
     return 0;
@@ -367,6 +481,17 @@ static void game_sampler_start(void)
 {
     const char *e = getenv("RECOMP_SAMPLE");
     int hz = e ? atoi(e) : 0, c;
+#ifndef RECOMP_PGI                          /* the training build is slow and its stacks mean nothing */
+    if (hz <= 0 && GetFileAttributesA("perf_record.on") != INVALID_FILE_ATTRIBUTES) {
+        /* development only: an ordinary session, started any way, records itself; nothing to press */
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        _snprintf(s_samp_dir, sizeof s_samp_dir - 1, "measure\\auto_%04d%02d%02d_%02d%02d%02d\\", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        CreateDirectoryA("measure", NULL);
+        CreateDirectoryA(s_samp_dir, NULL);
+        hz = 150;
+    }
+#endif
     if (hz <= 0)
         return;
     if (hz > 1000)
@@ -377,6 +502,7 @@ static void game_sampler_start(void)
         if (!s_samp_rip[c] || !s_samp_ret[c])
             return;
     }
+    s_samp_st = (SampStack *)calloc(SAMP_ST_MAX, sizeof *s_samp_st);
     s_samp_start_tick = GetTickCount();
     CloseHandle(CreateThread(NULL, 0, samp_thread, (LPVOID)(intptr_t)hz, 0, NULL));
     fprintf(stderr, "[SAMPLE] waiting for the game loop, then %d samples a second"
@@ -609,7 +735,7 @@ static void diag_addr(char *out, size_t n, unsigned long long a)
     out[n - 1] = 0;
 }
 
-/* Every loaded DLL that is not Windows' own: overlays (Discord, RTSS, Steam, ReShade, antivirus hooks) show up here. */
+/* Every loaded DLL that is not Windows' own: overlays (Discord, RTSS, Steam, antivirus hooks) show up here. */
 static void diag_list_dlls(const char *tag)
 {
     HMODULE mods[512];
@@ -1158,6 +1284,25 @@ static void crash_thread_report(PEXCEPTION_POINTERS ep)
 
 /* The last word on a crash that nothing handled: a small minidump (threads, stacks, modules incl. unloaded ones) beside the
  * exe, once. No game memory in it, a few hundred KB; the player can attach it to a report. */
+/* Guest memory worth having in the dump: DSOUND's globals and its 256 x 128-byte voice table (crash.txt of 2026-12-05 died
+ * walking a voice's list), plus the guest stack. A few tens of KB. */
+static struct { ULONG64 base; ULONG size; } s_dump_ranges[3];
+static int s_dump_range_n, s_dump_range_i;
+
+static BOOL CALLBACK crash_dump_cb(PVOID param, const PMINIDUMP_CALLBACK_INPUT in, PMINIDUMP_CALLBACK_OUTPUT out)
+{
+    (void)param;
+    if (in->CallbackType == MemoryCallback) {
+        if (s_dump_range_i >= s_dump_range_n)
+            return TRUE;                              /* base 0 size 0: done */
+        out->MemoryBase = s_dump_ranges[s_dump_range_i].base;
+        out->MemorySize = s_dump_ranges[s_dump_range_i].size;
+        s_dump_range_i++;
+        return TRUE;
+    }
+    return TRUE;
+}
+
 static LONG WINAPI crash_dump_filter(PEXCEPTION_POINTERS ep)
 {
     static LONG once;
@@ -1180,8 +1325,22 @@ static LONG WINAPI crash_dump_filter(PEXCEPTION_POINTERS ep)
         mei.ThreadId = GetCurrentThreadId();
         mei.ExceptionPointers = ep;
         mei.ClientPointers = FALSE;
+        MINIDUMP_CALLBACK_INFORMATION mci;
+        s_dump_range_n = 0;
+        s_dump_range_i = 0;
+        if (g_xbox_mem_offset) {
+            uint32_t vt = *(const volatile uint32_t *)((uintptr_t)0x2F5068u + (uintptr_t)g_xbox_mem_offset);
+            s_dump_ranges[s_dump_range_n].base = (ULONG64)((uintptr_t)0x2F5000u + (uintptr_t)g_xbox_mem_offset);
+            s_dump_ranges[s_dump_range_n++].size = 0x140;
+            if (vt >= 0x10000u && vt < 0x03F00000u) {
+                s_dump_ranges[s_dump_range_n].base = (ULONG64)((uintptr_t)vt + (uintptr_t)g_xbox_mem_offset);
+                s_dump_ranges[s_dump_range_n++].size = 256 * 128;
+            }
+        }
+        mci.CallbackRoutine = crash_dump_cb;
+        mci.CallbackParam = NULL;
         MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f,
-                          (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules), &mei, NULL, NULL);
+                          (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules), &mei, NULL, &mci);
         CloseHandle(f);
         fprintf(stderr, "[CRASH] minidump written: %s\n", path);
         fflush(stderr);
@@ -1191,6 +1350,8 @@ static LONG WINAPI crash_dump_filter(PEXCEPTION_POINTERS ep)
 
 static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
 {
+    if (s_samp_self && GetCurrentThreadId() == s_samp_self)     /* the recorder reads other threads' stacks inside a __try of its own */
+        return EXCEPTION_CONTINUE_SEARCH;
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO) {
         crash_to_file();
         fprintf(stderr, "[CRASH] Integer divide by zero at RIP=0x%llX\n",
@@ -1330,6 +1491,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     recomp_exit_hook_set2(pgo_sweep_at_exit);
 #endif
 
+    /* Two copies at once share the pad, the ini and the log, and an old one left open looks like the restarted game with the
+     * old settings. Ask before a second one starts (RECOMP_MULTI=1: no question). The handle lives as long as the process. */
+    if (!getenv("RECOMP_MULTI")) {
+        CreateMutexA(NULL, FALSE, "Local\\MOHEuropeanAssaultRecomp");
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            HWND other = FindWindowA("XboxRecompFramebuffer", NULL);
+            if (MessageBoxA(NULL, "The game is already open.\n\nOpen a second copy anyway?", "Medal of Honor European Assault",
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) != IDYES) {
+                if (other)
+                    SetForegroundWindow(other);
+                return 0;
+            }
+        }
+    }
+
     diag_run_marker(); /* before rs_startup rotates the log: a run that did not end cleanly keeps its log */
     {
         const char *override = getenv("RECOMP_PROTON_PACING");
@@ -1390,6 +1566,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     /* Split-screen pads: the emulated bus plugs in ONE controller unless told
      * otherwise; plug in four when the split-screen option is on. */
     { const char *sp = getenv("RECOMP_SPLIT_PADS");
+      fprintf(stderr, "[INPUT] split-screen pads %s\n", sp && *sp && *sp != '0' ? "ON: keyboard/mouse = player 1, pads = players 2-4" : "off");
       if (sp && *sp && *sp != '0' && !getenv("RECOMP_USB_PADS")) _putenv("RECOMP_USB_PADS=4"); }
     /* Reserve all four ports for in-place LAN joins. InputIsConnected selects the active ones. */
     if (!getenv("RECOMP_USB_PADS") && GetFileAttributesA("lan_menu.viv") != INVALID_FILE_ATTRIBUTES)
@@ -1447,8 +1624,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         g_watch_name_hook = crash_name;
     }
 
+    /* RecompLauncher passes --game <folder> (the player's extracted copy). Without it: "game" next to the exe, as always. */
+    {
+        int i;
+        for (i = 1; i + 1 < __argc; i++) {
+            if (!strcmp(__argv[i], "--game") && __argv[i + 1][0]) {
+                snprintf(g_game_dir, sizeof g_game_dir, "%s", __argv[i + 1]);
+                snprintf(g_xbe_path, sizeof g_xbe_path, "%s\\default.xbe", __argv[i + 1]);
+                fprintf(stderr, "[LAUNCHER] game folder: %s\n", g_game_dir);
+                break;
+            }
+        }
+    }
+
     /* Step 1: Load XBE */
-    if (!load_xbe(YOUR_GAME_XBE_PATH, &xbe_data, &xbe_size)) {
+    if (!load_xbe(g_xbe_path, &xbe_data, &xbe_size)) {
         MessageBoxA(NULL, "Failed to load default.xbe.\n"
                     "Place the game files in the 'game' subdirectory.",
                     "Recomp", MB_ICONERROR);
@@ -1507,7 +1697,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
             if (WideCharToMultiByte(CP_UTF8, 0, root_w, -1, root, sizeof root, NULL, NULL))
                 save = root;
         }
-        xbox_path_init(YOUR_GAME_DIR, save);
+        xbox_path_init(g_game_dir, save);
     }
 
     /* Step 5: Initialize kernel bridge (thunk table in Xbox memory) */

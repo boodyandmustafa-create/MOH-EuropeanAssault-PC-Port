@@ -12,9 +12,20 @@
  *   launcher\art\*         the cover and the decals used for the backdrops
  *
  * Launcher.exe --shot <dir>   renders every tab, in both languages, to PNG files (no window).
+ * Launcher.exe --install-iso <file>   installs the game files from a disc image without a window; the exit code is the
+ *                             IsoErr number of iso_install.h (0 = installed).
+ * Launcher.exe --build-weapons <level|all>   makes the "all weapons" files of one mission or of all without a window; the exit
+ *                             code is the LpErr number of weapons_build.h (0 = done).
+ * Launcher.exe --save-settings   reads and writes recomp_settings.ini once (settings it does not have yet get their defaults).
  */
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
+#ifdef MOH_WPNSHINE_TEST
+static constexpr wchar_t kGameExe[] = L"MOHEuropeanAssault_wpnshine.exe";
+#else
+static constexpr wchar_t kGameExe[] = L"MOHEuropeanAssault.exe";
+#endif
+
 #include <windows.h>
 #include <shellapi.h>
 #include <objidl.h>
@@ -31,9 +42,14 @@ using std::max;
 #include <cmath>
 #include <cstdint>
 #include <winhttp.h>
+#include <commdlg.h>
+#include "iso_install.h"
+#include "weapons_build.h"
 
 using namespace Gdiplus;
 
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -193,6 +209,7 @@ struct Opt {
     std::vector<ws> vals;
     int tabIdx;
     ws dep;                                 /* optional 6th field: another option's key; while that one is 0 this row is greyed out */
+    int wide[2] = { -1, -1 };               /* per language: 1 = a value is too long for the slider row, so the row shows arrows */
 };
 static std::vector<Opt> g_opts;
 static std::vector<std::string> g_ini;      /* recomp_settings.ini, line by line, unknown lines kept */
@@ -248,6 +265,62 @@ static int FindIdx(const Opt &o, const ws &v)
     for (size_t i = 0; i < o.vals.size(); i++) if (o.vals[i] == v) return (int)i;
     return -1;
 }
+static bool IsNum(const ws &v)
+{
+    wchar_t *e = NULL;
+    if (v.empty()) return false;
+    wcstod(v.c_str(), &e);
+    return e && !*e;
+}
+/* a value the list does not have (set in the game, or by hand): into its place in a list of rising numbers, else at the end */
+static void AddVal(Opt &o, const ws &v)
+{
+    bool rising = IsNum(v);
+    for (size_t i = 0; i < o.vals.size() && rising; i++)
+        rising = IsNum(o.vals[i]) && (!i || _wtof(o.vals[i].c_str()) > _wtof(o.vals[i - 1].c_str()));
+    size_t at = o.vals.size();
+    if (rising)
+        for (at = 0; at < o.vals.size() && _wtof(o.vals[at].c_str()) < _wtof(v.c_str()); ) at++;
+    o.vals.insert(o.vals.begin() + at, v);
+}
+/* the values field: a comma list; "a..b/step" = a range of numbers; "*folder" = the names of the PNG pictures in that folder
+ * (sorted; the "<name> kill" half of a hit marker pair is left out, as the game does) */
+static std::vector<ws> ParseVals(const ws &field)
+{
+    std::vector<ws> out;
+    for (auto &t : SplitBy(field, L',')) {
+        int a, b, st;
+        if (!t.empty() && t[0] == L'*') {
+            std::vector<ws> names;
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW((g_dir + t.substr(1) + L"\\*.png").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    ws n = fd.cFileName;
+                    n = n.substr(0, n.size() - 4);
+                    if (n.size() > 5 && !_wcsicmp(n.c_str() + n.size() - 5, L" kill")) continue;
+                    names.push_back(n);
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            std::sort(names.begin(), names.end(), [](const ws &x, const ws &y) { return _wcsicmp(x.c_str(), y.c_str()) < 0; });
+            out.insert(out.end(), names.begin(), names.end());
+        } else if (swscanf(t.c_str(), L"%d..%d/%d", &a, &b, &st) == 3 && st > 0)
+            for (; a <= b; a += st) out.push_back(std::to_wstring(a));
+        else out.push_back(t);
+    }
+    return out;
+}
+/* "name:3" = the 4th number of the ini line "name=a,b,c,d" (rain_lens_p, squad_marker) */
+static bool ListKey(const ws &k, std::string &name, size_t &ix)
+{
+    size_t c = k.find(L':');
+    if (c == ws::npos) return false;
+    name = To8(k.substr(0, c));
+    ix = (size_t)_wtoi(k.c_str() + c + 1);
+    return true;
+}
+static bool NoIni(const Opt &o) { return o.type == L"action" || o.type == L"link" || o.type == L"note" || o.type == L"weapon"; }
 
 /* key bindings: an option of type "bind" holds "kb keys;pad buttons" (kb_<id> / pad_<id> of the ini), "movekey" one key of move= */
 static const wchar_t *const PADID[] = { L"a", L"b", L"x", L"y", L"lb", L"rb", L"lt", L"rt", L"l3", L"r3", L"start", L"back", L"dup", L"ddown", L"dleft", L"dright", L"none" };
@@ -310,7 +383,7 @@ static void LoadOptions()
         Opt o;
         o.tab = p[0]; o.key = p[1]; o.type = p[2];
         o.def = p.size() > 3 ? p[3] : ws();
-        if (p.size() > 4 && !p[4].empty()) o.vals = SplitBy(p[4], L',');
+        if (p.size() > 4 && !p[4].empty()) o.vals = ParseVals(p[4]);
         if (p.size() > 5) o.dep = p[5];
         o.tabIdx = -1;
         for (int t = 0; t < T_COUNT; t++) if (o.tab == TABKEY[t]) o.tabIdx = t;
@@ -319,7 +392,7 @@ static void LoadOptions()
     }
 }
 
-static ws g_langAtLoad;
+static ws g_langAtLoad, g_mlangAtLoad;
 struct Opt;
 static Opt *OptByKey(const ws &k);
 static ws AutoRes();
@@ -351,8 +424,10 @@ static void LoadIni()
                 FindClose(h);
             }
         }
-        if (o.type == L"action" || o.type == L"link" || o.type == L"note") continue;
+        if (NoIni(o)) continue;
         o.cur = o.def;
+        std::string lname;
+        size_t lix = 0;
         if (o.type == L"bind") {
             ws dkb, dpad, kb, pad;
             BindSplit(o.def, dkb, dpad);
@@ -372,28 +447,35 @@ static void LoadIni()
             continue;
         }
         if (o.key == L"@fov") { ws f = FileNum(L"fov_saved.txt"); if (!f.empty()) o.cur = Fmt(_wtof(f.c_str())); }
+        else if (o.key == L"@adsfov") { ws f = FileNum(L"ads_fov_saved.txt"); if (!f.empty()) o.cur = Fmt(_wtof(f.c_str())); else { ws g = FileNum(L"fov_saved.txt"); if (!g.empty()) o.cur = Fmt(_wtof(g.c_str())); } }
         else if (o.key == L"@draw") { ws f = FileNum(L"draw_saved.txt"); if (!f.empty()) o.cur = Fmt(_wtof(f.c_str())); }
+        else if (ListKey(o.key, lname, lix)) {
+            if (IniGet(lname, v)) {
+                std::vector<ws> l = SplitBy(U8(Trim(v)), L',');
+                if (lix < l.size() && IsNum(l[lix])) o.cur = o.type == L"toggle" ? (_wtoi(l[lix].c_str()) ? L"1" : L"0") : l[lix];
+            }
+        }
         else if (IniGet(To8(o.key), v)) {
             ws w = U8(Trim(v));
             if (o.type == L"toggle") o.cur = (_wtoi(w.c_str()) != 0) ? L"1" : L"0";
             else if (!w.empty()) o.cur = w;
         }
-        if (o.type != L"toggle" && FindIdx(o, o.cur) < 0) o.vals.push_back(o.cur);
-    }
-    {   /* ReShade add-on: dxgi.dll = on, dxgi.dll.off = off. The row only exists when the add-on is installed. */
-        bool rsOn = Exists(g_dir + L"dxgi.dll"), rsOff = Exists(g_dir + L"dxgi.dll.off");
-        if (!rsOn && !rsOff) {
-            g_opts.erase(std::remove_if(g_opts.begin(), g_opts.end(), [](const Opt &o) { return o.key == L"reshade"; }), g_opts.end());
-        } else if (Opt *r = OptByKey(L"reshade")) {
-            r->cur = rsOn ? L"1" : L"0";
-        }
+        if (o.type != L"toggle" && FindIdx(o, o.cur) < 0) AddVal(o, o.cur);
     }
     if (Opt *lg = OptByKey(L"language")) g_langAtLoad = lg->cur;
+    if (Opt *ml = OptByKey(L"menu_lang")) {
+        /* only the packs with a recomp_menu.txt have a menu language; an ini without the line follows the game's language */
+        for (size_t i = ml->vals.size(); i-- > 1; )
+            if (!Exists(g_dir + L"languages\\" + ml->vals[i] + L"\\recomp_menu.txt")) ml->vals.erase(ml->vals.begin() + i);
+        if (!IniGet("menu_lang", v) && FindIdx(*ml, g_langAtLoad) >= 0) ml->cur = g_langAtLoad;
+        if (FindIdx(*ml, ml->cur) < 0) ml->cur = L"english";
+        g_mlangAtLoad = ml->cur;
+    }
     if (IniGet("first_run", v) && atoi(v.c_str()) != 0) {      /* the shipped defaults are modest; the picture size follows this screen */
         g_firstRun = true;
         if (Opt *r = OptByKey(L"res")) {
             r->cur = AutoRes();
-            if (FindIdx(*r, r->cur) < 0) r->vals.push_back(r->cur);
+            if (FindIdx(*r, r->cur) < 0) AddVal(*r, r->cur);
         }
     }
 }
@@ -404,12 +486,13 @@ static void SaveIni()
     IniSet("launcher_lang", g_lang ? "ar" : "en");
     IniSet("launcher_music", g_musicOn ? "1" : "0");
     {   /* a new game language brings its own menu language along when the pack has a recomp_menu.txt */
-        Opt *lg = OptByKey(L"language");
+        Opt *lg = OptByKey(L"language"), *ml = OptByKey(L"menu_lang");
         if (lg && lg->cur != g_langAtLoad) {
-            bool has = lg->cur != L"english" && Exists(g_dir + L"languages\\" + lg->cur + L"\\recomp_menu.txt");
-            IniSet("menu_lang", To8(has ? lg->cur : ws(L"english")));
+            if (ml && ml->cur == g_mlangAtLoad)           /* unless the player chose a menu language himself just now */
+                ml->cur = FindIdx(*ml, lg->cur) >= 0 ? lg->cur : ws(L"english");
             g_langAtLoad = lg->cur;
         }
+        if (ml) g_mlangAtLoad = ml->cur;
     }
     {   /* key bindings: a line equal to the default is left out, so the game's own defaults stay in charge */
         ws mv[4] = { L"w", L"s", L"a", L"d" };
@@ -428,16 +511,28 @@ static void SaveIni()
         }
         if (moved) IniSet("move", To8(mv[0] + L"," + mv[1] + L"," + mv[2] + L"," + mv[3])); else IniErase("move");
     }
-    if (Opt *r = OptByKey(L"reshade")) {        /* switch the add-on by renaming its proxy dll (fails quietly while the game runs) */
-        ws on = g_dir + L"dxgi.dll", off = g_dir + L"dxgi.dll.off";
-        if (r->cur == L"1" && !Exists(on) && Exists(off)) MoveFileW(off.c_str(), on.c_str());
-        else if (r->cur != L"1" && Exists(on)) MoveFileExW(on.c_str(), off.c_str(), MOVEFILE_REPLACE_EXISTING);
-    }
     for (auto &o : g_opts) {
-        if (o.type == L"action" || o.type == L"link" || o.type == L"note" || o.type == L"bind" || o.type == L"movekey") continue;
-        if (o.key == L"reshade") continue;
+        if (NoIni(o) || o.type == L"bind" || o.type == L"movekey") continue;
+        std::string lname, lv;
+        size_t lix = 0;
+        if (ListKey(o.key, lname, lix)) {                 /* one number of a line of several: the others stay as they are */
+            std::vector<ws> l;
+            if (IniGet(lname, lv)) l = SplitBy(U8(Trim(lv)), L',');
+            for (auto &x : g_opts) {                      /* numbers the line does not have yet: every option of the line has one */
+                std::string xn;
+                size_t xi = 0;
+                if (ListKey(x.key, xn, xi) && xn == lname && xi < 64) {
+                    if (l.size() <= xi) l.resize(xi + 1);
+                    if (l[xi].empty() || xi == lix) l[xi] = x.cur;
+                }
+            }
+            ws line;
+            for (size_t i = 0; i < l.size(); i++) line += (i ? L"," : L"") + (l[i].empty() ? ws(L"0") : l[i]);
+            IniSet(lname, To8(line));
+            continue;
+        }
         if (o.key[0] == L'@') {
-            ws f = o.key == L"@fov" ? L"fov_saved.txt" : L"draw_saved.txt";
+            ws f = o.key == L"@fov" ? L"fov_saved.txt" : o.key == L"@adsfov" ? L"ads_fov_saved.txt" : L"draw_saved.txt";
             WriteAll(g_dir + f, To8(o.cur) + "\n");
             continue;
         }
@@ -486,7 +581,7 @@ static void SetOpt(const wchar_t *k, const ws &v)
     Opt *o = OptByKey(k);
     if (!o) return;
     o->cur = v;
-    if (o->type != L"toggle" && FindIdx(*o, v) < 0) o->vals.push_back(v);
+    if (o->type != L"toggle" && FindIdx(*o, v) < 0) AddVal(*o, v);
 }
 
 /* The biggest picture size of the list that fits the primary monitor, never above 2560x1440 (4K stays a manual choice). */
@@ -632,6 +727,12 @@ static ws ValName(const Opt &o)
     if (o.type == L"toggle") return T(o.cur == L"1" ? L"on" : L"off");
     ws k = o.key + L".v." + o.cur;
     if (HasT(k)) return T(k);
+    ws u = o.key + L".u";                       /* a unit: "%s cm" */
+    if (HasT(u) && IsNum(o.cur)) {
+        ws t = T(u);
+        size_t p = t.find(L"%s");
+        if (p != ws::npos) return t.substr(0, p) + o.cur + t.substr(p + 2);
+    }
     return o.cur;
 }
 
@@ -669,10 +770,142 @@ static void CheckGame()
     g_hasXbe = Exists(g_dir + L"game\\DEFAULT.XBE");
     g_hasData = IsDir(g_dir + L"game\\DATA");
     g_hasEagl = Exists(g_dir + L"game\\EAGLRM.O");
-    g_hasExe = Exists(g_dir + L"MOHEuropeanAssault.exe");
+    g_hasExe = Exists(g_dir + kGameExe);
     g_ver = 0;
     if (g_hasXbe) g_ver = Sha256File(g_dir + L"game\\DEFAULT.XBE") == USA_XBE_SHA256 ? 1 : 2;
     g_ready = g_hasXbe && g_hasData && g_hasEagl && g_hasExe && g_missingDlls.empty();   /* the USA and the European XBE both work: the hash only names the version */
+}
+
+/* Install from a disc image (iso_install.h does the work, on its own thread; the window only shows it). */
+static bool NeedFiles() { return !g_hasXbe || !g_hasData || !g_hasEagl; }
+static const UINT WM_ISODONE = WM_APP + 1;     /* wParam = IsoErr */
+static IsoProgress g_isoPr;
+static HANDLE g_isoTh;                          /* not NULL while an install runs */
+static ws  g_isoPath;                           /* the image being installed */
+static ws  g_isoFound;                          /* an image of the game lying next to the launcher */
+static int g_isoErr;                            /* why the last try failed (IsoErr), 0 none */
+
+static void FindIso()
+{
+    g_isoFound.clear();
+    if (!NeedFiles() || g_isoTh) return;
+    int n = 0;
+    for (const wchar_t *sub : { L"", L"game\\" }) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((g_dir + sub + L"*.iso").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (IsoIsGame(g_dir + sub + fd.cFileName)) g_isoFound = g_dir + sub + fd.cFileName;
+        } while (g_isoFound.empty() && ++n < 20 && FindNextFileW(h, &fd));
+        FindClose(h);
+        if (!g_isoFound.empty()) return;
+    }
+}
+static DWORD WINAPI IsoThread(LPVOID)
+{
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);      /* the PC must not fall asleep half way */
+    IsoErr e;
+    try { e = IsoInstall(g_isoPath, g_dir, g_isoPr); }
+    catch (...) { e = ISO_DAMAGED; }
+    SetThreadExecutionState(ES_CONTINUOUS);
+    PostMessageW(g_hwnd, WM_ISODONE, e, 0);
+    return 0;
+}
+static void IsoStart(const ws &path)
+{
+    if (g_isoTh || path.empty()) return;
+    g_isoPath = path;
+    g_isoErr = 0;
+    g_isoPr.done = 0; g_isoPr.total = 0; g_isoPr.cancel = false;
+    g_isoTh = CreateThread(NULL, 0, IsoThread, NULL, 0, NULL);
+    if (g_isoTh) SetTimer(g_hwnd, 8, 100, NULL);
+}
+static ws IsoPick()
+{
+    std::vector<wchar_t> f(32768);
+    ws title = T(L"iso.pick");
+    OPENFILENAMEW o = { sizeof o };
+    o.hwndOwner = g_hwnd;
+    o.lpstrFilter = L"Xbox ISO (*.iso)\0*.iso;*.xiso\0*.*\0*.*\0";
+    o.lpstrFile = f.data();
+    o.nMaxFile = (DWORD)f.size();
+    o.lpstrTitle = title.c_str();
+    o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    return GetOpenFileNameW(&o) ? ws(f.data()) : ws();
+}
+/* "All weapons" in the missions (weapons_build.h does the work, one mission after the other on its own thread). Rows of the Advanced
+ * tab: wpn_all and wpn_<level>. The files on the disk are the setting: the game uses a mission's files when they are there. */
+static const UINT WM_WPNDONE = WM_APP + 2;     /* wParam = LpErr of the run, lParam = missions made */
+static HANDLE g_wpnTh;
+static std::atomic<bool> g_wpnCancel;
+static std::atomic<int>  g_wpnNow{ -1 }, g_wpnDone{ 0 }, g_wpnTotal{ 0 };   /* the mission being made (index of LP_LEVELS), progress of the run */
+static std::vector<int>  g_wpnJobs;             /* fixed while the thread runs */
+static bool g_wpnOk[LP_NLEVELS];
+
+static void WpnScan() { for (int i = 0; i < LP_NLEVELS; i++) g_wpnOk[i] = LpReady(g_dir, LP_LEVELS[i]); }
+static int  WpnLevel(const ws &key)             /* wpn_1_9 -> index, wpn_all -> -1 */
+{
+    for (int i = 0; i < LP_NLEVELS; i++) if (key == ws(L"wpn_") + LP_LEVELS[i]) return i;
+    return -1;
+}
+static bool WpnQueued(int lv)
+{
+    if (!g_wpnTh) return false;
+    for (size_t i = (size_t)g_wpnDone; i < g_wpnJobs.size(); i++) if (g_wpnJobs[i] == lv) return true;
+    return false;
+}
+static LpErr WpnRun(int &made)
+{
+    LpErr e = LP_OK;
+    made = 0;
+    for (int lv : g_wpnJobs) {
+        g_wpnNow = lv;
+        if (g_wpnCancel) { e = LP_CANCEL; break; }
+        try { e = LpBuild(g_dir, LP_LEVELS[lv], g_wpnCancel); }
+        catch (...) { e = LP_WRITE; }
+        if (e != LP_OK) break;
+        made++;
+        g_wpnDone++;
+    }
+    g_wpnNow = -1;
+    return e;
+}
+static DWORD WINAPI WpnThread(LPVOID)
+{
+    int made = 0;
+    LpErr e = WpnRun(made);
+    PostMessageW(g_hwnd, WM_WPNDONE, e, made);
+    return 0;
+}
+static void WpnStart(int lv)                    /* -1 = every mission that is not ready yet */
+{
+    if (g_wpnTh || g_isoTh) return;
+    WpnScan();
+    g_wpnJobs.clear();
+    for (int i = 0; i < LP_NLEVELS; i++) if (!g_wpnOk[i] && (lv < 0 || lv == i)) g_wpnJobs.push_back(i);
+    if (g_wpnJobs.empty()) return;
+    g_wpnCancel = false;
+    g_wpnDone = 0;
+    g_wpnTotal = (int)g_wpnJobs.size();
+    g_wpnTh = CreateThread(NULL, 0, WpnThread, NULL, 0, NULL);
+    if (g_wpnTh) SetTimer(g_hwnd, 8, 100, NULL);
+}
+static bool WpnRemove(int lv)
+{
+    bool ok = true;
+    for (int i = 0; i < LP_NLEVELS; i++) if (lv < 0 || lv == i) ok = LpRemove(g_dir, LP_LEVELS[i]) && ok;
+    WpnScan();
+    return ok;
+}
+
+/* true when the launcher may close: no install is running, or the player agreed to stop it */
+static bool IsoMayQuit()
+{
+    if (!g_isoTh) return true;
+    if (MessageBoxW(g_hwnd, T(L"iso.quit").c_str(), T(L"iso.installing").c_str(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | (g_rtl ? MB_RTLREADING | MB_RIGHT : 0)) != IDYES) return false;
+    g_isoPr.cancel = true;
+    return true;
 }
 
 /* ---------------------------------------------------------------- drawing basics */
@@ -1043,7 +1276,7 @@ static void BuildCover()
 
 /* ---------------------------------------------------------------- UI state */
 
-enum { K_NONE, K_TAB, K_LANG, K_CLOSE, K_MIN, K_PLAY, K_CHOICE, K_TOGGLE, K_ACTION, K_LINK, K_OPENGAME, K_REPORT, K_SCROLL, K_MUSIC, K_KEYBOX, K_PADBOX, K_SYSFIX, K_UPDATE };
+enum { K_NONE, K_TAB, K_LANG, K_CLOSE, K_MIN, K_PLAY, K_CHOICE, K_TOGGLE, K_ACTION, K_LINK, K_OPENGAME, K_REPORT, K_SCROLL, K_MUSIC, K_KEYBOX, K_PADBOX, K_SYSFIX, K_UPDATE, K_SLIDER, K_ISO, K_ISOPICK, K_ISOCANCEL, K_WPN };
 static int  g_cap = -1;               /* option index whose key box waits for a key press, -1: none */
 static bool g_capAdd;                 /* Ctrl+click: the key is added as a second one */
 
@@ -1087,6 +1320,44 @@ static int HitAt(float x, float y)
 }
 static void AddHit(RectF r, int kind, int a = 0, int b = 0) { Hit h = { r, kind, a, b }; g_hits.push_back(h); }
 static bool Hover(RectF r) { return r.Contains(g_mx, g_my); }
+
+/* A choice with three or more values is a slider: drag the handle or click the track. g_slOpt is the option being dragged,
+ * g_slHit the hit rect of its track (the track is the hit rect narrowed by 8 on each side). */
+static bool SliderUiOn()          /* the "slider_ui" option (shared with the in-game menu through the ini): 1 sliders, 0 the old arrows */
+{
+    for (auto &o : g_opts) if (o.key == L"slider_ui") return o.cur != L"0";
+    return true;
+}
+static int g_slOpt = -1;
+static RectF g_slHit;
+static void SliderSet(float x)
+{
+    if (g_slOpt < 0 || g_slOpt >= (int)g_opts.size()) return;
+    Opt &o = g_opts[g_slOpt];
+    int n = (int)o.vals.size();
+    if (n < 2) return;
+    float w = std::max(1.0f, g_slHit.Width - 16.f);
+    float f = std::min(1.0f, std::max(0.0f, (x - (g_slHit.X + 8.f)) / w));
+    if (g_rtl) f = 1.0f - f;
+    o.cur = o.vals[(int)(f * (n - 1) + 0.5f)];
+}
+
+/* is some value of this option too long for the 78 pixels beside a slider? */
+static bool WideVals(Graphics &g, Opt &o)
+{
+    int &w = o.wide[g_lang];
+    if (w < 0) {
+        w = 0;
+        Opt t = o;
+        for (auto &v : o.vals) {
+            RectF bb;
+            t.cur = v;
+            g.MeasureString(ValName(t).c_str(), -1, &Fnt(15, true), PointF(0, 0), &bb);
+            if (bb.Width > 78) { w = 1; break; }
+        }
+    }
+    return w != 0;
+}
 
 static ws Summary()
 {
@@ -1210,6 +1481,37 @@ static void StatusLine(Graphics &g, float x, float y, float w, const ws &label, 
     Txt(g, state, Fnt(14, true), ok ? OKC : BADC, M(x + w - sw, y, sw, 28), 2);
 }
 
+static ws FileName(const ws &p) { return p.substr(p.find_last_of(L'\\') + 1); }
+
+/* The place of the PLAY button while the game files are missing: install buttons, or the progress of an install. */
+static void PaintIso(Graphics &g, float px, float pw)
+{
+    if (g_isoTh) {
+        uint64_t done = g_isoPr.done, total = g_isoPr.total;
+        float f = total ? (float)((double)done / (double)total) : 0.f;
+        ws s = T(g_isoPr.cancel ? L"iso.cancelling" : total && done >= total ? L"iso.finishing" : L"iso.installing");
+        Txt(g, s, Fnt(15, true), TXT, M(px, 474, pw - 170, 24), 0);
+        if (total) {
+            wchar_t n[64];
+            swprintf(n, 64, L"%d%%  (%llu / %llu MB)", (int)(f * 100), (unsigned long long)(done >> 20), (unsigned long long)(total >> 20));
+            ws v = n;
+            if (g_rtl) v = ws(1, (wchar_t)0x202A) + v + ws(1, (wchar_t)0x202C);
+            Txt(g, v, Fnt(14), KH, M(px + pw - 170, 474, 170, 24), 2);
+        }
+        FillRR(g, Color(200, 10, 12, 8), M(px, 502, pw, 20), 5);
+        if (f * pw > 12) FillRR(g, RED, M(px, 502, f * pw, 20), 5);
+        StrokeRR(g, Color(120, 200, 181, 96), M(px, 502, pw, 20), 5);
+        Button(g, M(px, 532, pw, 34), T(L"iso.cancel"), false, !g_isoPr.cancel, K_ISOCANCEL, 0, 0, 14);
+        return;
+    }
+    if (g_isoFound.empty()) {
+        Button(g, M(px, 478, pw, 88), T(L"iso.btn"), true, true, K_ISOPICK, 0, 0, 26);
+    } else {
+        Button(g, M(px, 478, pw, 50), T(L"iso.btn.found"), true, true, K_ISO, 0, 0, 20);
+        Button(g, M(px, 536, pw, 30), T(L"iso.other"), false, true, K_ISOPICK, 0, 0, 13);
+    }
+}
+
 static void PaintPlay(Graphics &g)
 {
     if (g_cover) {
@@ -1244,12 +1546,17 @@ static void PaintPlay(Graphics &g)
     } else if (g_ready) {
         Txt(g, T(L"play.summary"), Fnt(13, true, true), KH, M(px, 404, pw, 20), 0);
         Txt(g, Summary(), Fnt(16), TXT, M(px, 426, pw, 26), 0);
-    } else {
-        Txt(g, T(L"play.help") + L"\n" + T(L"play.help2"), Fnt(13), Color(255, 232, 170, 140), M(px, 400, pw, 70), 0, 0, true);
+    } else if (NeedFiles()) {
+        ws s = g_isoTh ? FileName(g_isoPath) + L"\n" + T(L"iso.keep")
+             : g_isoErr ? T(ws(L"iso.e.") + ISO_ERRKEY[g_isoErr])
+             : !g_isoFound.empty() ? T(L"iso.found") + L"\n" + FileName(g_isoFound)
+             : T(L"iso.help");
+        Txt(g, s, Fnt(13), g_isoErr && !g_isoTh ? Color(255, 240, 120, 96) : Color(255, 232, 200, 160), M(px, 396, pw, 76), 0, 0, true);
     }
 
     RectF pb = M(px, 478, pw, 88);
-    Button(g, pb, T(g_ready ? L"play.btn" : L"play.btn.blocked"), true, g_ready, K_PLAY, 0, 0, g_ready ? 38.f : 20.f);
+    if (NeedFiles()) PaintIso(g, px, pw);
+    else Button(g, pb, T(g_ready ? L"play.btn" : L"play.btn.blocked"), true, g_ready, K_PLAY, 0, 0, g_ready ? 38.f : 20.f);
     if (g_ready) {
         /* a thin khaki rim for the main button */
         StrokeRR(g, Color(120, 200, 181, 96), RectF(pb.X - 3, pb.Y - 3, pb.Width + 6, pb.Height + 6), 8, 1);
@@ -1270,10 +1577,52 @@ static void ActionName(const Opt &o, ws &btn)
     btn = HasT(o.key + L".btn") ? T(o.key + L".btn") : T(L"link.btn");
 }
 
+static ws g_query;
+static bool g_searchFocus;
+static RectF SearchBox() { return M(W - 346.f, 46, 310, 38); }
+static bool SearchMatch(const ws &key)
+{
+    for (const auto &lang : g_str) {
+        auto it = lang.find(key);
+        if (it != lang.end() && FindNLSStringEx(LOCALE_NAME_INVARIANT,
+            FIND_FROMSTART | NORM_IGNORECASE, it->second.c_str(), -1,
+            g_query.c_str(), -1, nullptr, nullptr, nullptr, 0) >= 0) return true;
+    }
+    return false;
+}
+
+/* the right side of a weapon row: what is there now, and one button */
+static void PaintWeapon(Graphics &g, size_t i, float cx, float y)
+{
+    int lv = WpnLevel(g_opts[i].key), ready = 0;
+    for (bool b : g_wpnOk) ready += b;
+    RectF st = M(cx - 14, y, 90, 36), bt = M(cx + 230 - 150, y, 150, 36);
+    bool files = g_hasData, busy = g_wpnTh != NULL;
+    if (lv < 0) {
+        ws n = std::to_wstring(ready) + L" / " + std::to_wstring(LP_NLEVELS);
+        if (busy) n = std::to_wstring((int)g_wpnDone) + L" / " + std::to_wstring((int)g_wpnTotal);
+        Txt(g, ws(1, (wchar_t)0x202A) + n + ws(1, (wchar_t)0x202C), Fnt(15, true), ready == LP_NLEVELS ? OKC : ready || busy ? KH : DIM, st, 1);
+        if (busy) Button(g, bt, T(L"wpn.stop"), false, !g_wpnCancel, K_WPN, (int)i, 2, 14);
+        else if (ready == LP_NLEVELS) Button(g, bt, T(L"wpn.remove_all"), false, true, K_WPN, (int)i, 1, 14);
+        else Button(g, bt, T(L"wpn.make_all"), false, files, K_WPN, (int)i, 0, 14);
+        return;
+    }
+    bool on = g_wpnOk[lv], now = busy && g_wpnNow == lv, q = !now && WpnQueued(lv);
+    Txt(g, T(now ? L"wpn.st.now" : q ? L"wpn.st.queue" : on ? L"wpn.st.on" : files ? L"wpn.st.off" : L"wpn.st.nofiles"), Fnt(14, true), on ? OKC : now || q ? KH : DIM, st, 1);
+    if (on) Button(g, bt, T(L"wpn.remove"), false, !busy, K_WPN, (int)i, 1, 14);
+    else Button(g, bt, T(L"wpn.make"), false, files && !busy, K_WPN, (int)i, 0, 14);
+}
+
 static void PaintOptions(Graphics &g, int tab)
 {
-    Txt(g, T(ws(L"tab.") + TABKEY[tab]), Fnt(34, true, true), TXT, M(SB + 36.f, 30, 700, 46), 0);
-    Txt(g, T(ws(L"tab.") + TABKEY[tab] + L".sub"), Fnt(14), DIM, M(SB + 36.f, 78, 800, 24), 0);
+    RectF box = SearchBox();
+    FillRR(g, Color(200, 10, 12, 8), box, 6);
+    StrokeRR(g, g_searchFocus ? TXT : DIM, box, 6);
+    ws prompt = g_rtl ? L"بحث في كل الأقسام  (Ctrl+F)" : L"Search all tabs  (Ctrl+F)";
+    Txt(g, g_query.empty() && !g_searchFocus ? prompt : g_query + (g_searchFocus ? L"|" : L""),
+        Fnt(16), TXT, M(W - 334.f, 46, 286, 38), 0);
+    Txt(g, g_query.empty() ? T(ws(L"tab.") + TABKEY[tab]) : ws(g_rtl ? L"نتائج البحث" : L"Search results"), Fnt(34, true, true), TXT, M(SB + 36.f, 30, 570, 46), 0);
+    Txt(g, g_query.empty() ? T(ws(L"tab.") + TABKEY[tab] + L".sub") : ws(g_rtl ? L"Esc لمسح البحث" : L"Esc to clear"), Fnt(14), DIM, M(SB + 36.f, 78, 570, 24), 0);
     Pen ul(Color(160, 168, 36, 28), 3);
     RectF ur = M(SB + 36.f, 108, 70, 3);
     g.DrawLine(&ul, ur.X, ur.Y, ur.X + ur.Width, ur.Y);
@@ -1285,7 +1634,7 @@ static void PaintOptions(Graphics &g, int tab)
     float y = top - g_scroll[tab];
     for (size_t i = 0; i < g_opts.size(); i++) {
         Opt &o = g_opts[i];
-        if (o.tabIdx != tab) continue;
+        if (g_query.empty() ? o.tabIdx != tab : !SearchMatch(o.key)) continue;
         RectF row = M(SB + 36.f, y, listW, rowH);
         bool vis = y + rowH > top - 4 && y < H;
         if (vis) {
@@ -1297,7 +1646,25 @@ static void PaintOptions(Graphics &g, int tab)
             Txt(g, T(o.key), Fnt(17, true), OptOff(o) ? DIM : TXT, M(SB + 36.f + 20, hasD ? y + 9 : y + 22, tw, 24), 0);
             if (d != o.key + L".d") Txt(g, d, Fnt(12), DIM, M(SB + 36.f + 20, y + 33, tw, 30), 0, 0, true);
             float cx = SB + 36.f + listW - 20 - 230;
-            if (o.type == L"choice" || o.type == L"lang") {
+            if (o.type == L"choice" && o.vals.size() >= 3 && SliderUiOn() && !WideVals(g, o)) {
+                bool off = OptOff(o);
+                int n = (int)o.vals.size(), ci = FindIdx(o, o.cur);
+                if (ci < 0) ci = 0;
+                float fr = (float)ci / (float)(n - 1);
+                if (g_rtl) fr = 1.0f - fr;
+                float ty = y + rowH / 2.0f;
+                RectF vt = M(cx, y + (rowH - 36) / 2, 78, 36);
+                RectF tk = M(cx + 90, ty - 3, 140, 6);
+                float hx = tk.X + tk.Width * fr;
+                RectF hd(hx - 7, ty - 11, 14, 22);
+                bool act = g_slOpt == (int)i;
+                FillRR(g, Color(220, 22, 24, 18), tk, 3);
+                RectF fl = g_rtl ? RectF(hx, tk.Y, tk.X + tk.Width - hx, tk.Height) : RectF(tk.X, tk.Y, hx - tk.X, tk.Height);
+                FillRR(g, off ? Color(120, 120, 60, 50) : Color(230, 190, 44, 36), fl, 3);
+                FillRR(g, off ? Color(200, 120, 118, 104) : act || Hover(hd) ? Color(255, 255, 240, 205) : Color(255, 220, 212, 180), hd, 5);
+                Txt(g, ValName(o), Fnt(15, true), off ? DIM : KH, vt, 1);
+                if (vis && !off) AddHit(RectF(tk.X - 8, y, tk.Width + 16, rowH), K_SLIDER, (int)i);
+            } else if (o.type == L"choice" || o.type == L"lang") {
                 bool off = OptOff(o);
                 RectF c = M(cx, y + (rowH - 36) / 2, 230, 36);
                 FillRR(g, Color(220, 22, 24, 18), c, 5);
@@ -1335,6 +1702,8 @@ static void PaintOptions(Graphics &g, int tab)
                     Txt(g, PadText(pad), Fnt(14, true), KH, pc, 1);
                     AddHit(pc, K_PADBOX, (int)i, 1);
                 }
+            } else if (o.type == L"weapon") {
+                PaintWeapon(g, i, cx, y + (rowH - 36) / 2);
             } else if (o.type == L"action" || o.type == L"link") {
                 ws bt; ActionName(o, bt);
                 Button(g, M(cx + 230 - 150, y + (rowH - 36) / 2, 150, 36), bt, false, true, o.type == L"link" ? K_LINK : K_ACTION, (int)i, 0, 14);
@@ -1342,6 +1711,8 @@ static void PaintOptions(Graphics &g, int tab)
         }
         y += rowH + gap;
     }
+    if (!g_query.empty() && y == top)
+        Txt(g, g_rtl ? L"لا توجد نتائج" : L"No results", Fnt(18), DIM, M(SB + 36.f, top, listW, rowH), 0);
     g_maxScroll = max(0.0f, (y + g_scroll[tab]) - (float)(H - 24) );
     if (g_scroll[tab] > g_maxScroll) g_scroll[tab] = g_maxScroll;
     g.Restore(st);
@@ -1610,6 +1981,7 @@ static bool OnlineMenusReady()
 static void PlayGame()
 {
     if (!g_ready || g_setup) return;
+    if (g_wpnTh) { Toast(T(L"wpn.wait")); return; }
     const bool online=Exists(g_dir+L"launcher\\setup\\OnlineSetup.exe");
     if (online && g_ver!=1) {
         MessageBoxW(g_hwnd,L"This online alpha needs the USA Xbox release.",L"Online Alpha",MB_OK|MB_ICONWARNING);
@@ -1631,7 +2003,7 @@ static void PlayGame()
         return;
     }
     SaveIni();
-    ws exe = g_dir + L"MOHEuropeanAssault.exe";
+    ws exe = g_dir + kGameExe;
     STARTUPINFOW si = { sizeof si };
     PROCESS_INFORMATION pi;
     std::vector<wchar_t> cmd(exe.begin(), exe.end());
@@ -1709,13 +2081,19 @@ static void Click(int idx)
     if (idx < 0) return;
     Hit h = g_hits[idx];
     switch (h.kind) {
-    case K_TAB: g_tab = h.a; g_cap = -1; break;
+    case K_TAB:
+        if (!g_query.empty()) g_scroll[g_tab] = 0;
+        g_query.clear(); g_searchFocus = false;
+        g_tab = h.a; g_cap = -1; break;
     case K_LANG:
         g_lang = h.a; g_rtl = g_lang == 1;
         IniSet("launcher_lang", g_lang ? "ar" : "en");
         break;
     case K_MUSIC: g_musicOn = !g_musicOn; MusicStart(); break;
-    case K_CLOSE: SaveIni(); PostQuitMessage(0); break;
+    case K_ISO: IsoStart(g_isoFound); break;
+    case K_ISOPICK: IsoStart(IsoPick()); break;
+    case K_ISOCANCEL: g_isoPr.cancel = true; break;
+    case K_CLOSE: if (!IsoMayQuit()) break; SaveIni(); PostQuitMessage(0); break;
     case K_MIN: ShowWindow(g_hwnd, SW_MINIMIZE); break;
     case K_PLAY: PlayGame(); break;
     case K_OPENGAME: OpenPath(g_dir + L"game", true); break;
@@ -1732,6 +2110,16 @@ static void Click(int idx)
     case K_KEYBOX: g_cap = h.a; g_capAdd = GetKeyState(VK_CONTROL) < 0; break;
     case K_PADBOX: PadStep(g_opts[h.a], h.b); break;
     case K_ACTION: DoAction(g_opts[h.a].key); break;
+    case K_WPN: {
+        int lv = WpnLevel(g_opts[h.a].key);
+        if (h.b == 2) g_wpnCancel = true;
+        else if (h.b == 0) WpnStart(lv);
+        else if (!g_wpnTh) {
+            if (lv < 0 && MessageBoxW(g_hwnd, T(L"wpn.remove_ask").c_str(), T(L"wpn_all").c_str(), MB_YESNO | MB_ICONQUESTION | (g_rtl ? MB_RTLREADING | MB_RIGHT : 0)) != IDYES) break;
+            Toast(T(WpnRemove(lv) ? L"wpn.removed" : L"wpn.e.write"));
+        }
+        break;
+    }
     case K_LINK: ShellExecuteW(NULL, L"open", g_opts[h.a].def.c_str(), NULL, NULL, SW_SHOWNORMAL); break;
     }
 }
@@ -1778,6 +2166,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
     }
     case WM_MOUSEMOVE: {
         ToLogical(lp, g_mx, g_my);
+        if (g_slOpt >= 0) SliderSet(g_mx);
         if (g_dragBar) {
             float trackY = g_trackR.Y, trackH = g_trackR.Height, thumbH = g_thumbR.Height;
             float t = (g_my - g_dragOff - trackY) / std::max(1.0f, trackH - thumbH);
@@ -1797,8 +2186,27 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
             return TRUE;
         }
         break;
+    case WM_CHAR:
+        if (g_searchFocus && g_cap < 0) {
+            if (wp == VK_BACK && !g_query.empty()) g_query.pop_back();
+            else if (wp >= 32 && g_query.size() < 48) g_query += (wchar_t)wp;
+            else return 0;
+            g_scroll[g_tab] = 0;
+            InvalidateRect(hw, NULL, FALSE);
+            return 0;
+        }
+        break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
+        if (g_cap < 0 && m == WM_KEYDOWN) {
+            if (wp == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                if (g_tab == T_PLAY) g_tab = T_GAME;
+                g_searchFocus = true;
+            } else if (wp == VK_ESCAPE && (g_searchFocus || !g_query.empty())) {
+                g_query.clear(); g_searchFocus = false; g_scroll[g_tab] = 0;
+            } else if (wp == VK_RETURN && g_searchFocus) g_searchFocus = false;
+            InvalidateRect(hw, NULL, FALSE);
+        }
         if (g_cap >= 0) {
             if (wp == VK_ESCAPE) g_cap = -1; else BindKey(VkToId(wp, lp));
             InvalidateRect(hw, NULL, FALSE);
@@ -1832,12 +2240,20 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
             InvalidateRect(hw, NULL, FALSE);
             return 0;
         }
+        g_searchFocus = g_tab != T_PLAY && SearchBox().Contains(x, y);
+        InvalidateRect(hw, NULL, FALSE);
+        if (g_searchFocus) return 0;
         if (hi >= 0 && g_hits[hi].kind == K_SCROLL) {          /* press on the bar: drag it (a click on the track jumps there) */
             g_dragBar = true;
             g_dragOff = g_thumbR.Contains(x, y) ? y - g_thumbR.Y : g_thumbR.Height / 2;
             SetCapture(hw);
             float t = (y - g_dragOff - g_trackR.Y) / std::max(1.0f, g_trackR.Height - g_thumbR.Height);
             g_scroll[g_tab] = std::min(g_maxScroll, std::max(0.0f, t * g_maxScroll));
+        } else if (hi >= 0 && g_hits[hi].kind == K_SLIDER) {   /* a slider: grab the handle or jump to the clicked place */
+            g_slOpt = g_hits[hi].a;
+            g_slHit = g_hits[hi].r;
+            SetCapture(hw);
+            SliderSet(x);
         } else if (hi < 0 && g_tab != T_PLAY && y > 100 && g_maxScroll > 0) {   /* press on empty space: drag the page itself */
             g_pan = true;
             g_panY0 = y;
@@ -1850,9 +2266,10 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_LBUTTONUP:
+        if (g_slOpt >= 0) { g_slOpt = -1; ReleaseCapture(); InvalidateRect(hw, NULL, FALSE); }
         if (g_dragBar || g_pan) { g_dragBar = g_pan = false; ReleaseCapture(); InvalidateRect(hw, NULL, FALSE); }
         return 0;
-    case WM_CAPTURECHANGED: g_dragBar = g_pan = false; return 0;
+    case WM_CAPTURECHANGED: g_dragBar = g_pan = false; g_slOpt = -1; return 0;
     case WM_MOUSEWHEEL: {
         if (g_cap >= 0) { BindKey(L"wheel"); InvalidateRect(hw, NULL, FALSE); return 0; }
         float d = (float)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
@@ -1876,7 +2293,48 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (wp == 7) { KillTimer(hw, 7); g_toast.clear(); InvalidateRect(hw, NULL, FALSE); }
+        if (wp == 8) InvalidateRect(hw, NULL, FALSE);             /* the progress bar of an install */
         return 0;
+    case WM_ISODONE:
+        KillTimer(hw, 8);
+        if (g_isoTh) { WaitForSingleObject(g_isoTh, INFINITE); CloseHandle(g_isoTh); g_isoTh = NULL; }
+        CheckGame();
+        FindIso();
+        g_isoErr = wp == ISO_CANCEL ? 0 : (int)wp;
+        if (wp == ISO_OK) Toast(T(L"iso.done"));
+        else if (wp == ISO_CANCEL) Toast(T(L"iso.cancelled"));
+        InvalidateRect(hw, NULL, FALSE);
+        return 0;
+    case WM_WPNDONE:
+        if (!g_isoTh) KillTimer(hw, 8);
+        if (g_wpnTh) { WaitForSingleObject(g_wpnTh, INFINITE); CloseHandle(g_wpnTh); g_wpnTh = NULL; }
+        WpnScan();
+        Toast(T(ws(L"wpn.e.") + LP_ERRKEY[wp <= LP_SPACE ? wp : (WPARAM)LP_WRITE]));
+        InvalidateRect(hw, NULL, FALSE);
+        return 0;
+    case WM_DROPFILES: {
+        HDROP d = (HDROP)wp;
+        std::vector<wchar_t> f(32768);
+        DragQueryFileW(d, 0, f.data(), (UINT)f.size());
+        DragFinish(d);
+        if (g_isoTh) return 0;
+        g_tab = T_PLAY; g_cap = -1; g_query.clear(); g_searchFocus = false;
+        SetForegroundWindow(hw);
+        CheckGame();
+        if (NeedFiles()) IsoStart(f.data()); else Toast(T(L"iso.already"));
+        InvalidateRect(hw, NULL, FALSE);
+        return 0;
+    }
+    case WM_ACTIVATE:
+        if (LOWORD(wp) != WA_INACTIVE && !g_wpnTh) WpnScan();
+        /* the player may have copied the files, or an image, while the launcher was open */
+        if (LOWORD(wp) != WA_INACTIVE && !g_isoTh && NeedFiles()) {
+            CheckGame();
+            FindIso();
+            InvalidateRect(hw, NULL, FALSE);
+        }
+        break;
+    case WM_CLOSE: if (!IsoMayQuit()) return 0; break;
     case WM_DPICHANGED: {
         g_scale = HIWORD(wp) / 96.0f;
         RECT *r = (RECT *)lp;
@@ -1941,8 +2399,19 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int)
     LoadStrings(1, L"ar.txt");
     LoadOptions();
     LoadIni();
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argc >= 3 && !wcscmp(argv[1], L"--install-iso")) return IsoInstall(argv[2], g_dir, g_isoPr);
+    if (argc >= 2 && !wcscmp(argv[1], L"--save-settings")) { SaveIni(); return 0; }
+    if (argc >= 3 && !wcscmp(argv[1], L"--build-weapons")) {
+        int made = 0;
+        for (int i = 0; i < LP_NLEVELS; i++) if (!wcscmp(argv[2], L"all") || !wcscmp(argv[2], LP_LEVELS[i])) g_wpnJobs.push_back(i);
+        return g_wpnJobs.empty() ? (int)LP_NORECIPE : (int)WpnRun(made);
+    }
     CheckSystem();
     CheckGame();
+    FindIso();
+    WpnScan();
     for (int i = 0; i < 3; i++) {
         wchar_t nm[64]; swprintf(nm, 64, L"launcher\\art\\blood_0%d.png", i * 2 + 1);
         Bitmap *b = new Bitmap((g_dir + nm).c_str());
@@ -1951,9 +2420,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int)
     BuildCover();
     for (int t = 0; t < T_COUNT; t++) BuildBackdrop(t);
 
-    int argc = 0;
-    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc >= 3 && !wcscmp(argv[1], L"--shot")) {
+        if (argc >= 5) {                          /* 4th argument: -1 = an install in progress, above 0 = that IsoErr */
+            int st = _wtoi(argv[4]);
+            if (st > 0 && st <= ISO_BUSY) g_isoErr = st;
+            if (st < 0) { g_isoTh = GetCurrentThread(); g_isoPath = L"Medal of Honor - European Assault (USA).iso"; g_isoPr.total = 1700ull << 20; g_isoPr.done = 731ull << 20; }
+        }
         g_musicHave = Exists(g_dir + L"launcher\\music\\credits.wav") || Exists(g_dir + L"launcher\\music\\credits.mp3");
         if (argc >= 4) g_shotScroll = (float)_wtof(argv[3]);
         Shots(argv[2]);
@@ -1984,6 +2456,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int)
     int sx = GetSystemMetrics(SM_CXSCREEN), sy = GetSystemMetrics(SM_CYSCREEN);
     g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"MohLauncher", L"Medal of Honor: European Assault - Launcher",
                              WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE, (sx - ww) / 2, (sy - wh) / 2, ww, wh, NULL, NULL, hi, NULL);
+    DragAcceptFiles(g_hwnd, TRUE);
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);       /* the file picker wants it */
     MusicStart();
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1991,6 +2465,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int)
         DispatchMessageW(&msg);
     }
     MusicStop();
+    if (g_wpnTh) {                                        /* a mission's files are being made: stop after the step it is in */
+        g_wpnCancel = true;
+        ShowWindow(g_hwnd, SW_HIDE);
+        WaitForSingleObject(g_wpnTh, INFINITE);
+    }
+    if (g_isoTh) {                                        /* closed during an install: let it clean up after itself */
+        g_isoPr.cancel = true;
+        ShowWindow(g_hwnd, SW_HIDE);
+        WaitForSingleObject(g_isoTh, INFINITE);
+    }
     GdiplusShutdown(tok);
     return 0;
 }

@@ -1,7 +1,7 @@
 import struct
 
-VIV = r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\mygame\game\DATA\SHARED\UI\FE\mohfe.viv'
-OUT = r'C:\Users\nsr\Downloads\xboxrecomp-0.16.0\xboxrecomp-0.16.0\src\kernel\icon_table.h'
+VIV = r'C:\moh-port\mygame\game\DATA\SHARED\UI\FE\mohfe.viv'
+OUT = r'C:\moh-port\xboxrecomp-0.16.0\src\kernel\icon_table.h'
 sheets = {'helpBar': (28316564, 115584), 'cafela_helpbar': (457388, 110720)}
 # xsh entry name -> (console control index in IC_ order, label)
 WANT = {

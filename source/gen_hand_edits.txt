@@ -1,211 +1,287 @@
 Hand edits made inside the generated code (src/recomp/gen), marked with comments.
 Re-apply them to a freshly generated gen/ (the line numbers belong to this port's own gen).
 
-recomp_0000.c:19939  in sub_00016BE0
-    { extern void game_meter_add(uint32_t,uint32_t); game_meter_add(ecx, esp); } /* DMG-MODE */
-recomp_0001.c:1460  in sub_00017710
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x00017710u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0001.c:1846  in sub_00017930
-    { extern void game_corpse_trace(uint32_t); game_corpse_trace(0x17930); } /* CORPSE-EXPERIMENT */
-recomp_0001.c:1847  in sub_00017930
+recomp_0000.c:20970  in sub_00016BE0
+    { extern void game_meter_add(uint32_t,uint32_t); (g_esp = L_esp, game_meter_add)(ecx, esp); } /* DMG-MODE */
+recomp_0000.c:20971  in sub_00016BE0
+    { extern void game_fm_meter(uint32_t, float); (g_esp = L_esp, game_fm_meter)(ecx, MEMF(esp + 4)); } /* FREEZE-MON */
+recomp_0001.c:1570  in sub_00017710
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_ai_probe)(0x00017710u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0001.c:1966  in sub_00017930
+    { extern void game_corpse_trace(uint32_t); (g_esp = L_esp, game_corpse_trace)(0x17930); } /* CORPSE-EXPERIMENT */
+recomp_0001.c:1967  in sub_00017930
     { extern int game_keep_corpses(int); /* CORPSE-EXPERIMENT */
-recomp_0004.c:1280  in sub_0002B0A0
-    { extern void game_corpse_trace(uint32_t); game_corpse_trace(0x2B0A0); } /* CORPSE-EXPERIMENT */
-recomp_0004.c:1281  in sub_0002B0A0
+recomp_0004.c:1334  in sub_0002B0A0
+    { extern void game_corpse_trace(uint32_t); (g_esp = L_esp, game_corpse_trace)(0x2B0A0); } /* CORPSE-EXPERIMENT */
+recomp_0004.c:1335  in sub_0002B0A0
     { extern int game_keep_corpses(int); /* CORPSE-EXPERIMENT */
-recomp_0005.c:20204  in sub_00036790
+recomp_0005.c:21257  in sub_00036790
     uint32_t _dh = MEM32(esp + 4), _dr = MEM32(esp); /* AI-TUNING */
-recomp_0005.c:20205  in sub_00036790
-    { extern void game_def_ctx(uint32_t); game_def_ctx(ecx); } /* AI-TUNING spawner team */
-recomp_0005.c:20226  in sub_00036790
-    { extern uint32_t game_def_i(uint32_t,uint32_t,uint32_t); eax = game_def_i(MEM32(eax), _dh, _dr); } /* AI-TUNING getter */
-recomp_0005.c:20345  in sub_000367F0
+recomp_0005.c:21258  in sub_00036790
+    { extern void game_def_ctx(uint32_t); (g_esp = L_esp, game_def_ctx)(ecx); } /* AI-TUNING spawner team */
+recomp_0005.c:21279  in sub_00036790
+    { extern uint32_t game_def_i(uint32_t,uint32_t,uint32_t); eax = (g_esp = L_esp, game_def_i)(MEM32(eax), _dh, _dr); } /* AI-TUNING getter */
+recomp_0005.c:21409  in sub_000367F0
     uint32_t _dh = MEM32(esp + 4), _dr = MEM32(esp); /* AI-TUNING */
-recomp_0005.c:20366  in sub_000367F0
-    { extern float game_def_f(float,uint32_t,uint32_t); fp_push(game_def_f(MEMF(eax), _dh, _dr)); } /* AI-TUNING getter */
-recomp_0006.c:3743  in sub_00037CD0
-    { extern void game_prop37_trace(uint32_t sp); game_prop37_trace(esp); } /* PROP-TRACE */
-recomp_0006.c:5366  in sub_000388F0
+recomp_0005.c:21430  in sub_000367F0
+    { extern float game_def_f(float,uint32_t,uint32_t); fp_push((g_esp = L_esp, g_fp_top = L_fpt, game_def_f)(MEMF(eax), _dh, _dr)); } /* AI-TUNING getter */
+recomp_0006.c:1895  in sub_00037460
+    { extern uint32_t game_rec_pool_n(uint32_t); PUSH32(esp, (g_esp = L_esp, game_rec_pool_n)(0x4B)); } /* KEEP-REC: room for kept bodies' records */
+recomp_0006.c:3947  in sub_00037CD0
+    { extern void game_prop37_trace(uint32_t sp); (g_esp = L_esp, g_fp_top = L_fpt, game_prop37_trace)(esp); } /* PROP-TRACE */
+recomp_0006.c:4280  in sub_00037CD0
+    MEM32(esp + 0x20) = 0; MEM32(esp + 0x24) = 0; MEM32(esp + 0x28) = 0; /* GROUND-WEAPON: the centre when the model has no mesh (sub_0014DD80 writes nothing then) */
+recomp_0006.c:4386  in sub_00037CD0
+    { extern uint32_t game_ground_physics(uint32_t, uint32_t, uint32_t, uint32_t); MEM8(ebp + 0x14) = (uint8_t)game_ground_physics(esi, MEM32(ebp + 0xC), MEM32(ebp + 4), MEM8(ebp + 0x14)); } /* GROUND-WEAPON (read again at 382B0) */
+recomp_0006.c:5584  in sub_000388F0
     { extern int game_keep_corpse_obj(uint32_t); /* CORPSE-EXPERIMENT */
-recomp_0006.c:6094  in sub_00038B70
-    { extern void game_spawner_team(uint32_t spawner, uint32_t def8, uint32_t team); game_spawner_team(MEM32(ebp + 8), edi + 8, eax); } /* AI-TUNING spawner team */
-recomp_0006.c:7936  in sub_000396B0
-    { extern void game_spawnreq_trace(uint32_t sp); game_spawnreq_trace(esp); } /* SPAWN-EXPERIMENT */
-recomp_0008.c:25692  in sub_0004F920
-    { extern void game_corpse_trace(uint32_t); game_corpse_trace(0x4F920); } /* CORPSE-EXPERIMENT */
-recomp_0008.c:25693  in sub_0004F920
+recomp_0006.c:6339  in sub_00038B70
+    { extern void game_spawner_team(uint32_t spawner, uint32_t def8, uint32_t team); (g_esp = L_esp, g_fp_top = L_fpt, game_spawner_team)(MEM32(ebp + 8), edi + 8, eax); } /* AI-TUNING spawner team */
+recomp_0006.c:7626  in sub_00039330
+    { extern uint32_t game_rec_pool_n(uint32_t); PUSH32(esp, (g_esp = L_esp, game_rec_pool_n)(0x4B)); } /* KEEP-REC */
+recomp_0006.c:7637  in sub_00039330
+    { extern uint32_t game_rec_pool_n(uint32_t); PUSH32(esp, (g_esp = L_esp, game_rec_pool_n)(0x4B)); } /* KEEP-REC */
+recomp_0006.c:8243  in sub_000396B0
+    { extern void game_spawnreq_trace(uint32_t sp); (g_esp = L_esp, game_spawnreq_trace)(esp); } /* SPAWN-EXPERIMENT */
+recomp_0008.c:26618  in sub_0004F920
+    { extern void game_corpse_trace(uint32_t); (g_esp = L_esp, game_corpse_trace)(0x4F920); } /* CORPSE-EXPERIMENT */
+recomp_0008.c:26619  in sub_0004F920
     { extern int game_keep_corpses(int); /* CORPSE-EXPERIMENT */
-recomp_0008.c:25755  in sub_0004F940
+recomp_0008.c:26686  in sub_0004F940
     { extern int game_keep_corpses(int); /* CORPSE-EXPERIMENT */
-recomp_0011.c:11353  in sub_00065970
-    { extern uint32_t game_pool_size(uint32_t, uint32_t); ecx = game_pool_size(esi, MEM32(esp + 0x14)); } /* CORPSE-EXPERIMENT */
-recomp_0011.c:11850  in sub_00065B20
-    { extern void game_pool_full(uint32_t, uint32_t); game_pool_full(esi, edi); } /* CORPSE-EXPERIMENT */
-recomp_0013.c:8363  in sub_00072E90
-    { extern void game_impact_mat(uint32_t mat, uint32_t fx, uint32_t pass); game_impact_mat(MEM16(esi + 6), MEM32(esp + 0x48), eax); } /* IMPACT-DBG */
-recomp_0014.c:10730  in sub_0007C870
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x0007C870u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0014.c:17315  in sub_0007F260
-    { extern int game_movie_skip_pressed(void); if (game_movie_skip_pressed()) goto loc_0007F2E7; } /* MOVIE-SKIP: a button ends the mission movie through the game's own skip exit (settings: Cutscenes) */
-recomp_0019.c:15719  in sub_000A1200
-    { extern int game_spawnerrm_filter(uint32_t sp); if (game_spawnerrm_filter(esp)) { RC_SYNC_OUT(); esp += 4; return; } } /* SPAWN-EXPERIMENT */
-recomp_0019.c:16490  in sub_000A1470
-    { extern void game_spawner_name(uint32_t spawner, uint32_t str); game_spawner_name(esi, eax); } /* AI-TUNING leader skip */
-recomp_0019.c:16491  in sub_000A1470
-    { extern uint32_t game_editor_name_override(uint32_t sp, uint32_t str); eax = game_editor_name_override(esi, eax); } /* MAP-EDITOR: type chosen by the editor */
-recomp_0020.c:1424  in sub_000A2C30
-    { extern void game_prop_path(uint32_t p); game_prop_path(eax); } /* PROP-TRACE */
+recomp_0011.c:12145  in sub_00065970
+    { extern uint32_t game_pool_size(uint32_t, uint32_t); ecx = (g_esp = L_esp, game_pool_size)(esi, MEM32(esp + 0x14)); } /* CORPSE-EXPERIMENT */
+recomp_0011.c:12667  in sub_00065B20
+    { extern void game_pool_full(uint32_t, uint32_t); (g_esp = L_esp, game_pool_full)(esi, edi); } /* CORPSE-EXPERIMENT */
+recomp_0013.c:8736  in sub_00072E90
+    { extern void game_impact_mat(uint32_t mat, uint32_t fx, uint32_t pass); (g_esp = L_esp, g_fp_top = L_fpt, game_impact_mat)(MEM16(esi + 6), MEM32(esp + 0x48), eax); } /* IMPACT-DBG */
+recomp_0014.c:11198  in sub_0007C870
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_ai_probe)(0x0007C870u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0014.c:17936  in sub_0007F260
+    { extern int game_movie_skip_pressed(void); if ((g_esp = L_esp, game_movie_skip_pressed)()) goto loc_0007F2E7; } /* MOVIE-SKIP: a button ends the mission movie through the game's own skip exit (settings: Cutscenes) */
+recomp_0019.c:16424  in sub_000A1200
+    { extern int game_spawnerrm_filter(uint32_t sp); if ((g_esp = L_esp, game_spawnerrm_filter)(esp)) { esp += 4; RC_SYNC_OUT(); return; } } /* SPAWN-EXPERIMENT */
+recomp_0019.c:17216  in sub_000A1470
+    { extern void game_spawner_name(uint32_t spawner, uint32_t str); (g_esp = L_esp, g_fp_top = L_fpt, game_spawner_name)(esi, eax); } /* AI-TUNING leader skip */
+recomp_0019.c:17217  in sub_000A1470
+    { extern uint32_t game_editor_name_override(uint32_t sp, uint32_t str); eax = (g_esp = L_esp, g_fp_top = L_fpt, game_editor_name_override)(esi, eax); } /* MAP-EDITOR: type chosen by the editor */
+recomp_0020.c:1518  in sub_000A2C30
+    { extern void game_prop_path(uint32_t p); (g_esp = L_esp, game_prop_path)(eax); } /* PROP-TRACE */
+recomp_0020.c:3512  in sub_000A32B0
+    { extern int game_manreload_block(uint32_t); if ((g_esp = L_esp, g_fp_top = L_fpt, game_manreload_block)(MEM32(esi + 0x20))) goto loc_000A33A9; } /* MANUAL-RELOAD */
+recomp_0020.c:4800  in sub_000A38F0
+    { extern int game_manreload_block(uint32_t); if ((g_esp = L_esp, game_manreload_block)(MEM32(esi + 0x20))) goto loc_000A39F2; } /* MANUAL-RELOAD */
+recomp_0020.c:6107  in sub_000A3F40
+    { extern void game_fire_begin(uint32_t); (g_esp = L_esp, game_fire_begin)(MEM32(esi + 0x20)); } /* PHANTOM-SHOT */
+recomp_0020.c:6551  in sub_000A4190
+    { extern int game_refire_block(uint32_t); if ((g_esp = L_esp, game_refire_block)(MEM32(ebx + 0x20))) goto loc_000A427B; } /* PHANTOM-SHOT */
+recomp_0020.c:6972  in sub_000A42E0
+    { extern void game_fire_begin(uint32_t); (g_esp = L_esp, game_fire_begin)(MEM32(esi + 0x20)); } /* PHANTOM-SHOT */
 recomp_0021.c:8  in None
     uint32_t game_decal_cap(void); uint32_t game_decal_base(void); /* BLOOD-STAIN (game_patches.c) */
-recomp_0021.c:1315  in sub_000AA880
-    _fa = (uint32_t)(MEM32(ecx + 0x120)) & 0xFFFFFFFFu; _fb = (uint32_t)(game_decal_cap()) & 0xFFFFFFFFu; /* BLOOD-STAIN */
-recomp_0021.c:1351  in sub_000AA880
-    _fa = (uint32_t)(esi) & 0xFFFFFFFFu; _fb = (uint32_t)(game_decal_cap()) & 0xFFFFFFFFu; /* BLOOD-STAIN */
-recomp_0021.c:1363  in sub_000AA880
-    _fb = (uint32_t)(game_decal_base()) & 0xFFFFFFFFu; /* BLOOD-STAIN */ _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
-recomp_0021.c:1364  in sub_000AA880
-    eax = eax + game_decal_base(); /* BLOOD-STAIN */
-recomp_0022.c:13978  in sub_000B8250
-    { extern void game_vfx_spawn(void); game_vfx_spawn(); } /* VFX-SPAWN diagnostic */
-recomp_0022.c:18767  in sub_000B97F0
-    { extern void game_vfx_enter(void); game_vfx_enter(); } /* BLOOD-SPRAY */
-recomp_0028.c:12310  in sub_000F1C90
-    { extern float game_lod_scale(uint32_t); xmm0.f[0] *= game_lod_scale(MEM32(esp + 0x18)); } /* LOD-TEST: bucket index x scale (dead soldiers) */
-recomp_0028.c:12364  in sub_000F1C90
-    { extern uint32_t game_lod_level(uint32_t, uint32_t); edi = game_lod_level(ecx, edi); } /* LOD-DEAD: dead soldiers use a fixed level */
+recomp_0021.c:1408  in sub_000AA880
+    _fa = (uint32_t)(MEM32(ecx + 0x120)) & 0xFFFFFFFFu; _fb = (uint32_t)((g_esp = L_esp, game_decal_cap)()) & 0xFFFFFFFFu; /* BLOOD-STAIN */
+recomp_0021.c:1444  in sub_000AA880
+    _fa = (uint32_t)(esi) & 0xFFFFFFFFu; _fb = (uint32_t)((g_esp = L_esp, game_decal_cap)()) & 0xFFFFFFFFu; /* BLOOD-STAIN */
+recomp_0021.c:1456  in sub_000AA880
+    _fb = (uint32_t)((g_esp = L_esp, game_decal_base)()) & 0xFFFFFFFFu; /* BLOOD-STAIN */ _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
+recomp_0021.c:1457  in sub_000AA880
+    eax = eax + (g_esp = L_esp, game_decal_base)(); /* BLOOD-STAIN */
+recomp_0022.c:14752  in sub_000B8250
+    { extern void game_vfx_spawn(void); (g_esp = L_esp, game_vfx_spawn)(); } /* VFX-SPAWN diagnostic */
+recomp_0022.c:19831  in sub_000B97F0
+    { extern void game_vfx_enter(void); (g_esp = L_esp, g_fp_top = L_fpt, game_vfx_enter)(); } /* BLOOD-SPRAY */
+recomp_0028.c:12930  in sub_000F1C90
+    { extern float game_lod_scale(uint32_t); xmm0.f[0] *= (g_esp = L_esp, g_fp_top = L_fpt, game_lod_scale)(MEM32(esp + 0x18)); } /* LOD-TEST: bucket index x scale (dead soldiers) */
+recomp_0028.c:12984  in sub_000F1C90
+    { extern uint32_t game_lod_level(uint32_t, uint32_t); edi = (g_esp = L_esp, g_fp_top = L_fpt, game_lod_level)(ecx, edi); } /* LOD-DEAD: dead soldiers use a fixed level */
 recomp_0029.c:75  in None
     extern void game_hit_dbg(int, uint32_t); /* HIT-DBG */
 recomp_0029.c:76  in None
     extern int game_blood_all(float dmg); /* BLOOD-ALL */
 recomp_0029.c:77  in None
     extern int game_blood_every(void); /* BLOOD-EVERY */
-recomp_0029.c:3014  in sub_000F5180
-    { extern int game_wevent(uint32_t self, uint32_t ev, uint32_t sp); if (game_wevent(g_ecx, MEM32(esp + 4), esp)) { eax = 0; esp += 12; { RC_SYNC_OUT(); return; } } } /* RELOAD-PROBE + FIRE-RATE CAP (drops a too-early player shot event) */
-recomp_0029.c:3154  in sub_000F5180
-    { extern void game_shot_fire(uint32_t m, uint32_t owner); game_shot_fire(eax, esi); } /* SHOT-PROBE */
-recomp_0029.c:12581  in sub_000F8C80
+recomp_0029.c:3155  in sub_000F5180
+    { extern int game_wevent(uint32_t self, uint32_t ev, uint32_t sp); if ((g_esp = L_esp, game_wevent)(g_ecx, MEM32(esp + 4), esp)) { eax = 0; esp += 12; { RC_SYNC_OUT(); return; } } } /* RELOAD-PROBE + FIRE-RATE CAP (drops a too-early player shot event) */
+recomp_0029.c:3295  in sub_000F5180
+    { extern void game_shot_fire(uint32_t m, uint32_t owner); (g_esp = L_esp, game_shot_fire)(eax, esi); } /* SHOT-PROBE */
+recomp_0029.c:7363  in sub_000F6B40
+    MEM16(esi + 0x114) = LO16(eax); { extern void game_wdef_mag_written(uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_wdef_mag_written)(esi); } /* MAG-AT-LOAD */
+recomp_0029.c:8048  in sub_000F6B40
+    MEM32(esi + 0xE0) = eax; { extern void game_wdef_name_written(uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_wdef_name_written)(esi); } /* MAG-AT-LOAD */
+recomp_0029.c:8071  in sub_000F6B40
+    MEM32(esi + 0xE0) = eax; { extern void game_wdef_name_written(uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_wdef_name_written)(esi); } /* MAG-AT-LOAD */
+recomp_0029.c:13015  in sub_000F8C80
     { extern int game_keep_corpses(int); /* CORPSE-EXPERIMENT */
-recomp_0029.c:12582  in sub_000F8C80
+recomp_0029.c:13016  in sub_000F8C80
     extern void game_lod_dead(uint32_t); game_lod_dead(ecx); /* LOD-TEST: this soldier is dead */
-recomp_0029.c:14514  in sub_000F9690
+recomp_0029.c:15029  in sub_000F9690
     { extern int game_dead_dt_gate(uint32_t, float *); float _dt = MEMF(esp + 4); /* CORPSE-FLING */
-recomp_0029.c:16912  in sub_000FA290
-    { extern void game_ctor_trace(uint32_t self, uint32_t sp); game_ctor_trace(ecx, esp); } /* SPAWN-EXPERIMENT */
-recomp_0029.c:17918  in sub_000FA8C0
-    { extern void game_shot_hit(uint32_t obj, uint32_t victim); game_shot_hit(MEM32(esp + 4), L_ecx); } /* SHOT-PROBE */
-recomp_0029.c:20455  in sub_000FB7C0
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x000FB7C0u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0029.c:20457  in sub_000FB7C0
-    { extern void game_hit_dbg(int, uint32_t); game_hit_dbg(20, 0); } /* HIT-DBG */
-recomp_0029.c:20543  in sub_000FB7C0
-    { extern void game_shot_result(uint32_t r); game_shot_result(eax & 0xFFu); } /* SHOT-PROBE */
-recomp_0029.c:20550  in sub_000FB7C0
-    { extern void game_hit_confirm(uint32_t,uint32_t); game_hit_confirm(ebx, esi); } /* HIT-MARK */
-recomp_0029.c:20551  in sub_000FB7C0
-    { extern void game_stain_prep(uint32_t); game_stain_prep(edi); } /* BLOOD-STAIN: the bullet segment */
-recomp_0029.c:21085  in sub_000FB7C0
-    { extern void game_hit_dbg(int, uint32_t); { float _d = MEMF(esp + 0xE4); uint32_t _b; memcpy(&_b, &_d, 4); game_hit_dbg(25, _b); } } /* HIT-DBG */
-recomp_0029.c:21101  in sub_000FB7C0
-    { extern void game_hit_dbg(int, uint32_t); { float _d = (float)fp_top(); uint32_t _b; memcpy(&_b, &_d, 4); game_hit_dbg(26, _b); } } /* HIT-DBG */
-recomp_0029.c:21109  in sub_000FB7C0
-    { extern void game_hit_dbg(int, uint32_t); game_hit_dbg(27, 0); } /* HIT-DBG */
-recomp_0029.c:21110  in sub_000FB7C0
-    { extern void game_screen_blood(float, float, float); game_screen_blood(MEMF(esp + 0x120), MEMF(esp + 0x124), MEMF(esp + 0x128)); } /* SCREEN-FX */
-recomp_0029.c:21111  in sub_000FB7C0
-    { extern void game_stain_hit(uint32_t, float, float, float); game_stain_hit(ebx, MEMF(esp + 0x120), MEMF(esp + 0x124), MEMF(esp + 0x128)); } /* BLOOD-STAIN */
-recomp_0029.c:21159  in sub_000FB7C0
-    if (CMP_EQ(_fa, _fb) && !game_blood_every()) goto loc_000FBCC0; /* BLOOD-EVERY: the game rolls 40% blood, 60% dust */ /* je: equal / zero */
-recomp_0029.c:21391  in sub_000FB7C0
-    { extern void game_hit_dbg(int, uint32_t); game_hit_dbg(22, 0); } /* HIT-DBG */
-recomp_0029.c:21415  in sub_000FB7C0
-    { extern void game_hit_dbg(int, uint32_t); game_hit_dbg(21, 0); } /* HIT-DBG */
-recomp_0029.c:21425  in sub_000FB7C0
-    { extern void game_hit_dbg(int, uint32_t); game_hit_dbg(23, 0); } /* HIT-DBG */
-recomp_0029.c:21456  in sub_000FB7C0
-    { extern void game_hit_dbg(int, uint32_t); game_hit_dbg(24, 0); } /* HIT-DBG */
-recomp_0029.c:22487  in sub_000FC370
-    { extern void game_corpse_trace(uint32_t); game_corpse_trace(0xFC370); } /* CORPSE-EXPERIMENT */
-recomp_0029.c:22488  in sub_000FC370
-    { extern void game_lod_undead(uint32_t); game_lod_undead(ecx); } /* LOD-TEST */
-recomp_0029.c:22534  in sub_000FC380
-    { extern void game_prop_trace(int id, uint32_t self, uint32_t sp); game_prop_trace(3, ecx, esp); } /* PROP-TRACE */
-recomp_0029.c:25918  in sub_000FD160
-    { extern void game_prop_trace(int id, uint32_t self, uint32_t sp); game_prop_trace(2, ecx, esp); } /* PROP-TRACE */
-recomp_0030.c:1909  in sub_000FE120
-    { extern void game_prop_trace(int id, uint32_t self, uint32_t sp); game_prop_trace(1, ecx, esp); } /* PROP-TRACE */
-recomp_0030.c:5274  in sub_000FEFA0
+recomp_0029.c:17504  in sub_000FA290
+    { extern void game_ctor_trace(uint32_t self, uint32_t sp); (g_esp = L_esp, game_ctor_trace)(ecx, esp); } /* SPAWN-EXPERIMENT */
+recomp_0029.c:18541  in sub_000FA8C0
+    { extern void game_shot_hit(uint32_t obj, uint32_t victim); (g_esp = L_esp, game_shot_hit)(MEM32(esp + 4), L_ecx); } /* SHOT-PROBE */
+recomp_0029.c:21148  in sub_000FB7C0
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_ai_probe)(0x000FB7C0u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0029.c:21150  in sub_000FB7C0
+    { extern void game_hit_dbg(int, uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_hit_dbg)(20, 0); } /* HIT-DBG */
+recomp_0029.c:21151  in sub_000FB7C0
+    { extern void game_ff_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_ff_probe)(MEM32(esp + 4), ecx, MEM32(esp)); } /* FF-PROBE: OnHit entry (bullet, victim) */
+recomp_0029.c:21152  in sub_000FB7C0
+    { extern void game_fm_onhit(uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_fm_onhit)(ecx); } /* FREEZE-MON */
+recomp_0029.c:21237  in sub_000FB7C0
+    { extern void game_fm_ray(uint32_t, uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_fm_ray)(ebx, eax & 0xFFu); } /* FREEZE-MON: OnHit's ray test result for this soldier */
+recomp_0029.c:21239  in sub_000FB7C0
+    { extern void game_shot_result(uint32_t r); (g_esp = L_esp, g_fp_top = L_fpt, game_shot_result)(eax & 0xFFu); } /* SHOT-PROBE */
+recomp_0029.c:21246  in sub_000FB7C0
+    { extern void game_corpse_hit_note(uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_corpse_hit_note)(ebx); } /* CORPSE-PAIN: a hit on a dead body silences the game's pain clips for 400 ms (apu_vp.c) */
+recomp_0029.c:21247  in sub_000FB7C0
+    { extern void game_hit_confirm(uint32_t,uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_hit_confirm)(ebx, esi); } /* HIT-MARK */
+recomp_0029.c:21248  in sub_000FB7C0
+    { extern void game_stain_prep(uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_stain_prep)(edi); } /* BLOOD-STAIN: the bullet segment */
+recomp_0029.c:21783  in sub_000FB7C0
+    { extern void game_hit_dbg(int, uint32_t); { float _d = MEMF(esp + 0xE4); uint32_t _b; memcpy(&_b, &_d, 4); (g_esp = L_esp, g_fp_top = L_fpt, game_hit_dbg)(25, _b); } } /* HIT-DBG */
+recomp_0029.c:21799  in sub_000FB7C0
+    { extern void game_hit_dbg(int, uint32_t); { float _d = (float)fp_top(); uint32_t _b; memcpy(&_b, &_d, 4); (g_esp = L_esp, g_fp_top = L_fpt, game_hit_dbg)(26, _b); } } /* HIT-DBG */
+recomp_0029.c:21807  in sub_000FB7C0
+    { extern void game_hit_dbg(int, uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_hit_dbg)(27, 0); } /* HIT-DBG */
+recomp_0029.c:21808  in sub_000FB7C0
+    { extern void game_screen_blood(float, float, float); (g_esp = L_esp, g_fp_top = L_fpt, game_screen_blood)(MEMF(esp + 0x120), MEMF(esp + 0x124), MEMF(esp + 0x128)); } /* SCREEN-FX */
+recomp_0029.c:21809  in sub_000FB7C0
+    { extern void game_stain_hit(uint32_t, float, float, float); (g_esp = L_esp, g_fp_top = L_fpt, game_stain_hit)(ebx, MEMF(esp + 0x120), MEMF(esp + 0x124), MEMF(esp + 0x128)); } /* BLOOD-STAIN */
+recomp_0029.c:21857  in sub_000FB7C0
+    if (CMP_EQ(_fa, _fb) && !(g_esp = L_esp, g_fp_top = L_fpt, game_blood_every)()) goto loc_000FBCC0; /* BLOOD-EVERY: the game rolls 40% blood, 60% dust */ /* je: equal / zero */
+recomp_0029.c:22089  in sub_000FB7C0
+    { extern void game_hit_dbg(int, uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_hit_dbg)(22, 0); } /* HIT-DBG */
+recomp_0029.c:22113  in sub_000FB7C0
+    { extern void game_hit_dbg(int, uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_hit_dbg)(21, 0); } /* HIT-DBG */
+recomp_0029.c:22123  in sub_000FB7C0
+    { extern void game_hit_dbg(int, uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_hit_dbg)(23, 0); } /* HIT-DBG */
+recomp_0029.c:22154  in sub_000FB7C0
+    { extern void game_hit_dbg(int, uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_hit_dbg)(24, 0); } /* HIT-DBG */
+recomp_0029.c:23246  in sub_000FC370
+    { extern void game_corpse_trace(uint32_t); (g_esp = L_esp, game_corpse_trace)(0xFC370); } /* CORPSE-EXPERIMENT */
+recomp_0029.c:23247  in sub_000FC370
+    { extern void game_lod_undead(uint32_t); (g_esp = L_esp, game_lod_undead)(ecx); } /* LOD-TEST */
+recomp_0029.c:23299  in sub_000FC380
+    { extern void game_prop_trace(int id, uint32_t self, uint32_t sp); (g_esp = L_esp, game_prop_trace)(3, ecx, esp); } /* PROP-TRACE */
+recomp_0029.c:26882  in sub_000FD160
+    { extern void game_prop_trace(int id, uint32_t self, uint32_t sp); (g_esp = L_esp, game_prop_trace)(2, ecx, esp); } /* PROP-TRACE */
+recomp_0030.c:2003  in sub_000FE120
+    { extern void game_prop_trace(int id, uint32_t self, uint32_t sp); (g_esp = L_esp, game_prop_trace)(1, ecx, esp); } /* PROP-TRACE */
+recomp_0030.c:5544  in sub_000FEFA0
     { extern void game_hkvel_log(uint32_t, uint32_t, uint32_t, uint32_t); /* CORPSE-FLING */
-recomp_0032.c:4746  in sub_00113D70
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x00113D70u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0032.c:4812  in sub_00113DB0
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x00113DB0u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0032.c:11400  in sub_00115B90
+recomp_0032.c:4944  in sub_00113D70
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, game_ai_probe)(0x00113D70u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0032.c:5015  in sub_00113DB0
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, game_ai_probe)(0x00113DB0u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0032.c:12037  in sub_00115B90
+    if ((g_esp = L_esp, g_fp_top = L_fpt, game_aim_pull_blocked)(esi)) {     /* AIM-ASSIST off: the player's view is not eased toward the target; the transform is still rebuilt from the current yaw */
+recomp_0032.c:12040  in sub_00115B90
+    } } /* AIM-ASSIST */
+recomp_0032.c:12049  in sub_00115B90
     } } /* AI-SMOOTH */
-recomp_0032.c:11456  in sub_00115B90
-    { extern void game_smooth_cache(uint32_t, float); game_smooth_cache(esi, xmm2.f[0]); } /* AI-SMOOTH */
-recomp_0033.c:11786  in sub_00124270
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x00124270u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0033.c:11860  in sub_001242C0
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x001242C0u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0033.c:21604  in sub_001265F0
-    { extern void game_ai_tuning_loaded(void); game_ai_tuning_loaded(); } /* AI-TUNING */
-recomp_0033.c:22225  in sub_00127AF0
+recomp_0032.c:12056  in sub_00115B90
+    { extern float game_aim_pull_boost(uint32_t);   /* AIM-ASSIST Strong: faster easing toward the target (rates stay below 1) */
+recomp_0032.c:12061  in sub_00115B90
+    } } /* AIM-ASSIST */
+recomp_0032.c:12111  in sub_00115B90
+    { extern void game_smooth_cache(uint32_t, float); (g_esp = L_esp, g_fp_top = L_fpt, game_smooth_cache)(esi, xmm2.f[0]); } /* AI-SMOOTH */
+recomp_0033.c:3317  in sub_00121530
+    { extern void game_scope_probe(uint32_t soldier, uint32_t sp); (g_esp = L_esp, game_scope_probe)(ecx, esp); } /* SCOPE-WALK probe */
+recomp_0033.c:3372  in sub_00121530
+    { extern int game_scope_walk_ok(uint32_t soldier); /* SCOPE-WALK: game_patches.c; walking allowed while a scope is up */
+recomp_0033.c:12338  in sub_00124270
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_ai_probe)(0x00124270u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0033.c:12417  in sub_001242C0
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, game_ai_probe)(0x001242C0u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0033.c:22564  in sub_001265F0
+    { extern void game_ai_tuning_loaded(void); (g_esp = L_esp, g_fp_top = L_fpt, game_ai_tuning_loaded)(); } /* AI-TUNING */
+recomp_0033.c:23223  in sub_00127AF0
     { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x00127AF0u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0033.c:22466  in sub_00127BA0
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x00127BA0u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0033.c:22931  in sub_00127F20
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x00127F20u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0033.c:24563  in sub_001287D0
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x001287D0u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0034.c:476  in sub_00128F50
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x00128F50u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0034.c:668  in sub_00129000
-    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); game_ai_probe(0x00129000u, MEM32(esp), ecx); } /* AI-TUNING */
-recomp_0034.c:21638  in sub_0012F1C0
-    { extern void game_sched_trace(uint32_t sp); game_sched_trace(esp); } /* GEAR-EXPERIMENT */
-recomp_0035.c:8435  in sub_001329A0
-    { extern void game_fx_placed(uint32_t); game_fx_placed(ecx); } /* SCREEN-FX dirt */
-recomp_0035.c:9528  in sub_00132EE0
+recomp_0033.c:23482  in sub_00127BA0
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, game_ai_probe)(0x00127BA0u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0033.c:23952  in sub_00127F20
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, game_ai_probe)(0x00127F20u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0033.c:25640  in sub_001287D0
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_ai_probe)(0x001287D0u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0034.c:509  in sub_00128F50
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, game_ai_probe)(0x00128F50u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0034.c:711  in sub_00129000
+    { extern void game_ai_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, game_ai_probe)(0x00129000u, MEM32(esp), ecx); } /* AI-TUNING */
+recomp_0034.c:22650  in sub_0012F1C0
+    { extern void game_sched_trace(uint32_t sp); (g_esp = L_esp, game_sched_trace)(esp); } /* GEAR-EXPERIMENT */
+recomp_0035.c:8812  in sub_001329A0
+    { extern void game_fx_placed(uint32_t); (g_esp = L_esp, game_fx_placed)(ecx); } /* SCREEN-FX dirt */
+recomp_0035.c:9932  in sub_00132EE0
     { extern int game_hk_step_gate(float *); float _hd = MEMF(esp + 0x18); /* HK-STEP: Havok at a 60 Hz step */
 recomp_0038.c:75  in None
     extern int game_impact_cap(void); /* IMPACT-CAP */
 recomp_0038.c:76  in None
     extern void game_impact_dbg(int stage, uint32_t a, uint32_t b, uint32_t c); /* IMPACT-DBG */
-recomp_0038.c:6597  in sub_001497B0
-    if (CMP_NE(_fa, _fb)) { game_impact_dbg(2, MEM32(ebp + 4), 0, 0); goto loc_00149991; } /* IMPACT-DBG */
-recomp_0038.c:6601  in sub_001497B0
-    game_impact_dbg(1, MEM32(ebp + 4), esi, MEM32(ebp + 0xC)); /* IMPACT-DBG */
-recomp_0038.c:6624  in sub_001497B0
-    if ((_fca > _fcb)) { game_impact_dbg(3, MEM32(ebp + 4), MEM32(esp + 0x30), MEM32(esp + 0x34)); goto loc_00149991; } /* IMPACT-DBG */
-recomp_0038.c:6652  in sub_001497B0
-    _fa = (uint32_t)(ecx) & 0xFFFFFFFFu; _fb = (uint32_t)(game_impact_cap()) & 0xFFFFFFFFu /* IMPACT-CAP was 3 */;
-recomp_0038.c:6655  in sub_001497B0
-    if (CMP_G(_fas, _fbs)) { game_impact_dbg(4, MEM32(ebp + 4), MEM32(eax), edx); goto loc_00149991; } /* IMPACT-DBG */
-recomp_0038.c:6658  in sub_001497B0
-    game_impact_dbg(5, MEM32(ebp + 4), MEM32(esi), MEM16(esi + 6)); /* IMPACT-DBG */
-recomp_0043.c:21430  in sub_001764B0
-    { extern int game_unlock_get(void); if (game_unlock_get()) edx = 1; } /* UNLOCK-ALL: report every mission as completed to the mission-select UI */
-recomp_0043.c:29599  in sub_00179100
-    { extern int game_movie_skip_pressed(void); if (game_movie_skip_pressed()) goto loc_00179187; } /* MOVIE-SKIP: a button ends the logo movie through the game's own skip exit (settings: Cutscenes) */
-recomp_0044.c:19622  in sub_00182050
-    { extern void game_spawn_log(uint32_t sp); game_spawn_log(esp); } /* GRENADE-PROBE */
-recomp_0044.c:23633  in sub_00183610
-    { extern void game_proj_tick(uint32_t self, uint32_t dtbits); game_proj_tick(L_ecx, MEM32(esp + 4)); } /* PROJ-PROBE */
-recomp_0044.c:24801  in sub_00183C90
+recomp_0038.c:6933  in sub_001497B0
+    if (CMP_NE(_fa, _fb)) { (g_esp = L_esp, g_fp_top = L_fpt, game_impact_dbg)(2, MEM32(ebp + 4), 0, 0); goto loc_00149991; } /* IMPACT-DBG */
+recomp_0038.c:6937  in sub_001497B0
+    (g_esp = L_esp, g_fp_top = L_fpt, game_impact_dbg)(1, MEM32(ebp + 4), esi, MEM32(ebp + 0xC)); /* IMPACT-DBG */
+recomp_0038.c:6960  in sub_001497B0
+    if ((_fca > _fcb)) { (g_esp = L_esp, g_fp_top = L_fpt, game_impact_dbg)(3, MEM32(ebp + 4), MEM32(esp + 0x30), MEM32(esp + 0x34)); goto loc_00149991; } /* IMPACT-DBG */
+recomp_0038.c:6988  in sub_001497B0
+    _fa = (uint32_t)(ecx) & 0xFFFFFFFFu; _fb = (uint32_t)((g_esp = L_esp, g_fp_top = L_fpt, game_impact_cap)()) & 0xFFFFFFFFu /* IMPACT-CAP was 3 */;
+recomp_0038.c:6991  in sub_001497B0
+    if (CMP_G(_fas, _fbs)) { (g_esp = L_esp, g_fp_top = L_fpt, game_impact_dbg)(4, MEM32(ebp + 4), MEM32(eax), edx); goto loc_00149991; } /* IMPACT-DBG */
+recomp_0038.c:6994  in sub_001497B0
+    (g_esp = L_esp, g_fp_top = L_fpt, game_impact_dbg)(5, MEM32(ebp + 4), MEM32(esi), MEM16(esi + 6)); /* IMPACT-DBG */
+recomp_0039.c:16191  in sub_00152120
+    { extern uint32_t game_arena_bytes(void); PUSH32(esp, (g_esp = L_esp, game_arena_bytes)()); } /* ARENA-SIZE: main game heap size (game_patches.c) */
+recomp_0039.c:16266  in sub_00152160
+    { extern uint32_t game_arena_bytes(void); PUSH32(esp, (g_esp = L_esp, game_arena_bytes)()); } /* ARENA-SIZE: main game heap size (game_patches.c) */
+recomp_0039.c:28498  in sub_00155010
+    { extern void game_alloc_fail(uint32_t, uint32_t, int); (g_esp = L_esp, game_alloc_fail)(ebx, esp, 1); } /* FREEZE-MON: the arena had no room, falls back to the OS heap */
+recomp_0039.c:28543  in sub_00155010
+    { extern void game_alloc_fail(uint32_t, uint32_t, int); (g_esp = L_esp, game_alloc_fail)(ebx, esp, 2); } /* FREEZE-MON: the OS heap failed too, NULL returned */
+recomp_0043.c:22349  in sub_001764B0
+    { extern int game_unlock_get(void); if ((g_esp = L_esp, game_unlock_get)()) edx = 1; } /* UNLOCK-ALL: report every mission as completed to the mission-select UI */
+recomp_0043.c:30739  in sub_00179100
+    { extern int game_movie_skip_pressed(void); if ((g_esp = L_esp, game_movie_skip_pressed)()) goto loc_00179187; } /* MOVIE-SKIP: a button ends the logo movie through the game's own skip exit (settings: Cutscenes) */
+recomp_0044.c:20212  in sub_00182050
+    { extern void game_spawn_log(uint32_t sp); (g_esp = L_esp, game_spawn_log)(esp); } /* GRENADE-PROBE */
+recomp_0044.c:24278  in sub_001835B0
+    { extern void game_ff_rec_note(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, game_ff_rec_note)(L_ecx, MEM32(esp + 4), MEM32(esp)); } /* FRIENDLY-FIRE: keep a real contact record */
+recomp_0044.c:24385  in sub_00183610
+    { extern void game_ff_tick(uint32_t); (g_esp = L_esp, game_ff_tick)(L_ecx); } /* FRIENDLY-FIRE: bullet tick */
+recomp_0044.c:24386  in sub_00183610
+    { extern void game_deadeye_proj_tick(uint32_t self, uint32_t esp_); (g_esp = L_esp, game_deadeye_proj_tick)(L_ecx, esp); } /* DEAD-EYE real-time bullets: rewrites the step at esp + 4 */
+recomp_0044.c:24388  in sub_00183610
+    { extern void game_proj_tick(uint32_t self, uint32_t dtbits); (g_esp = L_esp, game_proj_tick)(L_ecx, MEM32(esp + 4)); } /* PROJ-PROBE */
+recomp_0044.c:25621  in sub_00183C90
+    { extern void game_deadeye_proj_new(uint32_t self, uint32_t owner); (g_esp = L_esp, g_fp_top = L_fpt, game_deadeye_proj_new)(L_ecx, MEM32(esp + 0x24)); } /* DEAD-EYE real-time bullets */
+recomp_0044.c:25625  in sub_00183C90
     } /* PROJ-PROBE, AI-AIM (diagnostics only with RECOMP_DIAG) */
-recomp_0045.c:4250  in sub_00189420
-    { extern void game_post_spawn_log(uint32_t fire, uint32_t proj); game_post_spawn_log(esi, eax); } /* EGREN-LOG: what the fire object does to a fresh grenade */
-recomp_0048.c:19194  in sub_001AD4D0
+recomp_0044.c:31758  in sub_00186830
+    { extern void game_ff_probe(uint32_t,uint32_t,uint32_t); (g_esp = L_esp, g_fp_top = L_fpt, game_ff_probe)(edi, MEM32(esp + 0x14), MEM32(esp + 0x13) & 0xFFu); } /* FF-PROBE: bullet, other body */
+recomp_0045.c:4387  in sub_00189420
+    { extern void game_post_spawn_log(uint32_t fire, uint32_t proj); (g_esp = L_esp, g_fp_top = L_fpt, game_post_spawn_log)(esi, eax); } /* EGREN-LOG: what the fire object does to a fresh grenade */
+recomp_0045.c:13466  in sub_0018D280
+    { extern void game_items_peak(uint32_t); (g_esp = L_esp, game_items_peak)(MEM32(ecx + 0x12C)); } /* DRAW-ITEMS: how full the list got */
+recomp_0045.c:15861  in sub_0018DE40
+    _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fb = (uint32_t)(0x500) & 0xFFFFFFFFu; /* DRAW-ITEMS: was 0x200 */
+recomp_0045.c:15959  in sub_0018DEA0
+    _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fb = (uint32_t)(0x500) & 0xFFFFFFFFu; /* DRAW-ITEMS: was 0x200 */
+recomp_0048.c:19816  in sub_001AD4D0
     PUSH32(esp, 1024); /* EMITTER-CAP: was 0x96 (150), temp snapshot list of all emitters */
-recomp_0049.c:1472  in sub_001B0AD0
+recomp_0049.c:1535  in sub_001B0AD0
     PUSH32(esp, 1000); /* EMITTER-CAP: was 0x96 (150), see emitter_reap in game_patches.c */
-recomp_0049.c:1482  in sub_001B0AD0
+recomp_0049.c:1545  in sub_001B0AD0
     PUSH32(esp, 1024); /* EMITTER-CAP: was 0xA0 (160) */
-recomp_0049.c:1636  in sub_001B0B00
+recomp_0049.c:1704  in sub_001B0B00
     _fa = (uint32_t)(MEM32(esi)) & 0xFFFFFFFFu; _fb = (uint32_t)(1000) & 0xFFFFFFFFu; /* EMITTER-CAP: was 0x96 */
-recomp_0056.c:30623  in sub_001F5070
-    { extern int g_free_trace_on; extern void game_free_trace(uint32_t blk, uint32_t sp); if (g_free_trace_on) game_free_trace(edx, esp); } /* HOLDERS-EXPERIMENT */
-recomp_0079.c:7235  in sub_002CF850
-    { extern uint32_t game_playback_pool_bytes(void); PUSH32(esp, game_playback_pool_bytes()); } /* CORPSE-EXPERIMENT */
-recomp_0079.c:7273  in sub_002CF870
-    { extern uint32_t game_ragdoll_pool_bytes(void); PUSH32(esp, game_ragdoll_pool_bytes()); } /* CORPSE-EXPERIMENT */
+recomp_0056.c:31559  in sub_001F5070
+    { extern int g_free_trace_on; extern void game_free_trace(uint32_t blk, uint32_t sp); if (g_free_trace_on) (g_esp = L_esp, game_free_trace)(edx, esp); } /* HOLDERS-EXPERIMENT */
+recomp_0079.c:7658  in sub_002CF850
+    { extern uint32_t game_playback_pool_bytes(void); PUSH32(esp, (g_esp = L_esp, game_playback_pool_bytes)()); } /* CORPSE-EXPERIMENT */
+recomp_0079.c:7701  in sub_002CF870
+    { extern uint32_t game_ragdoll_pool_bytes(void); PUSH32(esp, (g_esp = L_esp, game_ragdoll_pool_bytes)()); } /* CORPSE-EXPERIMENT */
+recomp_0085.c:8  in None
+    /* APU-DIRECT: DirectSound's register accesses call the APU model directly instead of faulting into it (apu_mmio_hook.c). */
+recomp_0086.c:8  in None
+    /* APU-DIRECT: DirectSound's register accesses call the APU model directly instead of faulting into it (apu_mmio_hook.c). */
