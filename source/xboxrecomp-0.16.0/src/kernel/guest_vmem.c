@@ -39,6 +39,8 @@ static SRWLOCK s_lock = SRWLOCK_INIT;
 
 static uint32_t page_index(uint32_t va) { return (va - s_lo) / VMEM_PAGE; }
 
+static int extvma_commit(uint32_t start, uint32_t end);
+
 int guest_vmem_active(void) { return s_pages != NULL; }
 
 /* Some titles map their own modules into the extended user range instead of

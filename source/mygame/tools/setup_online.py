@@ -28,5 +28,9 @@ def setup():
 if __name__=='__main__':
     try: setup()
     except Exception:
-        Path('online_setup_error.txt').write_text(traceback.format_exc(),encoding='utf-8')
+        try:
+            Path('online_setup_error.txt').write_text(traceback.format_exc(),encoding='utf-8')
+        except OSError:
+            # Protected or read-only installation. Let the launcher explain.
+            sys.exit(2)
         sys.exit(1)

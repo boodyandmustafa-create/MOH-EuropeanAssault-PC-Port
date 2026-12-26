@@ -10563,9 +10563,9 @@ static int cut_buttons_down(void)
         return 1;
     if (!tried) {
         tried = 1;
-        xi = LoadLibraryA("xinput1_4.dll");
-        if (!xi) xi = LoadLibraryA("xinput1_3.dll");
-        if (!xi) xi = LoadLibraryA("xinput9_1_0.dll");
+        xi = LoadLibraryExA("xinput1_4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!xi) xi = LoadLibraryExA("xinput1_3.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!xi) xi = LoadLibraryExA("xinput9_1_0.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (xi)
             get = (DWORD (WINAPI *)(DWORD, CutXiState *))GetProcAddress(xi, "XInputGetState");
     }

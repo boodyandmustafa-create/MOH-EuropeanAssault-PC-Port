@@ -406,9 +406,7 @@ static void begin(int host) { begin_transport(host,1); }
 static void launch_server(void)
 {
     char event[64],cmd[160];
-    STARTUPINFOA si={0};
     PROCESS_INFORMATION pi={0};
-    si.cb=sizeof si;
     snprintf(event,sizeof event,"Local\\MOHEAReady%s%lu_%lu",lan_menu ? "LAN" : "Host",GetCurrentProcessId(),GetTickCount());
     snprintf(cmd,sizeof cmd,"lan_server.exe lan_server.ini %s",event);
     {
@@ -424,8 +422,20 @@ static void launch_server(void)
         reset("Cannot prepare local server");
         return;
     }
-    BOOL launched=CreateProcessA(".\\lan_server.exe",cmd,NULL,NULL,FALSE,
-                                 CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
+    /* A shortcut can set any working directory. Execute only our sibling server. */
+    wchar_t server[MAX_PATH];
+    DWORD len=GetModuleFileNameW(NULL,server,MAX_PATH);
+    wchar_t *leaf=len && len<MAX_PATH ? wcsrchr(server,L'\\') : NULL;
+    if (!leaf || wcscpy_s(leaf+1,MAX_PATH-(leaf+1-server),L"lan_server.exe")) {
+        SetEnvironmentVariableA(event,NULL);
+        reset("Cannot locate local server");
+        return;
+    }
+    STARTUPINFOW server_si={sizeof server_si};
+    wchar_t server_cmd[512];
+    swprintf_s(server_cmd,512,L"%hs",cmd);
+    BOOL launched=CreateProcessW(server,server_cmd,NULL,NULL,FALSE,
+                                 CREATE_NO_WINDOW,NULL,NULL,&server_si,&pi);
     SetEnvironmentVariableA(event,NULL);
     if (!launched) {
         reset("Cannot launch lan_server.exe");

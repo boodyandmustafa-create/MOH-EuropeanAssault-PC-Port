@@ -9740,7 +9740,7 @@ static DWORD WINAPI shot_thread(LPVOID p)
     typedef int (WINAPI *save_fn)(void *, const WCHAR *, const CLSID *, const void *);
     typedef int (WINAPI *disp_fn)(void *);
     static const CLSID png = { 0x557CF406, 0x1A04, 0x11D3, { 0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E } };
-    HMODULE gp = LoadLibraryA("gdiplus.dll");
+    HMODULE gp = LoadLibraryExA("gdiplus.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     int ok = 0;
     if (gp) {
         startup_fn startup = (startup_fn)GetProcAddress(gp, "GdiplusStartup");

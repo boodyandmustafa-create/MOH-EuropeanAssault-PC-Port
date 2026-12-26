@@ -3698,7 +3698,7 @@ static void rs_pad_tick(void)
     WORD b;
 
     if (!tried) {
-        HMODULE m = LoadLibraryA("xinput1_4.dll");
+        HMODULE m = LoadLibraryExA("xinput1_4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         tried = 1;
         if (m)
             get = (RsXGet)GetProcAddress(m, "XInputGetState");
@@ -4739,7 +4739,7 @@ static int rs_game_in_front(void)
  * Y on a pause screen (it is free there). */
 static DWORD WINAPI rs_hotkey_thread(LPVOID unused)
 {
-    HMODULE xm = LoadLibraryA("xinput1_4.dll");
+    HMODULE xm = LoadLibraryExA("xinput1_4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     RsXGet get = xm ? (RsXGet)GetProcAddress(xm, "XInputGetState") : NULL;
     int prev_y = 0, prev_f1 = 0, prev_f9 = 0;
     (void)unused;

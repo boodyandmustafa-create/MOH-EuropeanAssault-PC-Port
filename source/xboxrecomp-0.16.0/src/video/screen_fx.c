@@ -321,7 +321,7 @@ static uint32_t *fx_load_picture(const char *path, int *out_w, int *out_h)
     typedef int (WINAPI *unlock_fn)(void *, fx_bitmapdata *);
     typedef int (WINAPI *dispose_fn)(void *);
     static ULONG_PTR token;
-    HMODULE gp = LoadLibraryA("gdiplus.dll");
+    HMODULE gp = LoadLibraryExA("gdiplus.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     startup_fn startup;
     fromfile_fn fromfile;
     dim_fn get_w, get_h;
