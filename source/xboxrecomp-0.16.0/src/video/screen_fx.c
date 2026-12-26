@@ -53,7 +53,7 @@ static FxPic s_pics[FX_KINDS][FX_PICS];
 static int s_npics[FX_KINDS];
 static FxSplat s_sp[FX_MAX];
 static FxReq s_q[FX_QUEUE];
-static int s_qn;
+static int s_qn, s_respawn;
 static CRITICAL_SECTION s_cs;
 static HANDLE s_ev, s_thread;
 static volatile HWND s_game;
@@ -321,7 +321,7 @@ static uint32_t *fx_load_picture(const char *path, int *out_w, int *out_h)
     typedef int (WINAPI *unlock_fn)(void *, fx_bitmapdata *);
     typedef int (WINAPI *dispose_fn)(void *);
     static ULONG_PTR token;
-    HMODULE gp = LoadLibraryA("gdiplus.dll");
+    HMODULE gp = LoadLibraryExA("gdiplus.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     startup_fn startup;
     fromfile_fn fromfile;
     dim_fn get_w, get_h;
@@ -1365,10 +1365,19 @@ static DWORD WINAPI fx_thread(LPVOID unused)
         EnterCriticalSection(&s_cs);
         {
             FxReq q[FX_QUEUE];
-            int n = s_qn;
+            int n = s_qn, reset = s_respawn;
+            s_respawn = 0;
             memcpy(q, s_q, sizeof q);
             s_qn = 0;
             LeaveCriticalSection(&s_cs);
+            if (reset) {
+                for (i = 0; i < FX_MAX; i++) {
+                    if (!s_sp[i].on || s_sp[i].kind == FX_RAIN) continue;
+                    free(s_sp[i].pm);
+                    s_sp[i].pm = NULL;
+                    s_sp[i].on = 0;
+                }
+            }
             for (i = 0; i < n; i++)
                 fx_spawn(q[i].kind, q[i].strength, W, H);
         }
@@ -2019,6 +2028,18 @@ void recomp_screenfx_clear(void)
 uint32_t *recomp_screenfx_load_picture(const char *path, int *w, int *h)
 {
     return fx_load_picture(path, w, h);
+}
+
+/* Let the compositor release the previous life's decals on its own thread. */
+void recomp_screenfx_respawn(void)
+{
+    fx_start();
+    if (!s_game) return;
+    EnterCriticalSection(&s_cs);
+    s_qn = 0;
+    s_respawn = 1;
+    LeaveCriticalSection(&s_cs);
+    SetEvent(s_ev);
 }
 
 /* strength 0..1. Ignored while that effect is off, and at most one new splatter per 140 ms per kind. */

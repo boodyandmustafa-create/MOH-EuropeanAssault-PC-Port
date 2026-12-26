@@ -353,6 +353,7 @@ void   game_fire_set(int idx);
 const char *game_fire_name(int idx);
 const char *game_lod_name(int idx);
 extern volatile int g_gpu_fxaa;
+volatile LONG g_auto_aim=1;
 extern volatile int g_light_fx[5];
 extern volatile int g_gpu_gamma, g_gpu_contrast, g_gpu_brightness, g_gpu_saturation;
 int  mkb_get_icon_mode(void);
@@ -365,12 +366,12 @@ void mkb_set_icon_style(int style);
 #define RS_MAXLIST 12
 static int  s_fps_list[RS_MAXLIST] = { 30, 60, 90, 120, 144, 240 };
 static int  s_fps_n = 6;
-static char s_res_list[RS_MAXLIST][16] = { "Default", "1280x720", "1920x1080", "2560x1440", "3840x2160" };
-static int  s_res_n = 5;
+static char s_res_list[RS_MAXLIST][16] = { "Default", "1280x720", "1280x800", "1920x1080", "2560x1440", "3840x2160" };
+static int  s_res_n = 6;
 static int  s_fps = 60, s_res = 0, s_full = 0;            /* chosen */
 static int  s_split = 0, s_split_run = 0;                  /* split-screen pads: chosen / as this run started */static int  s_fps_run, s_res_run, s_full_run;             /* as this run started */
 /* Aspect ratio: 0 = 4:3 (widescreen off), 1 = 16:9 (the game's own widescreen), 2 = 21:9, 3 = auto (the window's shape) */
-static const char *const k_asp_names[] = { "4:3", "16:9", "21:9", "Auto" };
+static const char *const k_asp_names[] = { "4:3", "16:9", "21:9", "Auto", "16:10" };
 static int rs_coop_fov[2]; /* 0 follows the game's lens */
 static int s_campaign_coop, s_campaign_coop_run;
 static struct { const char *key, *value; char *prior; } coop_launch[] = {
@@ -651,6 +652,7 @@ static void rs_save_known(FILE *f)
     fprintf(f, "fog=%.1f\n", nv2a_fog_mult_get());
     fprintf(f, "aniso=%d\n", g_gpu_aniso);
     fprintf(f, "fxaa=%d\n", g_gpu_fxaa);
+    fprintf(f, "auto_aim=%ld\n", g_auto_aim);
     fprintf(f, "lens_flare=%d\n", g_light_fx[0]);
     fprintf(f, "starburst=%d\n", g_light_fx[2]);
     fprintf(f, "lens_dirt=%d\n", g_light_fx[3]);
@@ -1115,6 +1117,8 @@ void rs_startup(void)
         } else if (!strncmp(line, "aniso=", 6)) {
             int a = atoi(line + 6);
             g_gpu_aniso = a == 2 || a == 4 || a == 8 || a == 16 ? a : 1;
+        } else if (!strncmp(line, "auto_aim=", 9)) {
+            g_auto_aim = atoi(line + 9) != 0;
         } else if (!strncmp(line, "fxaa=", 5)) {
             g_gpu_fxaa = atoi(line + 5) != 0;
         } else if (!strncmp(line, "lens_flare=", 11)) {
@@ -1211,6 +1215,10 @@ void rs_startup(void)
             { "RECOMP_FULLSCREEN", "1" }, { "RECOMP_GPU_RES", "1920x1080" },
         };
         size_t di;
+        extern int g_proton_pacing;
+        /* Leave CPU placement to the host scheduler unless explicitly configured. */
+        if (g_proton_pacing && !getenv("RECOMP_PIN_GAME"))
+            rs_putenv("RECOMP_PIN_GAME", "0");
         for (di = 0; di < sizeof k_def / sizeof k_def[0]; di++)
             if (!getenv(k_def[di][0]))
                 rs_putenv(k_def[di][0], k_def[di][1]);
@@ -1321,7 +1329,7 @@ void rs_startup(void)
                 else
                     a = (float)atof(as);
             }
-            s_asp = a < 1.8f ? 1 : 2;               /* any wider shape shows as 21:9 (a custom value is kept while the row is untouched) */
+            s_asp = a>1.599f && a<1.601f ? 4 : a < 1.8f ? 1 : 2;               /* any wider shape shows as 21:9 (a custom value is kept while the row is untouched) */
             if (s_asp > 1 && as && strlen(as) < sizeof s_asp_env)
                 snprintf(s_asp_env, sizeof s_asp_env, "%s", as);
         }
@@ -1342,6 +1350,10 @@ void rs_startup(void)
 static int s_page;                   /* 0 the settings, 1 the controls */
 static int s_csel, s_ctop, s_ccol;   /* controls page: row, first visible row, 0 keyboard / 1 gamepad */
 static HWND s_hwnd;
+extern int netplay_active, netplay_player;
+extern int netplay_key(unsigned vk);
+extern int netplay_disconnected(void);
+extern void netplay_retry(void);
 static HWND s_catch;                 /* window mode: a near-invisible window under the panel that closes it on a click outside */
 
 /* ---- the rows --------------------------------------------------------------- */
@@ -1895,6 +1907,8 @@ static void a_sens(int d)
     double v = mkb_get_sens() + 0.1 * d;
     mkb_set_sens(v < 0.1 ? 0.1 : v > 5.0 ? 5.0 : (double)(int)(v * 10.0 + 0.5) / 10.0);
 }
+static void t_autoaim(char *o, size_t n) { snprintf(o,n,"%s",g_auto_aim ? "On" : "Off"); }
+static void a_autoaim(int d) { (void)d; InterlockedExchange(&g_auto_aim,!g_auto_aim); }
 static void t_inv(char *o, size_t n)  { snprintf(o, n, "%s", mkb_get_invert_y() ? "On" : "Off"); }
 static void a_inv(int d)              { (void)d; mkb_set_invert_y(!mkb_get_invert_y()); }
 static void t_fps(char *o, size_t n)  { snprintf(o, n, "%d", s_fps_list[s_fps]); }
@@ -1904,8 +1918,17 @@ static void t_res(char *o, size_t n)  { snprintf(o, n, "%s", s_res_list[s_res]);
 static void a_res(int d)              { s_res = (s_res + d + s_res_n) % s_res_n; }
 static int  p_res(void)               { return s_res != s_res_run; }
 static void t_asp(char *o, size_t n)  { snprintf(o, n, "%s", k_asp_names[s_asp]); }
-static void a_asp(int d)              { s_asp = (s_asp + d + 4) % 4; }
-static int  p_asp(void)               { return s_asp != s_asp_run; }
+static void a_asp(int d)
+{
+    extern void recomp_wide_select(int mode);
+    s_asp = (s_asp + d + 5) % 5;
+    if (s_asp_run && s_asp)
+        recomp_wide_select(s_asp == s_asp_run ? 0 : s_asp);
+}
+static int  p_asp(void)
+{
+    return (!s_asp) != (!s_asp_run);
+}
 static void t_full(char *o, size_t n) { snprintf(o, n, "%s", s_full ? "On" : "Off"); }
 static void a_full(int d)             { (void)d; s_full = !s_full; }
 static int  p_full(void)              { return s_full != s_full_run; }
@@ -1950,7 +1973,7 @@ static int  p_tdump(void)             { return s_tdump != s_tdump_run; }
 static void t_lang(char *o, size_t n) { snprintf(o, n, "%s", s_lang_list[s_lang]); if (o[0] >= 'a' && o[0] <= 'z') o[0] -= 32; }
 static void a_lang(int d)             { s_lang = (s_lang + d + s_lang_n) % s_lang_n; }
 static int  p_lang(void)              { return s_lang != s_lang_run; }
-static int  p_any(void)               { return p_fps() || p_res() || p_full() || p_split() || p_campaign_coop() || p_tdump() || p_sdump() || p_lang(); }
+static int  p_any(void)               { return p_asp() || p_fps() || p_res() || p_full() || p_split() || p_campaign_coop() || p_tdump() || p_sdump() || p_lang(); }
 static void t_apply(char *o, size_t n){ snprintf(o, n, "%s", p_any() ? "Press A / Enter" : "Nothing to apply"); }
 static void a_apply(int d);
 
@@ -2221,6 +2244,7 @@ static const RsRow k_rows[] = {
     { "Rain size",           "size of the rain particles", t_rsize, a_rsize, NULL, rain_is_on, "turn Rain on first" },
     { "Rain speed",          "how fast the rain falls", t_rspeed, a_rspeed, NULL, rain_is_on, "turn Rain on first" },
     { "FPS counter",         "live",             t_fpsc, a_fpsc, NULL   },
+    { "Auto aim",            "Off disables automatic camera tracking of enemy targets. Recoil and scope sway stay active.", t_autoaim, a_autoaim, NULL },
     { "Mouse sensitivity",   "live",             t_sens, a_sens, NULL   },
     { "Invert mouse Y",      "live",             t_inv,  a_inv,  NULL   },
     { "Cutscenes",           "Enter / Space / Esc / A / Start skips", t_cut, a_cut, NULL },
@@ -2264,7 +2288,7 @@ static const RsRow k_rows[] = {
     { "Language",            "restart; packs in the languages folder", t_lang, a_lang, p_lang },
     { "Frame rate",          "restart",          t_fps,  a_fps,  p_fps  },
     { "Resolution",          "restart",          t_res,  a_res,  p_res  },
-    { "Aspect ratio",        "restart; 4:3 and 16:9 are the game's own shapes. 21:9 widens the view (the HUD stays in 16:9 shape at the screen edges, menus stay 16:9). Auto follows your window or monitor. With a 16:9 resolution the width is made to fit", t_asp, a_asp, p_asp },
+    { "Aspect ratio",        "16:10, 16:9, 21:9 and Auto apply during gameplay. Menus stay 16:9. Switching to or from 4:3 requires a restart.", t_asp, a_asp, p_asp },
     { "Fullscreen",          "restart",          t_full, a_full, p_full },
     { "Co-op campaign", "Restart to play the campaign with two players. Enables split-screen pads for this mode.", t_campaign_coop, a_campaign_coop, p_campaign_coop },
     { "Split-screen pads",   "restart; keyboard and mouse = player 1, each gamepad = the next player", t_split, a_split, p_split },
@@ -2316,7 +2340,7 @@ static const struct { const char *name; const char *rows[RS_CATMAX]; } k_cat_def
     /* 12 */ { "Crosshair and hit marker", { "Hit marker", "Hit marker style", "Hit marker opacity", "Crosshair system", "Crosshair style", "Crosshair size", "Crosshair opacity", "Crosshair colour", "Crosshair dot", "Crosshair dot colour", "Game crosshair", NULL } },
     /* 13 */ { "Customize HUD", { "Layout: *", NULL } },
     /* 14 */ { "Audio", { "HRTF", "Echo", "Echo: dialogue", "Echo: music", "Echo: effects", "Bullet whiz", "Holt voice", "Holt voice volume", "Pain sounds", "Pain volume", "Breathing sound", "Breathing volume", "Plane sounds", NULL } },
-    /* 15 */ { "Controls", { "Controls", "Button prompts", "Gamepad icons", "Mouse sensitivity", "Invert mouse Y",
+    /* 15 */ { "Controls", { "Controls", "Button prompts", "Gamepad icons", "Auto aim", "Mouse sensitivity", "Invert mouse Y",
                     "Grenade macro", "Co-op campaign", "Split-screen pads", "Co-op Player 1 FOV", "Co-op Player 2 FOV", "Co-op names", NULL } },
     /* 16 */ { "Mods and tools", { "Freecam", "Freecam world", "Freecam speed", "Map editor", "Replaced textures", "Dump textures", "Extract all textures", "Dump sounds (WAV)", NULL } },
     /* 17 */ { "Cheats", { "Cheats: *", "Health regen", "Super Accuracy", "Squad mates", "Friendly fire", NULL } },
@@ -2392,11 +2416,13 @@ static void rs_build_cats(void)
         }
 }
 
+static int s_reconnect_menu;
 /* a row with a vis() that answers 0 is left out of its category's list (the crosshair's sub-rows) */
 static int rs_n(void)
 {
     int k, n = 0;
     rs_build_cats();
+    if (s_reconnect_menu) return 2;
     if (s_cat < 0)
         return s_grp < 0 ? RS_NGRP + 1 : k_grp_def[s_grp].n;
     for (k = 0; k < s_cat_n[s_cat]; k++) {
@@ -2717,7 +2743,10 @@ static void rs_restart_game(void)
 static void a_apply(int d)
 {
     (void)d;
-    if (p_any())
+    if (netplay_active) {
+        netplay_key(VK_F10);
+        PostMessage(s_hwnd,WM_CLOSE,0,0);
+    } else if (p_any())
         rs_restart_game();
 }
 
@@ -2744,7 +2773,11 @@ static void rs_change(int dir)
 {
     const RsRow *r;
     if (s_cat < 0) {
-        if (s_grp >= 0) {                       /* the leaves of the open group */
+        if (s_reconnect_menu) {
+            if (s_sel==0) netplay_retry();
+            else netplay_key(VK_F10);
+            PostMessage(s_hwnd,WM_CLOSE,0,0);
+        } else if (s_grp >= 0) {                       /* the leaves of the open group */
             rs_open_cat(k_grp_def[s_grp].leaf[s_sel]);
         } else if (s_sel < RS_NGRP) {
             if (k_grp_def[s_sel].n == 1) {
@@ -3408,8 +3441,15 @@ static void rs_paint(HWND hw)
             }
         }
         if (s_cat == RS_SEARCH && s_rtl) title = "نتائج البحث";
-        rs_text(mem, title, &tx, DT_LEFT | DT_VCENTER, RGB(240, 232, 215));
-        rs_paint_restart(mem, W, H, fsmall);
+        rs_text(mem, s_reconnect_menu ? "DISCONNECTED" : netplay_active && s_cat < 0 && s_grp < 0 ? "ONLINE MATCH" : title, &tx, DT_LEFT | DT_VCENTER, RGB(240, 232, 215));
+        if (netplay_active && s_cat<0) {
+            RECT info={ W/12,bar.bottom,W,H*27/100 };
+            SelectObject(mem,fsmall);
+            rs_text(mem,s_reconnect_menu ? "Reconnect to the current round while the host is playing." : netplay_player==1 ?
+                "Esc   Resume      Tab   Deaths and ping      F7   Vote      F8   Rematch      F9   Change map" :
+                "Esc   Resume      Tab   Deaths and ping      F7   Vote rematch",
+                &info,DT_LEFT|DT_VCENTER,RGB(225,210,180));
+        } else rs_paint_restart(mem, W, H, fsmall);
         if (s_win_mode) {                          /* how the window is handled */
             RECT hn = bar;
             hn.top = bar.bottom - H / 22; hn.right = W - W / 40;
@@ -3453,8 +3493,9 @@ static void rs_paint(HWND hw)
         RECT lab, val, tag;
         const RsRow *R = s_cat < 0 ? &k_rows[s_apply_row] : rs_rowp(i);   /* the last entry of the list is Apply and restart */
         int is_cat = s_cat < 0 && (s_grp >= 0 || i < RS_NGRP);
-        int pend = !is_cat && R->pending && R->pending();
-        int off = !is_cat && R->enabled && !R->enabled();        /* greyed out: shown, not changeable */
+        int leave = netplay_active && !is_cat && R->adj==a_apply;
+        int pend = !leave && !is_cat && R->pending && R->pending();
+        int off = !leave && !is_cat && R->enabled && !R->enabled();        /* greyed out: shown, not changeable */
         const RsSlider *sl;
         s_row_rc[i] = row;
         if (i == s_sel) {
@@ -3496,7 +3537,11 @@ static void rs_paint(HWND hw)
         if (is_cat) {                 /* the list of categories: a name, how many rows it holds, an arrow */
             RECT whole = row;
             whole.left += 24;
-            if (s_grp >= 0) {
+            if (s_reconnect_menu) {
+                rs_text(mem, i ? "Return to main menu" : "Reconnect", &whole, DT_LEFT | DT_VCENTER,
+                    i == s_sel ? RGB(255, 245, 225) : RGB(205, 200, 188));
+                            buf[0]=0;
+            } else if (s_grp >= 0) {
                 int lf = k_grp_def[s_grp].leaf[i];
                 rs_text(mem, k_cat_def[lf].name, &whole, DT_LEFT | DT_VCENTER,
                         i == s_sel ? RGB(255, 245, 225) : RGB(205, 200, 188));
@@ -3515,9 +3560,9 @@ static void rs_paint(HWND hw)
             SelectObject(mem, fnorm);
             continue;
         }
-        rs_text(mem, R->name, &lab, DT_LEFT | DT_VCENTER,
+        rs_text(mem, leave ? "Leave server" : R->name, &lab, DT_LEFT | DT_VCENTER,
                 off ? RGB(105, 103, 96) : i == s_sel ? RGB(255, 245, 225) : RGB(205, 200, 188));
-        R->text(buf, sizeof buf);
+        if (leave) strcpy_s(buf,sizeof buf,"Press A / Enter"); else R->text(buf, sizeof buf);
         sl = rs_slider_of(R);
         if (sl) {   /* the slider takes the left of the value cell, the value stays at its right */
             int tw = (val.right - val.left) * 34 / 100, cy = (row.top + row.bottom) / 2, hh = (row.bottom - row.top) * 26 / 100;
@@ -3562,7 +3607,7 @@ static void rs_paint(HWND hw)
             rs_text(mem, "Default", &bt, DT_CENTER | DT_VCENTER, is_def ? RGB(105, 103, 96) : RGB(235, 120, 98));
             tag.right = bt.left - 6;
         }
-        rs_text(mem, off && R->off ? R->off : pend && R->adj != a_apply ? (R->adj == a_ramount ? "next level load" : "restart to apply") : R->tag, &tag, DT_LEFT | DT_VCENTER,
+        rs_text(mem, leave ? "Disconnect" : off && R->off ? R->off : pend && R->adj != a_apply ? (R->adj == a_ramount ? "next level load" : "restart to apply") : R->tag, &tag, DT_LEFT | DT_VCENTER,
                 pend && !off ? RGB(230, 175, 60) : RGB(120, 118, 108));
     }
 
@@ -3653,7 +3698,7 @@ static void rs_pad_tick(void)
     WORD b;
 
     if (!tried) {
-        HMODULE m = LoadLibraryA("xinput1_4.dll");
+        HMODULE m = LoadLibraryExA("xinput1_4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         tried = 1;
         if (m)
             get = (RsXGet)GetProcAddress(m, "XInputGetState");
@@ -4286,6 +4331,7 @@ static void rs_open(int over_credits, int window, const char *why)
      * F1 and Y reopen at once (a key held through the close is not a new press, see the hotkey thread). */
     if (s_open || (over_credits && GetTickCount() - s_closed_tick <= 3000))
         return;
+    s_reconnect_menu=netplay_disconnected();
     InterlockedExchange(&s_open, 1);
     s_inject_b = over_credits;
     s_win_mode = window;
@@ -4302,7 +4348,8 @@ static void rs_open(int over_credits, int window, const char *why)
 volatile int g_menu_content_screen;
 static void rs_menu_content(const char *name, const char *last)
 {
-    static const char *const content[] = { "missionbrief", "missionbriefobjectives", "missioncomm", "campcomm", "gamecomplete", "rollcall",
+    /* The title screen also drives the idle movie timer and the Online menus. */
+    static const char *const content[] = { "boot", "title", "missionbrief", "missionbriefobjectives", "missioncomm", "campcomm", "gamecomplete", "rollcall",
                                            "mcomstn1", "assstn1", "msrstn1" };
     static const char *const overlay[] = { "helpbar", "mcfx", "dialoguewindow", "vkeybrd", "bgplaque" };     /* drawn over the open screen: no change */
     int i, on = !strncmp(name, "brief", 5);
@@ -4357,6 +4404,8 @@ static void rs_open_hook(const char *path)
     for (i = 0; p[i] && p[i] != '.' && i < sizeof name - 1; i++)
         name[i] = p[i];
     name[i] = 0;
+    extern void netplay_screen(const char *);
+    netplay_screen(name);
     rs_menu_content(name, last);
     /* The Credits item loads the producers' plaque (BGplaque) and then credits; after a return from
      * the overlay Options may not be loaded again at all. So credits opens the overlay unless the
@@ -4492,7 +4541,8 @@ static void rs_levelpatch(const WCHAR *rel, WCHAR *host, DWORD host_size)
     WCHAR nrel[MAX_PATH], lvl[40], file[MAX_PATH], full[MAX_PATH];
     size_t rl, j, e, s, k;
     const char *on = getenv("RECOMP_LEVELPATCH");
-    if (!on || *on != '1')
+    extern int netplay_player;
+    if (!netplay_player && (!on || *on != '1'))
         return;
     wcsncpy_s(nrel, MAX_PATH, rel, _TRUNCATE);
     for (j = 0; nrel[j]; j++)
@@ -4531,7 +4581,10 @@ static void rs_levelpatch(const WCHAR *rel, WCHAR *host, DWORD host_size)
     for (k = 0; k < e - s; k++)
         lvl[k] = nrel[s + k];
     lvl[k] = 0;
-    if (getenv("RECOMP_MP_BAZOOKA_TEST")) {
+    if (netplay_player && !wcsncmp(lvl,L"2_",2))
+        swprintf_s(file, MAX_PATH, L"lan_hd\\%ls_level_a.str", lvl);
+    else if (!on || *on != '1') return;
+    else if (getenv("RECOMP_MP_BAZOOKA_TEST")) {
         if (getenv("RECOMP_ALL_WEAPONS_1_2") ? !rs_all_weapons_level(lvl) : wcscmp(lvl, L"1_2"))
             return;
         swprintf_s(file, MAX_PATH, L"mods\\recomp\\levelpatch\\%ls_level_a.str.%ls", lvl,
@@ -4556,6 +4609,48 @@ static void rs_path_rewrite(const WCHAR *rel, WCHAR *host, DWORD host_size)
     DWORD got = 0, wrote = 0;
     ULARGE_INTEGER sz;
 
+    extern int netplay_player;
+    /* The front-end archive was indexed before a role was chosen. Use
+     * the game's loose screen lookup for the connected menu variants. */
+    const WCHAR *leaf = wcsrchr(rel,L'\\');
+    extern int netplay_transition;
+    extern int netplay_exit_pause(void);
+    extern void netplay_exit_unloading(void);
+    const WCHAR *exit_movie=netplay_transition==1 ? L"lan_host\\rematch.big" : L"lan_host\\leave.big";
+    if ((netplay_exit_pause() || netplay_transition) && leaf && !_wcsicmp(leaf,L"\\mp_pause.big") &&
+        GetFileAttributesW(exit_movie)!=INVALID_FILE_ATTRIBUTES) {
+        GetFullPathNameW(exit_movie,host_size,host,NULL);
+        if (netplay_exit_pause()) netplay_exit_unloading();
+        netplay_transition=0;
+        fprintf(stderr,"[LAN] returning from match\n");
+        return;
+    }
+    const WCHAR *role=netplay_player==1 ? L"host" : netplay_player==3 ? L"third" : netplay_player==4 ? L"fourth" : L"join";
+    if (netplay_player && leaf && !_wcsnicmp(leaf+1,L"MP_",3) &&
+        (leaf-rel==5 || (leaf-rel>5 && leaf[-6]==L'\\')) &&
+        !_wcsnicmp(leaf-5,L"scrns",5) &&
+        _snwprintf_s(base,MAX_PATH,_TRUNCATE,L"lan_%ls%ls",
+                     role,leaf)>0 &&
+        GetFileAttributesW(base)!=INVALID_FILE_ATTRIBUTES) {
+        GetFullPathNameW(base,host_size,host,NULL);
+        fprintf(stderr,"[LAN] screen %ls\n",base);
+        return;
+    }
+    const WCHAR *frontend = netplay_player==3 ? L"lan_third.viv" : netplay_player==4 ? L"lan_fourth.viv" : netplay_player == 1 ? L"lan_host.viv" : netplay_player == 2 ? L"lan_join.viv" : L"lan_menu.viv";
+    if (rl >= 9 && !_wcsicmp(rel+rl-9,L"mohfe.viv") &&
+        GetFileAttributesW(frontend) != INVALID_FILE_ATTRIBUTES) {
+        GetFullPathNameW(frontend,host_size,host,NULL);
+        fprintf(stderr,"[LAN] Native title menu loaded\n");
+        return;
+    }
+    extern int netplay_seats;
+    const wchar_t *hud_file = netplay_seats>=3 ? L"lan_hd\\hudMP4.xml" : L"lan_hd\\hudMP.xml";
+    if (netplay_player && leaf && !_wcsicmp(leaf,L"\\hudMP.xml") &&
+        GetFileAttributesW(hud_file) != INVALID_FILE_ATTRIBUTES) {
+        GetFullPathNameW(hud_file,host_size,host,NULL);
+        fprintf(stderr,"[LAN] campaign HUD\n");
+        return;
+    }
     hudhide_rewrite(rel, host, host_size);
     rs_levelpatch(rel, host, host_size);
     if (!s_enabled)
@@ -4644,7 +4739,7 @@ static int rs_game_in_front(void)
  * Y on a pause screen (it is free there). */
 static DWORD WINAPI rs_hotkey_thread(LPVOID unused)
 {
-    HMODULE xm = LoadLibraryA("xinput1_4.dll");
+    HMODULE xm = LoadLibraryExA("xinput1_4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     RsXGet get = xm ? (RsXGet)GetProcAddress(xm, "XInputGetState") : NULL;
     int prev_y = 0, prev_f1 = 0, prev_f9 = 0;
     (void)unused;
@@ -4665,7 +4760,7 @@ static DWORD WINAPI rs_hotkey_thread(LPVOID unused)
         if ((f1 && !prev_f1) || (menu && y && !prev_y))
             rs_open(0, f1, f1 ? (menu ? "F1 in a menu" : "F1 in play") : "Y on a pause screen");
         f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;                     /* replaced textures On/Off, same as the settings row */
-        if (f9 && !prev_f9) {
+        if (f9 && !prev_f9 && !netplay_active) {
             texdec_texmod_set(!texdec_texmod_get());
             recomp_osd_show(texdec_texmod_get() ? "Replaced textures: On  (F9)" : "Replaced textures: Off  (F9)");
             rs_save();
@@ -4676,8 +4771,27 @@ static DWORD WINAPI rs_hotkey_thread(LPVOID unused)
     }
 }
 
+static void rs_lan_pause(void)
+{
+    if (!s_open && GetTickCount()-s_closed_tick>400)
+        rs_open(0,1,"LAN pause");
+}
+
 void rs_install(void)
 {
+    extern void (*netplay_pause)(void);
+    extern void (*netplay_notice)(const char *);
+    netplay_pause=rs_lan_pause;
+    extern void (*netplay_board)(const char *);
+    extern void recomp_lan_board(const char *);
+    extern void (*netplay_preview)(int);
+    extern void recomp_lan_preview(int);
+    netplay_preview=recomp_lan_preview;
+    netplay_board=recomp_lan_board;
+    netplay_notice=recomp_osd_show;
+    extern int (*g_net_address_key)(unsigned);
+    extern int net_address_key(unsigned);
+    g_net_address_key = net_address_key;
     if (s_enabled) {
         g_xbox_open_hook = rs_open_hook;
         g_xbox_path_rewrite = rs_path_rewrite;

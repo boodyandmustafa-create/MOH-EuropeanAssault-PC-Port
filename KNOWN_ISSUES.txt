@@ -34,7 +34,7 @@ KNOWN ISSUES - 0.9.4-beta
 * Weapon mods: only magazine size is confirmed; damage, range, fire rate and max ammo are experimental. Sound replacement
   mods are untested end to end. DDS texture replacements: uncompressed, DXT1/3/5, BC4, BC5 and BC7 work; BC6H does not.
 * Multiplayer: local split-screen works, and since 0.9.4 two players can play the campaign together on one PC
-  (split screen). There is NO online / LAN play and NO bots: the original game has no network code and no bot AI.
+  (split screen). Experimental LAN and internet matches support 2-4 players. Campaign co-op is local only. Bots are unavailable.
 * Windows SmartScreen / antivirus may warn about the unsigned executables, Setup included (false positive).
 
 Report others here: https://github.com/boodyandmustafa-create/MOH-EuropeanAssault-PC-Port/issues
@@ -45,4 +45,4 @@ Please attach play_log.txt (and play_log_prev.txt, crash.txt and crash.dmp if th
 crash.dmp و play_log.txt في GitHub Issues - إن صارت الأرض سوداء اضغط F2 وأرفق اللقطة واللوغ - 60 حتى 165 إطاراً تعمل جيداً على جهاز
 المطوّر، وقد تتقطع الأجهزة الأضعف و240 إطاراً - الأماكن الثقيلة قد تنزل مع المحرر والشاشة 21:9 وإضاءة السلاح العالية - Corpse fix
 مطفأ افتراضياً وقد يجمّد اللعبة - قنابل الأعداء على "منخفض" افتراضياً ويمكن إطفاؤها من F1 - عدد الأعداء x2-x5 ثقيل - الترجمة العربية
-تجريبية - اللعب الجماعي: شاشة مقسومة محلية فقط (ومنها الحملة التعاونية للاعبين)، لا أونلاين ولا بوتات - أسلحة كل المراحل صُنعت وجُرّبت على النسخة الأمريكية، وقد يرفضها اللانشر على الأوروبية دون أن يغيّر شيئاً - تحذيرات SmartScreen متوقعة.
+تجريبية - اللعب الجماعي: اللعب عبر الشبكة تجريبي، والحملة التعاونية محلية فقط، ولا توجد بوتات - أسلحة كل المراحل صُنعت وجُرّبت على النسخة الأمريكية، وقد يرفضها اللانشر على الأوروبية دون أن يغيّر شيئاً - تحذيرات SmartScreen متوقعة.

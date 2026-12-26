@@ -453,6 +453,17 @@ void xbox_GuestCpuBlocked(void)
     LeaveCriticalSection(&s_lock);
 }
 
+/* A paced game frame may yield the guest CPU just like a kernel delay.
+ * Never wait at elevated IRQL. */
+void xbox_GuestFrameSleep(DWORD ms)
+{
+    if (!ms || xbox_IrqlThisThreadBlocksDpcs()) return;
+    int held=xbox_GuestCpuRelease(XBOX_GUEST_CPU_PREEMPT,0);
+    if (held) xbox_GuestCpuBlocked();
+    Sleep(ms);
+    if (held) xbox_GuestCpuAcquire();
+}
+
 /* A loop back edge with the preempt flag set: the holder past its quantum
  * hands over and queues behind the waiters. Not at DISPATCH (the console
  * switched no threads there) and not on a thread that does not hold the CPU

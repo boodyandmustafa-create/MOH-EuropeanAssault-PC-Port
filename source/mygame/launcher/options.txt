@@ -21,10 +21,11 @@
 #
 game|preset_safe|action||
 game|preset_high|action||
-game|res|choice|1920x1080|1280x720,1366x768,1600x900,1920x1080,2560x1440,3840x2160
+game|res|choice|1920x1080|1280x720,1280x800,1366x768,1600x900,1920x1080,2560x1440,3840x2160
 game|fps|choice|60|30,60,90,120,144,165,240
 game|fullscreen|toggle|1|
 game|widescreen|toggle|1|
+game|aspect|choice|16:9|16:9,16:10,21:9,Auto
 game|slider_ui|toggle|1|
 game|@fov|choice|90|60,70,75,80,90,100,110,120
 game|@adsfov|choice|90|60,70,75,80,90,100,110,120

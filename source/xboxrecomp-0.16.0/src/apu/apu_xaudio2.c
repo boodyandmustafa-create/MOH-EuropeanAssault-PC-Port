@@ -24,6 +24,9 @@
 #pragma comment(lib, "xaudio2.lib")
 #pragma comment(lib, "ole32.lib")
 
+static int s_muted, s_simulation;
+volatile LONG g_online_audio;
+
 #define XA2_SAMPLE_RATE   48000
 #define XA2_CHANNELS      2
 /* Device buffer size and count. Defaults 512 x 4 (10.7 ms each, 43 ms
@@ -103,6 +106,10 @@ int xa2_init(void)
         goto fail;
     }
 
+    s_simulation = getenv("MOHEA_NET") && !strcmp(getenv("MOHEA_NET"),"simulation");
+    s_muted = s_simulation;
+    if (s_simulation)
+        g_xa2_master->lpVtbl->SetVolume(g_xa2_master,0.0f,XAUDIO2_COMMIT_NOW);
     wfx.wFormatTag      = WAVE_FORMAT_PCM;
     wfx.nChannels       = XA2_CHANNELS;
     wfx.nSamplesPerSec  = XA2_SAMPLE_RATE;
@@ -186,6 +193,24 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
 
     if (!g_xa2_initialized || !g_xa2_source) return 0;
 
+    /* Keep the APU clock running. Gate the entire mix, including extra
+     * voices, on the audio thread so focus changes never tear down audio. */
+    static DWORD last_focus;
+    DWORD now = GetTickCount();
+    if (!s_simulation && now - last_focus >= 40) {
+        DWORD pid = 0;
+        int mute = 0;
+        last_focus = now;
+        if (g_online_audio) {
+            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+            mute = pid != GetCurrentProcessId();
+        }
+        if (mute != s_muted && SUCCEEDED(g_xa2_master->lpVtbl->SetVolume(
+                g_xa2_master, mute ? 0.f : 1.f, XAUDIO2_COMMIT_NOW))) {
+            s_muted = mute;
+            fprintf(stderr, "[XA2] Online audio %s\n", mute ? "muted" : "active");
+        }
+    }
     while (num_samples > 0) {
         idx = g_xa2_next_buf;
         n = XA2_BUF_SAMPLES - g_xa2_fill;

@@ -96,6 +96,8 @@ endif()
 # Core game sources
 set(GAME_SOURCES
     src/main.c
+    src/netplay.c
+    src/net_menu.c
     src/recomp_manual.c
     src/game_patches.c
     src/fast_paths.c
@@ -128,10 +130,13 @@ set(GAME_SOURCES
 #   src/recomp/recomp_types.h        - register model, ICALL macros, MEM helpers
 
 add_executable(${PROJECT_NAME} WIN32
-    res/game.rc                 # the picture of the exe (res/game.ico)
     ${GAME_SOURCES}
     ${RECOMP_GEN_SOURCES}
 )
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/res/game.rc")
+    target_sources(${PROJECT_NAME} PRIVATE res/game.rc)
+endif()
 
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
@@ -145,6 +150,8 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 
 # Windows SDK libraries needed at link time
 target_link_libraries(${PROJECT_NAME} PRIVATE
+    bcrypt
+    ws2_32
     d3d11
     dxgi
     dxguid
@@ -255,3 +262,13 @@ endif()
 #     ENABLE_ICALL_TRACE=1
 #     VERBOSE_KERNEL_LOG=1
 # )
+
+if(WIN32)
+    file(GLOB ENET_SOURCES CONFIGURE_DEPENDS "vendor/enet/*.c")
+    add_library(mohea_transport STATIC src/lan_enet.c ${ENET_SOURCES})
+    target_include_directories(mohea_transport PUBLIC vendor/enet/include)
+    target_link_libraries(mohea_transport PUBLIC ws2_32 winmm)
+    target_link_libraries(${PROJECT_NAME} PRIVATE mohea_transport)
+    add_executable(lan_server src/lan_server.c)
+    target_link_libraries(lan_server PRIVATE mohea_transport ws2_32 bcrypt)
+endif()

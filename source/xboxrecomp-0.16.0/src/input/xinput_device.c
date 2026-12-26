@@ -133,8 +133,27 @@ void (*g_xbox_input_filter)(XBOX_INPUT_STATE *pState);
 volatile long g_input_block;                 /* the settings overlay owns the input */
 volatile unsigned long g_input_inject_b_until;
 
+volatile LONG g_online_back_presses;
+DWORD (*xbox_network_input)(DWORD, XBOX_INPUT_STATE *);
+DWORD xbox_InputPollLocal(DWORD dwPort, XBOX_INPUT_STATE *pState);
+
 volatile int winter_mp_run[4];
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+{
+    if (xbox_network_input) return xbox_network_input(dwPort, pState);
+    DWORD rc=xbox_InputPollLocal(dwPort, pState);
+    /* Observe the final mapped Back action without polling the pad twice.
+     * The online movie samples the counter on its own slower timeline. */
+    if (!dwPort) {
+        static LONG held;
+        LONG down=rc==ERROR_SUCCESS && pState && pState->Gamepad.bAnalogButtons[XBOX_BUTTON_B]>32;
+        if (!InterlockedExchange(&held,down) && down)
+            InterlockedIncrement(&g_online_back_presses);
+    }
+    return rc;
+}
+
+DWORD xbox_InputPollLocal(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     DWORD r = input_get_state(dwPort, pState);
     if(dwPort>0 && dwPort<4){
@@ -144,6 +163,17 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         if(!ok || pState->Gamepad.sThumbLY<4500) winter_mp_run[dwPort]=0;
         else if(click && !down[dwPort]) winter_mp_run[dwPort]=!winter_mp_run[dwPort];
         down[dwPort]=click;
+    }
+    if (xbox_network_input) {
+        /* Drain taps even in the background, but only send focused input. */
+        DWORD pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        if (pid != GetCurrentProcessId()) {
+            /* Raw input queues taps even when mkb_merge skips an unfocused
+             * window. Never replay the other player's presses on Alt+Tab. */
+            mkb_release_all();
+            return ERROR_DEVICE_NOT_CONNECTED;
+        }
     }
     if (dwPort == 0)
         mkb_icons_poll();
@@ -312,6 +342,10 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
 BOOL xbox_InputIsConnected(DWORD dwPort)
 {
     if (dwPort >= XBOX_MAX_CONTROLLERS) return FALSE;
+    if (xbox_network_input) {
+        XBOX_INPUT_STATE state;
+        return xbox_network_input(dwPort,&state)==ERROR_SUCCESS;
+    }
     return g_controller_connected[dwPort];
 }
 
@@ -320,6 +354,11 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
     XINPUT_CAPABILITIES xi_caps;
     DWORD result;
 
+    if (xbox_network_input && pCaps && xbox_InputIsConnected(dwPort)) {
+        memset(pCaps, 0, sizeof *pCaps);
+        pCaps->Type = pCaps->SubType = 1;
+        return ERROR_SUCCESS;
+    }
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
         return ERROR_DEVICE_NOT_CONNECTED;
 

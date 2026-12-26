@@ -16,7 +16,7 @@ recompiling the game's own program (`DEFAULT.XBE`) to a PC executable. It is **n
 - **Setup program:** one smaller download that installs the port, updates an older copy and can remove it again. See [Install](#install).
 - **Install from ISO:** the launcher installs the game files straight from the disc image of your own copy (button, drag and drop, or
   found by itself next to `Launcher.exe`). See [Install](#install).
-- **Campaign co-op:** two players on one PC in split screen. There is no online or LAN play. F1 > Controls > **Co-op campaign**, then *Apply and restart*.
+- **Campaign co-op:** two players on one PC in split screen. Campaign co-op is local only. For competitive matches, choose **Online** for LAN or dedicated play. F1 > Controls > **Co-op campaign**, then *Apply and restart*.
 - **All 23 weapons and grenades in all 11 campaign missions**, placed with the Map editor. Prepare the missions you want once in the
   launcher's *Advanced* tab: they are made from your own game files, without internet.
 - **Launcher:** 72 more settings that were only in the in-game menu.

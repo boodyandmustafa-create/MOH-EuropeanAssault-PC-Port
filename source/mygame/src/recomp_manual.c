@@ -484,7 +484,7 @@ static volatile DWORD s_flush_tick;
  * then the world again), so each call position in the frame is tracked on its
  * own. RECOMP_FOV=<deg> widens the view, RECOMP_FAR_MULT the far plane,
  * RECOMP_FOV_BLEND_MS eases the jumps the game makes (scopes), 0 = off. */
-#define FOV_ROLES 4
+#define FOV_ROLES 16 /* world, weapon and restore per player, plus auxiliary views */
 typedef struct {
     float to, from, cur;                /* the game's own fov (degrees): target, blend start, shown */
     float wide;                         /* what was written into the camera's fov field last */
@@ -646,6 +646,12 @@ static double fov_blend_span(void)
 
 static float s_zoom_cur;            /* SCOPE ZOOM, defined below */
 static int scope_up(void);
+static int online_sights(void)
+{
+    extern int netplay_view, netplay_aiming(unsigned);
+    return netplay_view>0 && netplay_aiming((unsigned)netplay_view-1);
+}
+
 int game_held_weapon_scoped(void);
 
 /* Separate fields of view: the normal one (s_want_fov, hip), the aiming one (s_ads_fov, iron sights; 0 = same as the normal
@@ -764,7 +770,7 @@ static int scope_up(void)
     extern volatile int g_mkb_aim_held;
     if (to > 1.0f && to < 60.0f)
         return 1;
-    return g_mkb_aim_held && to >= 60.0f && to < 70.0f && game_held_weapon_scoped();
+    return (g_mkb_aim_held || online_sights()) && to >= 60.0f && to < 70.0f && game_held_weapon_scoped();
 }
 int game_scope_up(void) { return scope_up(); }
 float game_zoom_scale(void) { return scope_up() ? s_zoom_cur : 1.0f; }
@@ -837,7 +843,15 @@ static FovRole *fov_next_role(void)
         fov_frame_clock();
         zoom_frame();
     }
-    r = &s_fovrole[calls < FOV_ROLES ? calls : FOV_ROLES - 1];
+    /* Each frame starts with N world views followed by weapon and restore
+     * calls for each rendered viewport (only one during online play). Keep slot zero local for scope input. */
+    extern int netplay_player, netplay_seats;
+    int index=calls;
+    if (netplay_player>1 && netplay_player<=netplay_seats && calls<netplay_seats) {
+        if (calls==netplay_player-1) index=0;
+        else if (!calls) index=netplay_player-1;
+    }
+    r = &s_fovrole[index < FOV_ROLES ? index : FOV_ROLES - 1];
     calls++;
     return r;
 }
@@ -892,6 +906,24 @@ extern void nv2a_gpu_weapon_blood_color(float r, float g, float b);
 extern void nv2a_gpu_weapon_aim(float f);
 static void game_blood_main_rgb(float rgb[3]);             /* the Blood colour setting's main colour, 0..1 (defined with the colour code) */
 
+/* The local viewport expands before the first synchronized snapshot.
+ * Correct its half angles on that first call, even during round entry.
+ * Only the USA two-player camera uses a double-width projection. */
+extern int netplay_render_view(void);
+static int online_camera_projection(int view, float *h, float *v)
+{
+    if (!view || !(*h>.01f && *h<1.45f && *v>.01f && *v<1.45f)) return 0;
+    float ratio=tanf(*h)/tanf(*v);
+    if (!(ratio>3.45f && ratio<3.65f)) return 0;
+    float raw=atanf(tanf(*h)*.75f)*114.591559f;
+    if (fabsf(raw-90.f)<.01f) raw=70.f;
+    else if (fabsf(raw-67.5f)<.01f) raw=52.5f;
+    float horizontal=tanf(raw*.00872664626f)*(4.f/3.f);
+    *h=atanf(horizontal);
+    *v=atanf(horizontal*(9.f/16.f));
+    return 1;
+}
+
 static int s_wv_first;                                      /* this call of sub_0018B480 is the frame's first non-weapon one (the world view) */
 void sub_0018B480_enter(void)
 {
@@ -902,6 +934,10 @@ void sub_0018B480_enter(void)
     draw_poll();
     h = guest_f(g_esp + 4);
     v = guest_f(g_esp + 8);
+    if (online_camera_projection(netplay_render_view(), &h, &v)) {
+        guest_set_f(g_esp+4,h);
+        guest_set_f(g_esp+8,v);
+    } else
     /* The weapon pass temporarily replaces the world lens with a narrower
      * native angle. Read this camera's current full angles before that write,
      * including zoom, and pass the same half angles to lighting and rendering. */
@@ -1202,7 +1238,7 @@ void game_runpose_tick(int running, float dt)
     static float s_rp_hold;                     /* seconds the pose stays off after the last fire / aim, so it does not flicker */
     float target, tc;
     g_cb_sprint = running;
-    if (g_mkb_fire_held || g_mkb_aim_held || scope_up())
+    if (g_mkb_fire_held || g_mkb_aim_held || online_sights() || scope_up())
         s_rp_hold = 0.25f;                      /* firing or aiming: the gun must be at the muzzle the bullets leave from */
     else if (s_rp_hold > 0.0f)
         s_rp_hold -= dt;
@@ -1332,6 +1368,7 @@ void game_third_set(int on)    { tp_cfg(); s_tp_on = on ? 1 : 0; fprintf(stderr,
  * faces the way you look; RECOMP_GHOST_K=0..3 starts there). */
 typedef struct { int on; uint32_t frame; float pos[3]; float yaw; int yawk; float speed; float eyeh; int cycle; float eye[3]; int fp; float back; int nfr; float fr[8][3]; } NvGhost;
 extern NvGhost g_nv_ghost;
+extern uint32_t lan_local_actor(uint32_t fallback);
 extern uint32_t game_pc_get(void);
 static int s_gh_on = -1;
 
@@ -3268,6 +3305,9 @@ static void gun_sway_view(uint32_t view)
         }
         return;
     }
+    /* Online sights must track the camera. Cosmetic weapon-only rotation
+     * moves the sight off the shot axis, especially on a controller. */
+    if (online_sights()) return;
     /* ret == 0xF463F: the weapon pass */
     if (!(g_heal_wlow > 0.0f) && g_heal_erel[0] != 1.0f)   /* heal hand: no lowering this frame = the hand needs no undo */
         for (i = 0; i < 9; i++)
@@ -8664,7 +8704,7 @@ void game_fx_placed(uint32_t emitter)
             }
         }
     }
-    cam = *(const uint32_t *)(mem + 0x3E8D08u);
+    cam = lan_local_actor(*(const uint32_t *)(mem + 0x3E8D08u));
     if (!FXP_OK(cam))
         return;
     {   /* DISCOVERY LOG (RECOMP_XLIGHT_LOG=1): every particle definition placed within 45 m of the camera, once per definition, with its name from the
@@ -9145,7 +9185,7 @@ void game_rain_poll(void)
         was = 0;
         return;
     }
-    cam = *(const uint32_t *)(mem + 0x3E8D08u);
+    cam = lan_local_actor(*(const uint32_t *)(mem + 0x3E8D08u));
     for (i = 0; i < WX_MAX; i++) {
         uint32_t em = s_wx[i].em, def;
         if (!em)
@@ -10482,7 +10522,7 @@ void game_emupd(int outcome, uint32_t em)
  * The game's movie player (sub_00136DA0) calls a per-frame callback it was given;
  * a zero result ends the movie. The two callbacks (sub_00179100 for the logo and
  * menu movies, sub_0007F260 for the mission movies) start with
- * game_movie_skip_pressed() -- MOVIE-SKIP lines in recomp_0043.c / recomp_0014.c.
+ * game_movie_skip_pressed() installed by tools/lan_view.py.
  *
  * Modes (Recomp Settings > Cutscenes, recomp_settings.ini cutscenes=):
  *   0 play, a button skips (default)   1 play, no skipping   2 never show
@@ -10523,7 +10563,9 @@ static int cut_buttons_down(void)
         return 1;
     if (!tried) {
         tried = 1;
-        xi = LoadLibraryA("xinput1_4.dll");
+        xi = LoadLibraryExA("xinput1_4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!xi) xi = LoadLibraryExA("xinput1_3.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!xi) xi = LoadLibraryExA("xinput9_1_0.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (xi)
             get = (DWORD (WINAPI *)(DWORD, CutXiState *))GetProcAddress(xi, "XInputGetState");
     }
@@ -10533,35 +10575,60 @@ static int cut_buttons_down(void)
     return 0;
 }
 
-/* Called once per movie frame from the two callbacks; nonzero = end the movie now.
- * A press only counts after every skip button has been seen released since the movie
- * began (the key that started the game or picked the menu entry is still down), and
- * not in the first 0.4 s. */
-extern volatile uint32_t g_movie_last_tick;       /* icon_swap.c: the texture dump skips movie frames */
+/* Poll independently of VP6 decoding. Only the guest thread takes the
+ * original skip branch, including its controller and movie cleanup. */
+static HANDLE cut_stop, cut_thread;
+static volatile LONG cut_pending;
+static int cut_armed;
+
+static void cut_poll(void)
+{
+    if (!cut_buttons_down()) cut_armed = 1;
+    else if (cut_armed) {
+        cut_armed = 0;
+        InterlockedExchange(&cut_pending, 1);
+    }
+}
+
+static DWORD WINAPI cut_watch(void *unused)
+{
+    (void)unused;
+    while (WaitForSingleObject(cut_stop, 10) == WAIT_TIMEOUT)
+        cut_poll();
+    return 0;
+}
+
+void game_movie_begin(void)
+{
+    InterlockedExchange(&cut_pending, 0);
+    if (s_cut_mode != 0) return;
+    cut_armed = !cut_buttons_down();
+    cut_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (cut_stop)
+        cut_thread = CreateThread(NULL, 0, cut_watch, NULL, 0, NULL);
+}
+
+void game_movie_end(void)
+{
+    if (cut_thread) {
+        SetEvent(cut_stop);
+        WaitForSingleObject(cut_thread, INFINITE);
+        CloseHandle(cut_thread);
+        cut_thread = NULL;
+    }
+    if (cut_stop) {
+        CloseHandle(cut_stop);
+        cut_stop = NULL;
+    }
+}
+
+extern volatile uint32_t g_movie_last_tick;
 int game_movie_skip_pressed(void)
 {
-    static DWORD last, first;
-    static int armed;
-    DWORD now = GetTickCount();
-
-    g_movie_last_tick = now ? now : 1;     /* texture dump skips the movie's frames (icon_swap_dump) */
-    if (now - last > 1500u) {          /* a new movie */
-        fprintf(stderr, "[CUTSCENE] start tick=%lu mode=%d\n", now, s_cut_mode);
-        armed = 0;
-        first = now;
-    }
-    last = now;
-    if (s_cut_mode != 0)
-        return 0;
-    if (!cut_buttons_down()) {
-        if (!armed)
-            fprintf(stderr, "[CUTSCENE] ready at %lu ms\n", now - first);
-        armed = 1;
-        return 0;
-    }
-    if (!armed || now - first < 400u)
-        return 0;
-    armed = 0;
+    g_movie_last_tick = GetTickCount() | 1u;
+    if (s_cut_mode != 0) return 0;
+    if (!cut_thread) cut_poll();
+    if (!InterlockedExchange(&cut_pending, 0)) return 0;
     fprintf(stderr, "[CUTSCENE] ended with a button\n");
     return 1;
 }

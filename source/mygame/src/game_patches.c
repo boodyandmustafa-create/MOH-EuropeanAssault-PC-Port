@@ -7,6 +7,8 @@
  * recompiler from generating the original (--exclude-manual).
  */
 #include <windows.h>
+#include "lan_scores.h"
+#include "lan_impact.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -211,6 +213,12 @@ void game_vblank_callback(void)
 
 /* RECOMP_FPS=N (61..1000): the frame limiter below paces the game on a host
  * clock ticking N times a second instead of the 60 Hz vblank. 0 = off. */
+extern int netplay_active;
+extern void netplay_frame(void);
+
+extern int g_proton_pacing;
+extern void xbox_GuestFrameSleep(DWORD ms);
+
 static int patch_fps(void)
 {
     static int n = -1;
@@ -219,6 +227,10 @@ static int patch_fps(void)
         n = e ? atoi(e) : 0;
         if (n <= 60 || n > 1000)
             n = 0;
+        if (!n && g_proton_pacing) {
+            const char *hz=getenv("RECOMP_60FPS");
+            if (hz && *hz=='1') n=60;
+        }
         if (n)
             fprintf(stderr, "[GAME] frame limiter on a %d Hz host clock\n", n);
     }
@@ -253,6 +265,440 @@ static uint64_t patch_tick(int n)
 /* Frames the limiter has let through, for an outside profiler to count
  * (scratchpad hitch.py finds it by name in the PDB). */
 volatile uint32_t g_game_frames;
+
+/* The USA weapon controller starts the firing animation before the
+ * projectile event sets its cooldown. At 60 Hz its repeat handler can
+ * restart that animation every frame, applying recoil without ever
+ * reaching the event. Let the first event finish before accepting a
+ * repeat. Fresh presses and the game's normal cooldown still apply. */
+int game_fire_pending(uint32_t gun, int repeat)
+{
+    extern int netplay_view;
+    static struct { uint32_t gun, start; } pending[4];
+    if (!netplay_active || !netplay_view || !gun) return 0;
+    for (unsigned i=0;i<4;i++) {
+        if (pending[i].gun!=gun) continue;
+        if (repeat<0) { pending[i].gun=0; return 0; }
+        if (repeat && g_game_frames-pending[i].start<12) return 1;
+        pending[i].start=g_game_frames;
+        return 0;
+    }
+    if (repeat<0) return 0;
+    unsigned oldest=0;
+    for (unsigned i=0;i<4;i++) {
+        if (!pending[i].gun) { oldest=i; break; }
+        if (g_game_frames-pending[i].start>g_game_frames-pending[oldest].start) oldest=i;
+    }
+    pending[oldest].gun=gun;
+    pending[oldest].start=g_game_frames;
+    return 0;
+}
+
+volatile LONG g_lan_listener;
+
+/* The split renderer resolves controller assignment even when the guest
+ * rotates actor order. Each nibble contains a one-based actor index. */
+volatile LONG g_lan_actor_order;
+uint32_t game_online_actor(unsigned seat)
+{
+    extern int netplay_seats;
+    if (seat>=4) return 0;
+    if (netplay_seats>=3) {
+        unsigned entry=((unsigned)g_lan_actor_order>>(seat*4))&15;
+        if (entry && entry<=(unsigned)netplay_seats) seat=entry-1;
+    }
+    return MEM32(0x3E8D08+4*seat);
+}
+
+/* USA sub_000165B0 builds type 2 from a projectile. Its owner reference
+ * points at the actor's +30 interface. No grenade splash, fall, melee,
+ * generic HP write or bystander can submit a bullet. */
+int game_online_bullet(uint32_t target,uint32_t event)
+{
+    extern int netplay_seats;
+    extern int netplay_bullet(unsigned,unsigned,uint32_t,unsigned,float);
+    if (MEM32(event)!=0x2FF1D0 || MEM32(event+0x18)!=2) return 0;
+    uint32_t owner=MEM32(event+0x0C);
+    unsigned from=4,victim=4;
+    for (int i=0;i<netplay_seats;i++) {
+        uint32_t actor=game_online_actor(i);
+        if (actor<0x80000000u || actor>=0x83fffc00u) continue;
+        if (owner==actor+0x30) from=i;
+        if (target==actor) victim=i;
+    }
+    return netplay_bullet(from,victim,MEM32(event+0x2C),MEM32(event+0x24),MEMF(event+0x30));
+}
+
+/* Rebuild the impact with local guest references. Use the same constructor,
+ * source binding, dispatch and destructor as sub_000EC000. Setting health
+ * directly would bypass team rules, damage feedback and killer attribution. */
+static void game_online_hits(void)
+{
+    extern int netplay_take_hit(LanDelivery *);
+    LanDelivery d;
+    while (netplay_take_hit(&d)) {
+        uint32_t src=game_online_actor(d.shooter), dst=game_online_actor(d.hit.victim);
+        if (src<0x80000000u || src>=0x83fffc00u ||
+            dst<0x80000000u || dst>=0x83fffc00u || !(MEMF(dst+0x3B0)>0)) continue;
+        uint32_t saved_a=eax,saved_c=ecx,saved_d=edx,saved_sp=esp;
+        esp=(esp-0x90u)&~15u;
+        uint32_t event=esp;
+        for (int j=0;j<0x90;j+=4) MEM32(event+j)=0;
+        ecx=event;
+        PUSH32(esp,0x000EC08Eu);
+        RECOMP_ABI_CALL(0x000169F0u,sub_000169F0);
+        PUSH32(esp,0);
+        MEMF(esp)=d.hit.damage;
+        PUSH32(esp,0);
+        PUSH32(esp,src+0x30);
+        ecx=event;
+        PUSH32(esp,0x000165D0u);
+        RECOMP_ABI_CALL(0x000164F0u,sub_000164F0);
+        MEM32(event+0x18)=2;
+        MEM32(event+0x24)=d.hit.region;
+        MEM32(event+0x2C)=d.hit.weapon;
+        float length2=0;
+        for (int k=0;k<12;k+=4) {
+            float point=MEMF(dst+0x90+k);
+            float diff=point-MEMF(src+0x90+k);
+            MEMF(event+0x50+k)=point+(k==8 ? 1.f : 0.f);
+            MEMF(event+0x70+k)=diff;
+            length2+=diff*diff;
+        }
+        if (length2>0) {
+            float scale=1.f/sqrtf(length2);
+            for (int k=0;k<12;k+=4) MEMF(event+0x70+k)*=scale;
+        }
+        ecx=dst+0x30;
+        uint32_t target=MEM32(MEM32(ecx)+0x40);
+        PUSH32(esp,0x000EC31Fu);
+        RECOMP_ICALL_SAFE_AT(target,event,0x000EC31Cu);
+        if (eax>=0x80000000u && eax<0x83fffe00u && MEM32(eax+0x154)==dst) {
+            ecx=eax;
+            target=MEM32(MEM32(ecx)+4);
+            PUSH32(esp,event);
+            PUSH32(esp,0x000EC32Bu);
+            RECOMP_ICALL_SAFE_AT(target,event,0x000EC328u);
+        }
+        ecx=event;
+        PUSH32(esp,0x000EC371u);
+        RECOMP_ABI_CALL(0x00017190u,sub_00017190);
+        esp=saved_sp; eax=saved_a; ecx=saved_c; edx=saved_d;
+    }
+}
+
+/* Only for local presentation. The game rotates actor order in four-seat matches. */
+uint32_t lan_local_actor(uint32_t fallback)
+{
+    unsigned i=(unsigned)g_lan_listener-1u;
+    if (i>=4 || i>=MEM32(0x3E8D54)) return fallback;
+    uint32_t actor=MEM32(0x3E8D08+4*i);
+    return actor>=0x80000000u && actor<0x84000000u ? actor : fallback;
+}
+
+/* Footsteps are short one-shots. Use the native world-to-listener
+ * angle and the same pan field and dirty bit as sub_001AD930. */
+static void online_step_position(uint32_t emitter,uint32_t actor)
+{
+    uint32_t listener=lan_local_actor(0);
+    if (!listener) return;
+    float x=MEMF(actor+0x90)-MEMF(listener+0x90);
+    float y=MEMF(actor+0x94)-MEMF(listener+0x94);
+    float z=MEMF(actor+0x98)-MEMF(listener+0x98);
+    float d2=x*x+y*y+z*z;
+    if (!(d2<24.f*24.f)) {
+        MEM8(emitter+0x44)=1;
+        return;
+    }
+    float gain=.8f/(1.f+d2/36.f);
+    MEMF(emitter+0x10)*=gain;
+    MEMF(emitter+0x1C)*=gain;
+    uint32_t save_a=eax,save_c=ecx,save_d=edx;
+    PUSH32(esp,listener+0x30);
+    PUSH32(esp,actor+0x90);
+    PUSH32(esp,0x00141DFEu);
+    RECOMP_ABI_CALL(0x00141720u,sub_00141720);
+    esp+=8;
+    MEM32(emitter+0x50)=eax&65535;
+    MEM8(emitter+0x78)|=4;
+    eax=save_a; ecx=save_c; edx=save_d;
+}
+
+extern unsigned netplay_voice_life(unsigned);
+#include "lan_visual.h"
+
+void game_remote_stride(uint32_t actor)
+{
+    extern int netplay_view,netplay_seats;
+    static LanStride stride[4];
+    if (!netplay_active || netplay_view<=0 || netplay_view>netplay_seats ||
+        netplay_seats>4 || actor<0x80000000u || actor>=0x83ffe000u) return;
+    for (int i=0;i<netplay_seats;i++) {
+        if (i+1==netplay_view || game_online_actor(i)!=actor) continue;
+        unsigned life=MEMF(actor+0x3b0)>0 ? netplay_voice_life(i) : 0;
+        lan_stride_step(&stride[i],actor,life,patch_tick(1000000)*.000001,
+                        &MEMF(actor+0xe0),&MEMF(actor+0xe4));
+        return;
+    }
+}
+
+/* The USA split-screen renderer reads the avatar and attached mesh world
+ * matrices here. Restore them before leaving this viewport. Never move the
+ * controller, camera, projectile origin or the actor's simulation pose. */
+typedef struct { uint32_t node; float original[16]; } DrawNode;
+static DrawNode draw_nodes[4*6];
+static unsigned draw_count;
+
+static void shift_draw_node(uint32_t node,float x,float y,float dx,float dy,float dz,float angle)
+{
+    if (node<0x80000000u || node>=0x83ffff00u || (node&3) ||
+        draw_count>=sizeof draw_nodes/sizeof draw_nodes[0]) return;
+    for (unsigned i=0;i<draw_count;i++) if(draw_nodes[i].node==node) return;
+    float *m=(float*)&MEMF(node+0x30);
+    if (!(fabsf(m[12]-x)<3 && fabsf(m[13]-y)<3 && m[15]==1.f)) return;
+    DrawNode *d=&draw_nodes[draw_count++];
+    d->node=node;
+    memcpy(d->original,m,sizeof d->original);
+    float c=cosf(angle),sn=sinf(angle);
+    for (int k=0;k<16;k+=4) {
+        float a=m[k],b=m[k+1];
+        if (k==12) { a-=x; b-=y; }
+        m[k]=c*a-sn*b;
+        m[k+1]=sn*a+c*b;
+    }
+    m[12]+=x+dx;
+    m[13]+=y+dy;
+    m[14]+=dz;
+}
+
+void game_remote_draw(int begin)
+{
+    extern int netplay_view,netplay_seats;
+    static LanVisual history[4];
+    static LanHeight height[4];
+    static LanMount mounts[4][5];
+    while (draw_count) {
+        DrawNode *d=&draw_nodes[--draw_count];
+        memcpy((void*)&MEM32(d->node+0x30),d->original,sizeof d->original);
+    }
+    if (!begin || !netplay_active || netplay_view<=0 || netplay_view>netplay_seats ||
+        netplay_seats>4) return;
+    double now=patch_tick(1000000)*.000001;
+    for (int i=0;i<netplay_seats;i++) {
+        if (i+1==netplay_view) { history[i].actor=height[i].actor=0; continue; }
+        uint32_t actor=game_online_actor(i),life=netplay_voice_life(i);
+        if (!life || actor<0x80000000u || actor>=0x83ffe000u || !(MEMF(actor+0x3b0)>0)) {
+            history[i].actor=height[i].actor=0;
+            continue;
+        }
+        uint32_t body=MEM32(actor+0x54);
+        if (body<0x80000000u || body>=0x83ffe000u || MEM32(body)!=0x3157f0) continue;
+        float x=MEMF(body+0x60),y=MEMF(body+0x64),dx,dy,angle;
+        float yaw=atan2f(MEMF(body+0x34),MEMF(body+0x30));
+        extern int netplay_jump_pressed(unsigned);
+        extern float netplay_draw_height(unsigned,unsigned,float);
+        float raw_z=MEMF(body+0x68);
+        float z=netplay_draw_height(i,life,raw_z);
+        if (height[i].actor!=actor || height[i].life!=life)
+            memset(mounts[i],0,sizeof mounts[i]);
+        float dz=(z-raw_z)+lan_height_step(&height[i],actor,life,now,z);
+        if (!lan_visual_step(&history[i],actor,life,now,x,y,yaw,&dx,&dy,&angle)) continue;
+        shift_draw_node(body,x,y,dx,dy,dz,angle);
+        /* The world gun is attached to AvatarBody. The inventory item
+         * and its first-person mesh belong to a separate hierarchy. */
+        uint32_t attachment=MEM32(body+0x1c);
+        for (int j=0;j<5;j++) {
+            if (attachment<0x80000000u || attachment>=0x83ffff00u ||
+                (attachment&3) || MEM32(attachment+0x18)!=body) break;
+            float socket_shift=0;
+            /* USA third-person gun mesh, excluding unrelated children. */
+            if (MEM32(attachment)==0x323df8)
+                socket_shift=lan_mount_step(&mounts[i][j],actor,life,attachment,now,
+                                            z,MEMF(attachment+0x68)-raw_z,
+                                            netplay_jump_pressed(i));
+            shift_draw_node(attachment,x,y,dx,dy,dz+socket_shift,angle);
+            attachment=MEM32(attachment+0x24);
+        }
+    }
+}
+
+/* The registration input at 3F32DC is scratch storage, reused for
+ * successive shots. Track the mixer's actual pooled copies instead.
+ * Both hooks run inside the guest mixer. Never dereference a saved
+ * emitter address: only the native live-list walk supplies that address. */
+typedef struct {
+    uint32_t copy,actor,gun,life;
+    unsigned seat;
+} OnlineGunVoice;
+static OnlineGunVoice gun_voices[256];
+static unsigned gun_voice_count;
+
+static uint32_t online_gun(uint32_t actor)
+{
+    if (actor<0x80000000u || actor>=0x83fff000u) return 0;
+    uint32_t soldier=MEM32(actor+0x1cc);
+    if (soldier<0x80000000u || soldier>=0x83ffe000u) return 0;
+    return MEM32(soldier+0x1128);
+}
+
+/* Only resolve primary pickups present in this map's USA weapon table.
+ * Never accept a guest pointer, inventory index or slot from another peer. */
+static uint32_t online_primary_definition(uint32_t id)
+{
+    switch (id) {
+    case 0x9b42a47b: case 0x3d07d75c: case 0x668b0716: case 0xd0ce0389:
+    case 0xad8567e5: case 0x214a404a: case 0x1aa20fe4: case 0xa0aebb04:
+    case 0x884f2c3d: case 0x5d2ec45c: case 0xcae6f38c: case 0x848eca3a:
+    case 0x28bef24b: break;
+    default: return 0;
+    }
+    uint32_t db=MEM32(0x3db654);
+    if (db<0x80000000u || db>=0x83fff000u) return 0;
+    uint32_t row=MEM32(db+0x20c), count=MEM32(db+0x210);
+    if (count>64 || row<0x80000000u || row>0x84000000u-count*0x164) return 0;
+    for (;count;--count,row+=0x164)
+        if (MEM32(row)==id) return MEM32(row);
+    return 0;
+}
+
+static void game_sync_remote_weapon(unsigned seat,uint32_t actor)
+{
+    extern uint32_t netplay_remote_weapon(unsigned,uint32_t);
+    if (!online_gun(actor) || !(MEMF(actor+0x3b0)>0) ||
+        MEM8(actor+0x1f8) || MEM8(actor+0x1f9)) return;
+    uint32_t held=MEM32(actor+0x1cc);
+    if (held!=MEM32(actor+0x1d0) && held!=MEM32(actor+0x1d4)) return;
+    uint32_t wanted=netplay_remote_weapon(seat,MEM32(held+0x1120));
+    if (!wanted) return;
+
+    /* A holstered primary can be replaced immediately. Re-read the vector
+     * after pickup, leaving an animated replacement to the game. */
+    for (int pass=0;pass<2;pass++) {
+        uint32_t start=MEM32(actor+0x1fc),end=MEM32(actor+0x200);
+        if (start<0x80000000u || end>0x84000000u || end<=start ||
+            end-start>64 || ((start|end)&3)) return;
+        int primary=0;
+        for (uint32_t pos=start;pos<end;pos+=4) {
+            uint32_t item=MEM32(pos);
+            if (item<0x80000000u || item>=0x83ffe000u) return;
+            if (item==MEM32(actor+0x1d0)) primary=1;
+            if (MEM32(item+0x1120)!=wanted) continue;
+            if (item==MEM32(actor+0x1cc) ||
+                (item!=MEM32(actor+0x1d0) && item!=MEM32(actor+0x1d4))) return;
+            uint32_t a=eax,c=ecx,d=edx;
+            ecx=actor;
+            PUSH32(esp,(pos-start)/4);
+            PUSH32(esp,0x1237c5);
+            RECOMP_ABI_CALL(0x00115A80u,sub_00115A80);
+            eax=a; ecx=c; edx=d;
+            return;
+        }
+        if (pass || !primary) return;
+        uint32_t definition=online_primary_definition(wanted);
+        if (!definition) return;
+        uint32_t a=eax,c=ecx,d=edx;
+        ecx=actor;
+        PUSH32(esp,0xffffffffu);
+        PUSH32(esp,1);
+        PUSH32(esp,definition);
+        PUSH32(esp,0x1237c5);
+        RECOMP_ABI_CALL(0x001234D0u,sub_001234D0);
+        eax=a; ecx=c; edx=d;
+        if (MEM8(actor+0x1f9)) return;
+    }
+}
+
+void game_bind_gun_voice(uint32_t copy,uint32_t sp)
+{
+    /* Every new registration invalidates the previous pool occupant,
+     * including music, footsteps and other non-weapon sounds. */
+    for (unsigned j=0;j<gun_voice_count;j++) {
+        if (gun_voices[j].copy!=copy) continue;
+        gun_voices[j]=gun_voices[--gun_voice_count];
+        break;
+    }
+    extern int netplay_seats,netplay_view;
+    if (!netplay_active || !netplay_view || MEM32(sp)!=0x1B142B ||
+        MEM32(sp+0x1c)!=0x14321D || gun_voice_count>=256) return;
+    uint32_t gun=MEM32(sp+0x28);
+    if (!gun) return;
+    for (int i=0;i<netplay_seats;i++) {
+        uint32_t actor=game_online_actor(i);
+        if (online_gun(actor)!=gun) continue;
+        gun_voices[gun_voice_count++]=(OnlineGunVoice){copy,actor,gun,netplay_voice_life(i),i};
+        return;
+    }
+}
+
+void game_check_gun_voice(uint32_t copy)
+{
+    for (unsigned j=0;j<gun_voice_count;j++) {
+        OnlineGunVoice v=gun_voices[j];
+        if (v.copy!=copy) continue;
+        if (!MEM8(copy+0x44)) {
+            if (v.life && v.life==netplay_voice_life(v.seat) &&
+                game_online_actor(v.seat)==v.actor && online_gun(v.actor)==v.gun &&
+                MEMF(v.actor+0x3B0)>0) return;
+            /* 1B1272 will stop the backing voice, release its references
+             * and unlink this entry through the native cleanup path. */
+            MEM8(copy+0x44)=1;
+        }
+        gun_voices[j]=gun_voices[--gun_voice_count];
+        return;
+    }
+}
+
+/* USA emitter registration. The split-screen mixer submits first-person
+ * layers for every controller, even after localizing the 3D listener.
+ * Only match known submission sites and positive player ownership. */
+void game_listener_emitter(uint32_t sp)
+{
+    if (!g_lan_listener || MEM32(sp)!=0x1B142B) return;
+    uint32_t local=lan_local_actor(0);
+    if (!local) return;
+    uint32_t site=MEM32(sp+0x1c);
+    if (site!=0x14321D && site!=0x149F83 && site!=0x1437BB) return;
+    uint32_t owner=MEM32(sp+0x28);
+    for (unsigned i=0;i<4 && i<MEM32(0x3E8D54);++i) {
+        uint32_t actor=MEM32(0x3E8D08+i*4);
+        if (actor==local || actor<0x80000000u || actor>=0x83FFF000u) continue;
+        if (site==0x1437BB) {
+            /* Movement and stop cues save the actor in different slots. */
+            if (owner!=actor && MEM32(sp+0x24)!=actor) continue;
+            if (MEM32(sp+0x50)==0x11572C && MEM32(sp+0x24)==actor) {
+                uint32_t emitter=MEM32(sp+4);
+                if (!MEM32(emitter+0x48)) online_step_position(emitter,actor);
+                return;
+            }
+        } else {
+            uint32_t soldier=MEM32(actor+0x1CC);
+            if (soldier<0x80000000u || soldier>=0x83FFE000u) continue;
+            if (site==0x14321D) {
+                if (!owner || owner!=MEM32(soldier+0x1128)) continue;
+                /* Keep the opponent's report audible, without the full-volume
+                 * first-person mix. Both initial and current gain are cached. */
+                float dx=MEMF(actor+0x90)-MEMF(local+0x90);
+                float dy=MEMF(actor+0x94)-MEMF(local+0x94);
+                float dz=MEMF(actor+0x98)-MEMF(local+0x98);
+                float distance=sqrtf(dx*dx+dy*dy+dz*dz);
+                if (!isfinite(distance)) return;
+                float gain=.65f/(1.f+distance/30.f);
+                uint32_t emitter=MEM32(sp+4);
+                MEMF(emitter+0x10)*=gain;
+                MEMF(emitter+0x1C)*=gain;
+                return;
+            }
+            /* Aim and weapon changes use a separate animation object.
+             * Its caller saves the current soldier's embedded interface. */
+            if (owner!=soldier && !(MEM32(sp+0x34)==0x149627 &&
+                                    MEM32(sp+0x50)==soldier+8)) continue;
+        }
+        /* Use the guest stop flag. Keep registration and cleanup balanced. */
+        uint32_t emitter=MEM32(sp+4);
+        MEM8(emitter+0x44)=1;
+        return;
+    }
+}
 
 /* MENU ANIMATIONS (Recomp Settings "Menu animations", ini menu_anim, env RECOMP_MENU_ANIM): 0 Original, 1 Fast (x4), 2 Instant (x16).
  * The multiplier is applied to the frame time in game_patch_000137C0 while a menu is up. Default Instant. */
@@ -323,9 +769,115 @@ static int pause_unfocused_wait(void)
 void game_patch_000137C0(void)
 {
     static uint64_t last_tick;
-    int fps = patch_fps();
+    extern void net_menu_frame(void);
+    extern void netplay_exit_frame(void);
+    netplay_exit_frame();
+#ifdef _WIN32
+    extern int netplay_exit_pending(void);
+    extern volatile LONG g_online_return;
+#endif
+    net_menu_frame();
+#ifdef _WIN32
+    extern volatile LONG g_online_audio;
+    g_online_audio = netplay_active || netplay_exit_pending();
+#endif
+    extern volatile LONG g_netplay_view;
+    extern int netplay_render_view(void);
+    int fps = netplay_active ? 60 : patch_fps();
+    if (netplay_active) {
+        extern int netplay_view;
+        extern void netplay_order(volatile float *,volatile float *);
+        uint32_t first=MEM32(0x3E8D08), second=MEM32(0x3E8D0C);
+        if (first>=0x80000000u && first<0x83fffc00u && second>=0x80000000u && second<0x83fffc00u)
+            netplay_order(&MEMF(first+0x90),&MEMF(second+0x90));
+        extern int netplay_seats;
+        if (netplay_seats>=3) {
+            extern void netplay_order_four(volatile float **);
+            volatile float *xyz[4]={0};
+            for (int i=0;i<netplay_seats;i++) {
+                uint32_t pc=game_online_actor(i);
+                if (pc>=0x80000000u && pc<0x83fffc00u) xyz[i]=&MEMF(pc+0x90);
+            }
+            netplay_order_four(xyz);
+        }
+        /* USA MP_Stats (0x175376) resolves each controller via +0x9c
+         * (0x1142e0). The team thunk at 0x122320 reads the same index.
+         * Only the running match block is eligible, never saved totals. */
+        uint32_t profile=MEM32(0x3888c0), indexes[4]={0}, seen=0;
+        memset(&netplay_local_scores,0,sizeof netplay_local_scores);
+        if (netplay_view && profile==0x3864d8 && MEM8(profile+0x1ed0)==netplay_seats &&
+            (MEM8(profile+0x1ed4)&0x10)) {
+            netplay_local_scores.teams=!!(MEM8(profile+0x1ed4)&0x20);
+            for (int i=0;i<netplay_seats;i++) {
+                uint32_t pc=game_online_actor(i);
+                if (pc<0x80000000 || pc>0x83fffb00 || MEM32(pc)!=0x319950) break;
+                uint32_t id=MEM32(pc+0x424);
+                if (id>=4 || (seen&(1u<<id))) break;
+                seen|=1u<<id;
+                indexes[i]=profile+0x1fbc+16*id;
+                LanScore *r=&netplay_local_scores.row[i];
+                r->kills=MEM32(indexes[i]);
+                r->deaths=MEM32(indexes[i]+4);
+                r->points=MEM32(indexes[i]+8);
+                r->score=MEM32(indexes[i]+12);
+                if (netplay_local_scores.teams)
+                    netplay_local_scores.team[i]=MEM8(profile+0x1e91+16*id);
+                if (i+1==netplay_seats) netplay_local_scores.valid=1;
+            }
+            if (netplay_local_scores.teams) for (int i=0;i<2;i++)
+                netplay_local_scores.team_score[i]=MEM32(profile+0x1fac+i*4);
+        }
+        netplay_frame();
+        game_online_hits();
+        /* Use the same set-health call as the game's own player command
+         * at 0015C0FD. No address or function ID comes from the wire. */
+        extern int netplay_take_teleport(unsigned,volatile float *);
+        extern int netplay_take_death(unsigned,volatile float *);
+        for (unsigned seat=0;seat<netplay_seats;seat++) {
+            uint32_t obj=game_online_actor(seat);
+            if (obj<0x80000000u || obj>=0x83fffbf0u) continue;
+            game_sync_remote_weapon(seat,obj);
+            /* Use the USA teleport routine. It moves the physics controller
+             * at +384 to the feet at +90, clears velocity, and updates both
+             * movement references. Writing only the feet sweeps through walls. */
+            if (netplay_take_teleport(seat,&MEMF(obj+0x90))) {
+                uint32_t save_a=eax, save_c=ecx, save_d=edx;
+                ecx=obj;
+                PUSH32(esp,0x0011F141u);
+                RECOMP_ABI_CALL(0x00119E30u, sub_00119E30);
+                eax=save_a; ecx=save_c; edx=save_d;
+            }
+            if (!netplay_take_death(seat,&MEMF(obj+0x3B0))) continue;
+            uint32_t vt=MEM32(obj);
+            if (vt<0x2FE5C0u || vt>=0x3554C0u) continue;
+            uint32_t sv_eax=eax, sv_ecx=ecx, sv_edx=edx;
+            uint32_t _icall_esp=g_esp;
+            ecx=obj;
+            PUSH32(esp,0);
+            PUSH32(esp,0x0015C109u);
+            RECOMP_ICALL_SAFE_AT(MEM32(vt+0x50),_icall_esp,0x0015C106u);
+            eax=sv_eax; ecx=sv_ecx; edx=sv_edx;
+        }
+        if (netplay_active && netplay_view && netplay_apply_scores && netplay_local_scores.valid &&
+            netplay_match_scores.teams==netplay_local_scores.teams && MEM32(0x3888c0)==profile) {
+            for (int i=0;i<netplay_seats;i++) {
+                const LanScore *r=&netplay_match_scores.row[i];
+                MEM32(indexes[i])=r->kills;
+                MEM32(indexes[i]+4)=r->deaths;
+                MEM32(indexes[i]+8)=r->points;
+                MEM32(indexes[i]+12)=r->score;
+            }
+            if (netplay_local_scores.teams) for (int i=0;i<2;i++)
+                MEM32(profile+0x1fac+i*4)=netplay_match_scores.team_score[i];
+        }
+    }
+    /* netplay_frame can detach synchronously. Publish the return guard
+     * before the first guest render on that very same frame. */
+    InterlockedExchange(&g_online_return, netplay_exit_pending());
+    InterlockedExchange(&g_netplay_view, netplay_render_view());
+    if (!g_netplay_view) g_lan_listener=g_lan_actor_order=0;
     g_game_frames++;
-    if (pause_unfocused_wait()) {                        /* the wait must not show up as one huge frame */
+    if (!netplay_active && pause_unfocused_wait()) {                        /* the wait must not show up as one huge frame */
         if (fps)
             last_tick = patch_tick(fps) - 1;
         MEM32(0x38DC6C) = MEM32(0x38DC8C) - 1;
@@ -437,6 +989,19 @@ loc_000137CC: ;
 
 loc_000137D1: ;
     if (fps) {                         /* PATCH: one tick of the host clock */
+        if (g_proton_pacing && last_tick) {
+            /* Sleep through the coarse portion of the remaining frame.
+             * The original counter and back-edge checks finish the wait. */
+            LARGE_INTEGER freq, now;
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&now);
+            uint64_t deadline = (last_tick+1)/fps * freq.QuadPart
+                + ((last_tick+1)%fps * freq.QuadPart + fps-1)/fps;
+            if (deadline > (uint64_t)now.QuadPart) {
+                uint64_t ms=(deadline-now.QuadPart)*1000/freq.QuadPart;
+                if (ms>=2 && ms<=17) xbox_GuestFrameSleep((DWORD)ms-1);
+            }
+        }
         while (patch_tick(fps) - last_tick < 1) {
             RECOMP_BACK_EDGE(0x000137EAu);
             YieldProcessor();
@@ -473,7 +1038,13 @@ loc_00013807: ;
 loc_0001380D: ;
     if (fps) {                         /* PATCH: the step in host ticks */
         uint64_t now = patch_tick(fps);
-        eax = last_tick && now > last_tick ? (uint32_t)(now - last_tick) : 1u;
+        extern int netplay_view;
+        eax = (!netplay_active || netplay_view) && last_tick && now > last_tick
+              ? (uint32_t)(now - last_tick) : 1u;
+        /* Advance slow LAN frames in real time, bounding a stall after loading. */
+        extern unsigned netplay_elapsed;
+        if (netplay_active && netplay_view && netplay_elapsed) eax=netplay_elapsed;
+        if (netplay_active && eax>6) eax=6;
         last_tick = now;
         MEM32(0x38DC6C) = MEM32(0x38DC8C);
         POP32(esp, esi);
@@ -2411,7 +2982,7 @@ static void emitter_reap(void)
              * nearest, so stop the FARTHEST first (only those beyond RECOMP_SOUND_RESCUE_FAR, default 40 units) and leave the
              * ambient/dialogue stand-ins near the player alone. The oldest-first passes below take whatever is still needed. */
             static float far_min = -1.0f;
-            uint32_t cam = MEM32(0x3E8D08);
+            uint32_t cam = lan_local_actor(MEM32(0x3E8D08));
             if (far_min < 0.0f) {
                 const char *e = getenv("RECOMP_SOUND_RESCUE_FAR");
                 far_min = (e && atof(e) > 0.0) ? (float)atof(e) : 40.0f;
@@ -2711,6 +3282,10 @@ static uint32_t s_p1;
 
 static int look_is_p1(uint32_t self)
 {
+    /* Pointer order is unrelated to the selected online controller.
+     * Keep first-person movement, breathing and weapon helpers together. */
+    if (netplay_active && g_lan_listener)
+        return self == lan_local_actor(0);
     DWORD now = GetTickCount();
     unsigned i, free_slot = 4;
     uint32_t low = 0;
@@ -2770,6 +3345,21 @@ float game_aim_pull_boost(uint32_t chr)
 static void aim_inject_yaw(void)
 {
     float dyaw, dpitch, k;
+    if (netplay_active) {
+        extern void netplay_track(volatile float *, volatile float *, volatile float *);
+        extern void netplay_stats(volatile float *, volatile float *, volatile uint32_t *, uint32_t);
+        netplay_track(&MEMF(ecx + 0x90), &MEMF(ecx + 0x108), &MEMF(ecx + 0x110));
+        uint32_t sol = MEM32(ecx + 0x1CC);
+        uint32_t gun = sol >= 0x80000000u && sol < 0x83ffe000u ? MEM32(sol + 0x1128) : 0;
+        int armed = gun >= 0x80000000u && gun < 0x83fffe00u;
+        /* sub_001890F0 copies the definition hash from row+0x18.
+         * The vtable is identical for different weapon types. */
+        netplay_stats(&MEMF(ecx + 0x3B0), &MEMF(ecx + 0x3B4),
+                      armed ? &MEM32(gun + 0x1CC) : NULL, armed ? MEM32(gun + 0x1E8) : 0);
+        /* The inventory definition is distinct from the projectile ID. */
+        extern void netplay_equipped(uint32_t);
+        netplay_equipped(armed ? MEM32(sol+0x1120) : 0);
+    }
     aim_log(ecx);
     s_aim_pitch = 0.0f;
     if (!look_is_p1(ecx))               /* the mouse is player 1's alone */
@@ -7745,6 +8335,54 @@ static void team_probe(uint32_t sp, uint32_t owner)
             row >= 0x80000000u ? (double)shot_f(row + 8) : 0.0, MEM32(game_pc_val + 0xD8));
 }
 
+/* The simulation can spawn shots for any seat, including on a worker
+ * without a local camera. Use the shooter's native angles and controller,
+ * never the viewing player's scope state. Leave hip fire and throws alone. */
+void game_online_shot(uint32_t sp)
+{
+    extern int netplay_view, netplay_seats, netplay_aiming(unsigned);
+    if (!netplay_active || !netplay_view) return;
+    /* USA 183CA7 copies the second argument to projectile +E4.
+     * Record it before any optional ADS, speed or trajectory gates. */
+    extern void netplay_launch(unsigned,uint32_t);
+    for (int i=0;i<netplay_seats;i++) {
+        uint32_t actor=game_online_actor(i);
+        if (actor>=0x80000000u && actor<0x83fffc00u && MEM32(sp+0x24)-actor<0x100u) {
+            netplay_launch(i,MEM32(sp+8));
+            break;
+        }
+    }
+    if (aim_mode()<2) return;
+    float speed=shot_f(sp+0x18);
+    uint32_t owner=MEM32(sp+0x24), dir=MEM32(sp+0x14);
+    uint32_t row=MEM32(sp+0xC);
+    /* MP SMG speed is 5, also used by throws. Check the ballistics
+     * range rather than using the campaign speed threshold alone. */
+    if (row<0x1000u || dir<0x1000u || !(speed>.5f && speed<50.f)) return;
+    float range=shot_f(row+0x14);
+    if (!(range>0 && range<250.f)) return;
+    for (int i=0;i<netplay_seats;i++) {
+        uint32_t pc=game_online_actor(i);
+        if (pc<0x80000000u || pc>=0x83fffc00u || owner-pc>=0x100u) continue;
+        extern int netplay_shot_angles(unsigned, float *, float *);
+        float sample_pitch, sample_yaw;
+        int sampled=netplay_shot_angles(i,&sample_pitch,&sample_yaw);
+        if (!sampled && !netplay_aiming(i)) return;
+        float pitch=shot_f(pc+0x108), kick=shot_f(pc+0x14C);
+        float yaw=shot_f(pc+0x110)+1.5707963f;
+        /* The camera was sampled before this shot's recoil was applied. */
+        if (sampled) { pitch=sample_pitch; yaw=sample_yaw+1.5707963f; kick=0; }
+        if (!(fabsf(pitch)<1.57f && kick>=0 && kick<.5f && isfinite(yaw))) return;
+        float c=cosf(pitch-kick);
+        float x=c*cosf(yaw), y=c*sinf(yaw), z=sinf(pitch-kick);
+        if (!(x*shot_f(dir)+y*shot_f(dir+4)+z*shot_f(dir+8)>.96f)) return;
+        MEMF(dir)=x;
+        MEMF(dir+4)=y;
+        MEMF(dir+8)=z;
+        return;
+    }
+}
+
 /* MMG BELT LIMIT, the shot side (state and poll above, next to aimreload_poll): called for every bullet the game spawns. The mounted
  * MG42's bullets have row id B179C6C4 and the player object as owner; each one is counted against the gun he stands at. The first
  * mount of a gun and every 50th shot are logged, and the moment a belt is spent. The held weapon object of a mounted gun is its own
@@ -8147,7 +8785,7 @@ void game_screen_blood(float hx, float hy, float hz)
     static int inited;
     static float range = 3.0f;
     static int logged;
-    uint32_t cam = MEM32(0x3E8D08);
+    uint32_t cam = lan_local_actor(MEM32(0x3E8D08));
     float cx, cy, cz, dx, dy, dz, d;
     if (!inited) {
         const char *e = getenv("RECOMP_SCREENFX_DIST");

@@ -2294,8 +2294,10 @@ static const char k_hlsl_prog[] =
 "  // ultrawide HUD: df.w = k > 0 squeezes the batch's x by k around the centre, hud.x moves the whole batch (the CPU chose its\n"
 "  // edge from where the batch is). Vertices on the very edge (a full-screen quad) stay, so fades and tints still cover it all\n"
 "  if (df.w > 0 && P.x > 0.5 && P.x < 639.5) P.x = (0.5 + (P.x / 640.0 - 0.5) * df.w + hud.x) * 640.0;\n"
+"  if (df.w < 0 && hud.z > 0 && hud.w == 0) P.x = (P.x + hud.y) * 0.5;\n"
+"  if (df.w < 0 && (hud.w == 0 || abs(P.y-hud.x)<119.5)) P.y = hud.x + (P.y - hud.x) * (-df.w);\n"
 "  // co-op split HUD: hud.y > 0 squeezes y into one player's half (hud.z = where the half starts), full-screen quads included\n"
-"  if (hud.y > 0) P.y = (hud.z + P.y / 480.0 * hud.y) * 480.0;\n"
+"  if (df.w >= 0 && hud.y > 0) P.y = (hud.z + P.y / 480.0 * hud.y) * 480.0;\n"
 "  P.x *= df.x; P.y *= df.y;\n"
 "  VOP v;\n"
 "  float w = P.w;\n"
@@ -2819,6 +2821,89 @@ static int geo_place(Nv2aGpuGeo *g)
  * (recomp_wide_frame); menus, the pause screen and anything else stay 16:9. RECOMP_ASPECT = "21:9", "2.37", or "auto"
  * (the window's shape, from what the presenters report; before the first frame the monitor's). Shapes at or under 16:9 mean
  * off (a taller window never narrows the view); the widest is 32:9. */
+volatile LONG g_netplay_view;
+volatile LONG g_online_return;
+
+/* Read from the guest attributes, never from write-combined GPU memory.
+ * Classify the actual four corners, independent of vertex order. The
+ * guest uses both strips and triangle lists, with or without dividers.
+ * A full scissor alone does not imply a full-screen effect. */
+static int online_rect(long view,const float (*src)[4],unsigned count,
+                       unsigned stride,unsigned attr,int normalized)
+{
+    if ((count!=4 && count!=6) || (view!=1 && view!=2 && (view<5 || view>8))) return 0;
+    float l=640,r=0,t=480,b=0;
+    for (unsigned i=0;i<count;i++) {
+        const float *p=src[i*stride+attr];
+        float x=p[0]*(normalized ? 640.f : 1.f), y=p[1]*(normalized ? 480.f : 1.f);
+        if (!(x>=0 && x<=640 && y>=0 && y<=480)) return 0;
+        if (x<l) l=x;
+        if (x>r) r=x;
+        if (y<t) t=y;
+        if (y>b) b=y;
+    }
+    /* A 241/480 normalized coordinate can round to 240.99998. */
+    int bottom=fabsf(t-240)<.001f || fabsf(t-241)<.001f;
+    int right=fabsf(l-320)<.001f || fabsf(l-321)<.001f;
+    if (!(bottom ? b==480 : t==0 && (fabsf(b-239)<.001f || fabsf(b-240)<.001f))) return 0;
+    if (view>=5) {
+        if (!(right ? r==640 : l==0 && (fabsf(r-319)<.001f || fabsf(r-320)<.001f))) return 0;
+    } else if (l!=0 || r!=640) return 0;
+    unsigned corners=0;
+    for (unsigned i=0;i<count;i++) {
+        const float *p=src[i*stride+attr];
+        float x=p[0]*(normalized ? 640.f : 1.f), y=p[1]*(normalized ? 480.f : 1.f);
+        if ((x!=l && x!=r) || (y!=t && y!=b)) return 0;
+        corners|=1u<<((x==r)+2*(y==b));
+    }
+    return corners==15 ? (view>=5 ? 5+right+2*bottom : 1+bottom) : 0;
+}
+
+static void expand_online_rect(long view,const float (*src)[4],float (*dst)[4],
+                               unsigned count,unsigned stride,unsigned attr,int normalized)
+{
+    if (!view || online_rect(view,src,count,stride,attr,normalized)!=view) return;
+    float w=normalized ? 1.f : 640.f, h=normalized ? 1.f : 480.f;
+    float midx=(view<=2 ? .5f : view==6 || view==8 ? .75f : .25f)*w;
+    float midy=(view==2 || view>=7 ? .75f : .25f)*h;
+    for (unsigned i=0;i<count;i++) {
+        unsigned n=i*stride+attr;
+        dst[n][0]=src[n][0]>midx ? w : 0;
+        dst[n][1]=src[n][1]>midy ? h : 0;
+    }
+}
+
+/* The native 4:3 sight is a single neutral-grey textured quad. In a
+ * half view the game crops 480 rows around the 239-row optical centre.
+ * In quarters it fits the whole mask into 319x239. Identify the mask
+ * independently of input focus and the campaign weapon-name table. */
+static int online_scope_quad(const float (*src)[4],float (*dst)[4],
+                             unsigned width,unsigned height,float aspect)
+{
+    if ((width!=640 && width!=319) || height!=239 || !(aspect>=1.f && aspect<=5.f)) return 0;
+    float half=width==640 ? 240.f : height*.5f;
+    float cy=height*.5f;
+    unsigned corners=0, uv=0;
+    for (unsigned i=0;i<4;i++) {
+        const float *p=src[3*i], *colour=src[3*i+1], *tc=src[3*i+2];
+        if ((p[0]!=0 && p[0]!=width) || fabsf(p[1]-cy)!=half) return 0;
+        for (unsigned j=0;j<3;j++)
+            if (!(fabsf(colour[j]-.5f)<.004f)) return 0;
+        for (unsigned j=0;j<2;j++)
+            if (!(fabsf(fabsf(tc[j]-.5f)-.5f)<.005f)) return 0;
+        corners|=1u<<((p[0]>0)+2*(p[1]>cy));
+        uv|=1u<<((tc[0]>.5f)+2*(tc[1]>.5f));
+    }
+    if (corners!=15 || uv!=15) return 0;
+    /* A player viewport is doubled in Y and, in quarters, also X.
+     * Preserve the texture orientation. Centre on the final viewport,
+     * including the one-pixel offset on the far side of a divider. */
+    float radius=120.f*aspect*.75f;
+    for (unsigned i=0;i<4;i++)
+        dst[3*i][1]=cy+(src[3*i][1]>cy ? radius : -radius);
+    return 1;
+}
+
 static float s_wide_fixed = -1.0f;                  /* -1 not read, 0 none, > 0 fixed */
 static int s_wide_auto;
 static volatile float s_client_asp;                 /* the window's client shape, as the presenters last saw it */
@@ -2828,6 +2913,14 @@ static int (*volatile s_wide_gate)(void);           /* 0 = no wide picture now (
 
 #define WIDE_MIN_ASPECT 1.80f
 #define WIDE_MAX_ASPECT 3.60f
+
+/* 16:10 uses the same projection path as ultrawide. Keep the native
+ * widescreen fallback for 4:3 and ordinary 16:9 window sizes. */
+static float gameplay_aspect(float a)
+{
+    if (a > 1.599f && a < 1.601f) return 1.6f;
+    return a < WIDE_MIN_ASPECT ? 0.0f : a > WIDE_MAX_ASPECT ? WIDE_MAX_ASPECT : a;
+}
 
 static void wide_read(void)
 {
@@ -2842,7 +2935,14 @@ static void wide_read(void)
         a = w / h;
     else
         a = (float)atof(e);
-    s_wide_fixed = a < WIDE_MIN_ASPECT ? 0.0f : a > WIDE_MAX_ASPECT ? WIDE_MAX_ASPECT : a;
+    s_wide_fixed = gameplay_aspect(a);
+}
+
+/* Zero restores the startup setting, including custom ratios. */
+static volatile LONG s_aspect_selection;
+void recomp_wide_select(int mode)
+{
+    InterlockedExchange(&s_aspect_selection,mode);
 }
 
 /* The configured gameplay shape: 0 = plain 16:9. */
@@ -2851,14 +2951,18 @@ float recomp_wide_target(void)
     float a;
     if (s_wide_fixed < 0.0f)
         wide_read();
-    if (!s_wide_auto)
+    LONG mode=s_aspect_selection;
+    if (mode==4) return 1.6f;
+    if (mode==2) return 21.f/9.f;
+    if (mode==1) return 0.f;
+    if (mode!=3 && !s_wide_auto)
         return s_wide_fixed;
     a = s_client_asp;
     if (a <= 0.0f) {
         int mw = GetSystemMetrics(SM_CXSCREEN), mh = GetSystemMetrics(SM_CYSCREEN);
         a = mh > 0 ? (float)mw / (float)mh : 0.0f;
     }
-    return a < WIDE_MIN_ASPECT ? 0.0f : a > WIDE_MAX_ASPECT ? WIDE_MAX_ASPECT : a;
+    return gameplay_aspect(a);
 }
 
 void recomp_wide_set_gate(int (*gate)(void)) { s_wide_gate = gate; }
@@ -2886,6 +2990,8 @@ float recomp_present_aspect(float dflt)
 float recomp_wide_hud_k(void)
 {
     float a = recomp_present_aspect(0.0f);
+    if (g_netplay_view) return a == 1.6f ? -0.45f : -0.5f;
+    if (a == 1.6f) return (16.f / 9.f) / a;
     return a > 16.0f / 9.0f + 0.01f ? (16.0f / 9.0f) / a : 0.0f;
 }
 
@@ -2904,7 +3010,7 @@ static void scale_init(void)
     if (r && sscanf(r, "%ux%u", &rw, &rh) == 2 && rw >= 640 && rh >= 480
         && rw <= 640 * 8 && rh <= 480 * 8) {
         float wt = recomp_wide_target();
-        if (wt > 0.0f && fabsf((float)rw / (float)rh - 16.0f / 9.0f) < 0.05f) {
+        if (wt > 1.8f && fabsf((float)rw / (float)rh - 16.0f / 9.0f) < 0.05f) {
             /* a 16:9 resolution with ultrawide on: same height, the width of the wider picture (the surface is the
              * gameplay picture; menus show it squeezed into 16:9) */
             unsigned nw = (unsigned)((float)rh * wt + 0.5f);
@@ -4165,7 +4271,7 @@ static void bind_check(void)
         fprintf(stderr, "[CHECK-BIND] %u draws checked, %u differ\n", checks, bad);
 }
 
-static void set_target(GpuSurf *s, GpuDepth *z)
+static void set_target(GpuSurf *s, GpuDepth *z, int camera)
 {
     ID3D11DepthStencilView *dsv = z ? z->dsv : NULL;
     if (!s_bind.target || s_bind.rtv != s->rtv || s_bind.dsv != dsv) {
@@ -4176,19 +4282,21 @@ static void set_target(GpuSurf *s, GpuDepth *z)
         s_bind.dsv = dsv;
         s_bind.srvs = 0;
     }
-    if (!s_bind.vp || s_bind.vp_w != SC_W(s->d.width)
-        || s_bind.vp_h != SC_H(s->d.height)) {
+    static int last_camera;
+    if (camera != last_camera || !s_bind.vp || s_bind.vp_w != SC_W(s->d.width)*(camera>=5 ? 2 : 1)
+        || s_bind.vp_h != SC_H(s->d.height)*(camera ? 2 : 1)) {
         D3D11_VIEWPORT vp;
-        vp.TopLeftX = 0;
-        vp.TopLeftY = 0;
-        vp.Width = (float)SC_W(s->d.width);
-        vp.Height = (float)SC_H(s->d.height);
+        vp.TopLeftX = camera==6 || camera==8 ? -(float)SC_W(s->d.width) : 0;
+        last_camera = camera;
+        vp.TopLeftY = camera==2 || camera>=7 ? -(float)SC_H(s->d.height) : 0;
+        vp.Width = (float)SC_W(s->d.width) * (camera>=5 ? 2 : 1);
+        vp.Height = (float)SC_H(s->d.height) * (camera ? 2 : 1);
         vp.MinDepth = 0;
         vp.MaxDepth = 1;
         ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
         s_bind.vp = 1;
-        s_bind.vp_w = SC_W(s->d.width);
-        s_bind.vp_h = SC_H(s->d.height);
+        s_bind.vp_w = (UINT)vp.Width;
+        s_bind.vp_h = (UINT)vp.Height;
     }
 }
 
@@ -6858,6 +6966,54 @@ static void draw_common(const Nv2aGpuState *st, const Nv2aGpuVertex *v,
         bytes = nverts * pg->nused * 16u;
     if (s_on <= 0 || !nverts || bytes > (pg ? GPU_VIN_BYTES : s_vb_bytes))
         { g_dbg_dret = 1; return; }
+    /* Viewport transform before rasterization. The guest still updates both
+     * players, but only the local world, weapon and HUD reach the GPU. */
+    int camera = 0;
+    LONG local = g_netplay_view;
+    int overlay=0, optical=0;
+    /* Skip the final full-frame split dividers. */
+    if (local && st->clip_w==640 && st->clip_h==480 && nverts>=2 && nverts<=6 &&
+        (!pg || pg->slot[0]<pg->nused)) {
+        float left=640,right=0,top=480,bottom=0;
+        for (unsigned i=0;i<nverts;i++) {
+            const float *pos=pg ? pg->vin[i*pg->nused+pg->slot[0]] : v[i].pos;
+            if (pos[0]<left) left=pos[0];
+            if (pos[0]>right) right=pos[0];
+            if (pos[1]<top) top=pos[1];
+            if (pos[1]>bottom) bottom=pos[1];
+        }
+        if (local>=5 && bottom-top>=475 && left>=318 && right<=322) return;
+        if (right-left>=635 && top>=238 && bottom<=242) return;
+        /* Blood and flash tints can be drawn in absolute player coordinates
+         * after the scissor has already been restored to the whole display. */
+        if (bottom-top>=238 && bottom-top<=240) {
+            overlay=pg ? online_rect(local,pg->vin,nverts,pg->nused,pg->slot[0],0)
+                       : online_rect(local,(const float (*)[4])v,nverts,sizeof(*v)/16,0,0);
+            if (overlay && overlay!=local) return;
+        }
+    }
+    Nv2aGpuState expanded;
+    if (local && st->clip_w>=318 && st->clip_w<=322 && st->clip_h>=236 && st->clip_h<=242) {
+        camera=5+(st->clip_x>160)+2*(st->clip_y>120);
+        if (g_online_return || camera!=local) return;
+        expanded=*st;
+        expanded.color.width=640;
+        expanded.color.height=480;
+        st=&expanded;
+    } else if (local && st->clip_w==640 && st->clip_h>=236 && st->clip_h<=242) {
+        camera = st->clip_y>120 ? 2 : 1;
+        if (g_online_return || camera != local) return;
+        if (st->color.height<480) {
+            expanded=*st;
+            expanded.color.height=480;
+            st=&expanded;
+        }
+    }
+    /* Keep damage and death feedback. A screen copy now samples the
+     * expanded scene rather than replaying half of the framebuffer. */
+    int screen_copy=local && (nverts==4 || nverts==6) &&
+        st->tex[0].from_surface && st->tex[0].surf_w==640 && st->tex[0].surf_h==480 &&
+        (camera || overlay || (st->clip_w==256 && st->clip_h==256));
     s = surf_get(&st->color);
     if (!s)
         { g_dbg_dret = 2; return; }
@@ -6931,13 +7087,13 @@ static void draw_common(const Nv2aGpuState *st, const Nv2aGpuVertex *v,
         if(!s_pd_mid) fx_scene=s;
         if (s_pd_mid) s_pd_post++; else s_pd_draws++;
     }
-    set_target(s, z);
+    set_target(s, z, camera);
     {
         D3D11_RECT r;
-        r.left = SC_X(st->clip_x);
-        r.top = SC_Y(st->clip_y);
-        r.right = SC_X(st->clip_x + st->clip_w);
-        r.bottom = SC_Y(st->clip_y + st->clip_h);
+        r.left = camera>=5 ? 0 : SC_X(st->clip_x);
+        r.top = camera ? 0 : SC_Y(st->clip_y);
+        r.right = camera>=5 ? SC_W(s->d.width) : SC_X(st->clip_x + st->clip_w);
+        r.bottom = camera ? SC_H(s->d.height) : SC_Y(st->clip_y + st->clip_h);
         if (!s_bind.sc || memcmp(&r, &s_bind.rect, sizeof r)) {
             ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &r);
             s_bind.sc = 1;
@@ -6978,7 +7134,20 @@ static void draw_common(const Nv2aGpuState *st, const Nv2aGpuVertex *v,
                                            s_vin_pos ? D3D11_MAP_WRITE_NO_OVERWRITE
                                                      : D3D11_MAP_WRITE_DISCARD, 0, &m)))
             { g_dbg_dret = 4; return; }
-        memcpy((uint8_t *)m.pData + s_vin_pos, pg->vin, bytes);
+        uint8_t *upload = (uint8_t *)m.pData + s_vin_pos;
+        memcpy(upload, pg->vin, bytes);
+        if (camera && nverts==4 && pg->nins==9 && pg->nused==3 &&
+            pg->slot[0]==0 && !st->tex[0].from_surface)
+            optical=online_scope_quad(pg->vin,(float (*)[4])upload,st->clip_w,st->clip_h,
+                                       recomp_present_aspect(16.f/9.f));
+        if (overlay)
+            expand_online_rect(local,pg->vin,(float (*)[4])upload,nverts,pg->nused,pg->slot[0],0);
+        if (screen_copy) {
+            for (unsigned j=0;j<pg->nused;j++) {
+                if (j==pg->slot[0]) continue;
+                expand_online_rect(local,pg->vin,(float (*)[4])upload,nverts,pg->nused,j,st->tex[0].normalized);
+            }
+        }
         ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vin, 0);
         }
         PROF_MARK(1);
@@ -7032,10 +7201,17 @@ static void draw_common(const Nv2aGpuState *st, const Nv2aGpuVertex *v,
         dc.df[0] = pg->aa_sx;
         dc.df[1] = pg->aa_sy;
         dc.df[2] = pg->near_o2;
-        dc.df[3] = pg->hud_k;
+        dc.df[3] = optical ? 0.f : pg->hud_k;
         dc.hud[0] = pg->hud_shift;
-        dc.hud[1] = pg->hud_ys;
-        dc.hud[2] = pg->hud_yo;
+        if (dc.df[3] < 0) {
+            dc.hud[1] = pg->hud_anchor_x;
+            dc.hud[2] = camera>=5 ? 1.f : 0.f;
+            dc.hud[3] = pg->scope_mask ? 1.f : 0.f;
+        } else {
+            dc.hud[1] = pg->hud_ys;
+            dc.hud[2] = pg->hud_yo;
+            dc.hud[3] = 0;
+        }
         dc.fogp[0] = pg->fog_param[0];
         dc.fogp[1] = pg->fog_param[1];
         dc.fogp[2] = (pg->fog_enable && g_gpu_rtest != 3) ? 1.0f : 0.0f;
@@ -7060,7 +7236,13 @@ static void draw_common(const Nv2aGpuState *st, const Nv2aGpuVertex *v,
                                            s_vb_pos ? D3D11_MAP_WRITE_NO_OVERWRITE
                                                     : D3D11_MAP_WRITE_DISCARD, 0, &m)))
             { g_dbg_dret = 8; return; }
-        memcpy((uint8_t *)m.pData + s_vb_pos, v, bytes);
+        uint8_t *upload=(uint8_t *)m.pData+s_vb_pos;
+        memcpy(upload,v,bytes);
+        if (overlay)
+            expand_online_rect(local,(const float (*)[4])v,(float (*)[4])upload,nverts,sizeof(*v)/16,0,0);
+        if (screen_copy)
+            expand_online_rect(local,(const float (*)[4])v,(float (*)[4])upload,nverts,sizeof(*v)/16,
+                               offsetof(Nv2aGpuVertex,tex)/16,st->tex[0].normalized);
         ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vb, 0);
         first = s_vb_pos / stride;
         s_vb_pos += bytes;
@@ -7894,6 +8076,21 @@ void nv2a_gpu_clear(const Nv2aGpuSurface *d, uint32_t zeta_va, uint32_t flags,
     GpuSurf *s;
     if (s_on <= 0)
         return;
+    if (g_netplay_view>=5 && h>=478 && x>=318 && x+w<=322) return;
+    if (g_netplay_view && w>=638 && y>=238 && y+h<=242) return;
+    Nv2aGpuSurface full;
+    if (g_netplay_view && w>=318 && w<=322 && h>=236 && h<=242) {
+        if (g_online_return || 5+(x>160)+2*(y>120)!=g_netplay_view) return;
+        full=*d; full.width=w=640; full.height=h=480;
+        d=&full; x=y=0;
+    } else if (g_netplay_view && w==640 && h>=236 && h<=242) {
+        if (g_online_return || (y>120 ? 2 : 1)!=g_netplay_view) return;
+        full=*d;
+        full.height=480;
+        d=&full;
+        h=480;
+        y=0;
+    }
     s = surf_get(d);
     if (!s)
         return;
@@ -8222,7 +8419,7 @@ static const char k_blit_hlsl[] =
     "{\n"
     "    float2 q = float2((id << 1) & 2, id & 2);\n"
     "    p = float4(q * float2(2, -2) + float2(-1, 1), 0, 1);\n"
-    "    uv = q * uvmax.xy;\n"
+    "    uv = q * uvmax.xy + uvmax.zw;\n"
     "}\n"
     "float4 ps(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target\n"
     "{\n"
@@ -8253,7 +8450,7 @@ static const char k_blit_hlsl[] =
     "{\n"
     "    uint tw, th; t.GetDimensions(tw, th);\n"
     "    float2 px = 1.0 / float2(tw, th);\n"
-    "    float2 lo = px * 0.5, hi = uvmax.xy - px * 0.5;\n"
+    "    float2 lo = uvmax.zw + px * 0.5, hi = uvmax.zw + uvmax.xy - px * 0.5;\n"
     "    float3 cM = t.SampleLevel(s, clamp(uv, lo, hi), 0).rgb;\n"
     "    float3 cNW = t.SampleLevel(s, clamp(uv + float2(-1, -1) * px, lo, hi), 0).rgb;\n"
     "    float3 cNE = t.SampleLevel(s, clamp(uv + float2( 1, -1) * px, lo, hi), 0).rgb;\n"
@@ -9543,7 +9740,7 @@ static DWORD WINAPI shot_thread(LPVOID p)
     typedef int (WINAPI *save_fn)(void *, const WCHAR *, const CLSID *, const void *);
     typedef int (WINAPI *disp_fn)(void *);
     static const CLSID png = { 0x557CF406, 0x1A04, 0x11D3, { 0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E } };
-    HMODULE gp = LoadLibraryA("gdiplus.dll");
+    HMODULE gp = LoadLibraryExA("gdiplus.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     int ok = 0;
     if (gp) {
         startup_fn startup = (startup_fn)GetProcAddress(gp, "GdiplusStartup");
@@ -12771,6 +12968,9 @@ int nv2a_gpu_present(uint32_t va, uint32_t logical_w, uint32_t logical_h,
     UINT cw, ch;
     int i;
 
+    /* Keep the last online frame visible while the guest unwinds its
+     * offline menu stack. No intermediate splitscreen page is presented. */
+    if (g_online_return) return 1;
     if (s_on <= 0 || !hwnd || !logical_w || !logical_h || !s_present_state)
         return 0;
     va &= 0x0FFFFFFFu;
@@ -13023,6 +13223,7 @@ void nv2a_gpu_present_stop(void) {}
 void nv2a_gpu_hud_bar(float x, float y, float h, float aspect, float fill)
 { (void)x; (void)y; (void)h; (void)aspect; (void)fill; }
 void nv2a_gpu_hud_hitmark(int kind) { (void)kind; }
+void recomp_wide_select(int mode) { (void)mode; }
 void nv2a_gpu_hud_hitmark_at(int kind, float cy) { (void)kind; (void)cy; }
 void nv2a_gpu_hud_crosshair(float cx, float cy) { (void)cx; (void)cy; }
 void nv2a_gpu_hud_crosshair_split(void) {}

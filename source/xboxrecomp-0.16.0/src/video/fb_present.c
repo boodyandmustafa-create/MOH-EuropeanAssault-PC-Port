@@ -51,6 +51,7 @@ static volatile LONG s_fb_running;
 static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
 static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
 static HWND          s_hwnd;          /* for a presenter on another thread */
+extern volatile LONG g_online_return;
 /* GetTickCount of the last frame the executor put on screen itself, from the
  * GPU (nv2a_gpu_present); while recent, this thread draws nothing, so its
  * GDI blit does not fight the swap chain for the window. */
@@ -164,7 +165,7 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
     LONG next;
     uint32_t bpp, x, y;
 
-    if (!s_fb_running || !fb_va || !pitch)
+    if (g_online_return || !s_fb_running || !fb_va || !pitch)
         return;
     if (getenv("RECOMP_FB_VA"))
         return;                       /* pinned: leave the old path alone */
@@ -299,6 +300,7 @@ volatile LONG g_screenshot_request;     /* F12: save the next presented picture 
 volatile LONG g_exec_dump_req;          /* F12 / F2: the game's render-queue dump of the next frames (recomp_manual.c, [XD] lines) */
 
 /* F8 / F9 below are developer keys: RECOMP_DEV_KEYS=1 only. */
+int (*g_net_address_key)(unsigned);
 static int fb_dev_keys(void)
 {
 #ifdef RECOMP_DEV_BUILD                             /* CMake option RECOMP_DEV_BUILD: the published game has no developer keys at all */
@@ -373,8 +375,13 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return 0;
 
-    case WM_KEYDOWN:
+    case WM_KEYDOWN: {
+        extern int (*g_net_address_key)(unsigned);
+        if (w==VK_TAB && (l & (1L<<30)) && g_net_address_key) return 0;
+        if (g_net_address_key && g_net_address_key((unsigned)w)) return 0;
+    }
     case WM_SYSKEYDOWN:
+        if (m==WM_SYSKEYDOWN && w==VK_F10 && g_net_address_key && g_net_address_key(VK_F10)) return 0;
         xbox_InputKeySet((int)w, 1);
         /* A Shift, Ctrl or Alt is also its side's key, for bindings to
          * "lshift" and the like; wParam stays the either-side one. */
@@ -586,6 +593,99 @@ static int fb_show(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
  * corner of the game window, black = transparent. Lives on this window thread (its messages are pumped below). */
 volatile int g_show_fps;
 static HWND s_fps_hwnd;
+static SRWLOCK board_lock=SRWLOCK_INIT;
+static char board_pending[512],board_visible[512];
+
+void recomp_lan_board(const char *text)
+{
+    AcquireSRWLockExclusive(&board_lock);
+    snprintf(board_pending,sizeof board_pending,"%s",text ? text : "");
+    ReleaseSRWLockExclusive(&board_lock);
+}
+
+static volatile LONG preview_map;
+static int board_map;
+void recomp_lan_preview(int map)
+{
+    InterlockedExchange(&preview_map,(map>=51 && map<=64) || map==66 ? map : 0);
+}
+
+/* USA loading.viv, first BIG3 entry. Decode the game's P8 XSH into
+ * a top-down DIB. Only the window thread owns this cache. */
+static int draw_map(HDC dc,int map,int left,int y,int w)
+{
+    static DWORD pixels[512][1024];
+    static int cached;
+    if (cached!=map) {
+        char path[100];
+        unsigned char header[128],indices[512*256],pal_header[16];
+        DWORD palette[256];
+        snprintf(path,sizeof path,"game\\data\\2\\2_%d\\loading.viv",map);
+        FILE *fp=fopen(path,"rb");
+        if (!fp) return 0;
+        int ok=1;
+        /* USA loading art has four aligned tiles: TR, TL, BL, BR. */
+        for (int tile=0;tile<4 && ok;tile++) {
+            ok=!fseek(fp,128+132480*tile,SEEK_SET) && fread(header,1,sizeof header,fp)==sizeof header &&
+                !memcmp(header,"SHPX",4) && header[112]==0x7b &&
+                fread(indices,1,sizeof indices,fp)==sizeof indices &&
+                !fseek(fp,48,SEEK_CUR) && fread(pal_header,1,16,fp)==16 && pal_header[0]==0x2a &&
+                fread(palette,4,256,fp)==256;
+            if (!ok) break;
+            for (unsigned j=0;j<256;j++) for (unsigned i=0;i<512;i++) {
+                unsigned addr=(i&256)<<8;
+                for (unsigned k=0;k<8;k++)
+                    addr|=(((i>>k)&1)|(((j>>k)&1)<<1))<<(2*k);
+                pixels[j+(tile>=2?256:0)][i+(tile==0||tile==3?512:0)]=palette[indices[addr]];
+            }
+        }
+        fclose(fp);
+        if (!ok) return 0;
+        cached=map;
+    }
+    BITMAPINFO info={0};
+    info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth=1024;
+    info.bmiHeader.biHeight=-512;
+    info.bmiHeader.biPlanes=1;
+    info.bmiHeader.biBitCount=32;
+    int mode=SetStretchBltMode(dc,COLORONCOLOR);
+    StretchDIBits(dc,left,y,w,w*3/8,0,128,1024,384,pixels,&info,DIB_RGB_COLORS,SRCCOPY);
+    SetStretchBltMode(dc,mode);
+    return 1;
+}
+
+static void draw_board(HDC dc,RECT rc)
+{
+    int unit=rc.right/48;
+    if (unit<1) unit=1;
+    HBRUSH bg=CreateSolidBrush(RGB(28,19,15)),red=CreateSolidBrush(RGB(127,51,42));
+    FillRect(dc,&rc,bg);
+    RECT line={unit,3*unit,rc.right-unit,3*unit+2};
+    FillRect(dc,&line,red);
+    HFONT font=CreateFontA(-unit*2,unit,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,0,0,
+                            ANTIALIASED_QUALITY,FIXED_PITCH,"Consolas");
+    HFONT previous=(HFONT)SelectObject(dc,font);
+    SetBkMode(dc,TRANSPARENT);
+    SetTextColor(dc,RGB(243,227,189));
+    RECT heading={0,0,rc.right,unit*3};
+    DrawTextA(dc,"MATCH STATISTICS",-1,&heading,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+    int y=unit*4;
+    for (const char *row=board_visible;*row;) {
+        const char *end=strchr(row,'\n');
+        if (!end) break;
+        SetTextColor(dc,*row=='>' ? RGB(255,222,145) :
+                       row==board_visible ? RGB(182,153,123) : RGB(235,230,218));
+        TextOutA(dc,unit*2,y,row,(int)(end-row));
+        y+=unit*3;
+        row=end+1;
+    }
+    if (board_map) draw_map(dc,board_map,unit*29,y-unit*6,unit*17);
+    SelectObject(dc,previous);
+    DeleteObject(font);
+    DeleteObject(bg);
+    DeleteObject(red);
+}
 static char s_fps_text[24] = "";
 static char s_osd_text[48] = "";              /* a short message (recomp_osd_show), shown for 2.5 s in the same window */
 static volatile DWORD s_osd_until;
@@ -615,6 +715,11 @@ static LRESULT CALLBACK fps_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         const char *txt = osd_active() ? s_osd_text : s_fps_text;
         int n = (int)strlen(txt);
         GetClientRect(h, &rc);
+        if (board_visible[0]) {
+            draw_board(dc,rc);
+            EndPaint(h,&ps);
+            return 0;
+        }
         FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
         f = CreateFontA(-(rc.bottom - 4), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Consolas");
         old = (HFONT)SelectObject(dc, f);
@@ -650,7 +755,11 @@ static void fps_overlay_update(HWND game, double fps, int new_value)
     if (now - last < 150)
         return;
     last = now;
-    if (!(g_show_fps || osd_active()) || IsIconic(game) || GetForegroundWindow() != game) {
+    AcquireSRWLockShared(&board_lock);
+    memcpy(board_visible,board_pending,sizeof board_visible);
+    board_map=preview_map;
+    ReleaseSRWLockShared(&board_lock);
+    if (!(board_visible[0] || g_show_fps || osd_active()) || IsIconic(game) || GetForegroundWindow() != game) {
         if (s_fps_hwnd && IsWindowVisible(s_fps_hwnd))
             ShowWindow(s_fps_hwnd, SW_HIDE);
         return;
@@ -678,7 +787,14 @@ static void fps_overlay_update(HWND game, double fps, int new_value)
         if (h < 20)
             h = 20;
         w = osd_active() ? h * 16 : h * 6;
-        SetWindowPos(s_fps_hwnd, HWND_TOPMOST, p.x + 10, p.y + 8, w, h + 4, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (board_visible[0]) {
+            w=(c.right*4/5)/48*48;
+            int lines=0;
+            for (const char *r=board_visible;*r;r++) lines+=*r=='\n';
+            h=(5+3*lines+(board_map ? 4 : 0))*(w/48);
+            SetWindowPos(s_fps_hwnd,HWND_TOPMOST,p.x+(c.right-w)/2,p.y+(c.bottom-h)/2,
+                         w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        } else SetWindowPos(s_fps_hwnd, HWND_TOPMOST, p.x + 10, p.y + 8, w, h + 4, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(s_fps_hwnd, NULL, FALSE);
     }
 }
@@ -727,7 +843,8 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                 break;
         }
         hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
-                               WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               WS_OVERLAPPEDWINDOW | (getenv("MOHEA_NET") &&
+                               !strcmp(getenv("MOHEA_NET"),"simulation") ? 0 : WS_VISIBLE),
                                work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
                                work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
                                r.right - r.left, r.bottom - r.top,
@@ -771,7 +888,9 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
-        if (gpu_shown_recently()) {
+        /* A slow unload can outlast the GPU-present heartbeat. Keep
+         * pumping window messages without displaying guest menu buffers. */
+        if (g_online_return || gpu_shown_recently()) {
             /* The executor presents from the GPU: nothing to draw here. */
         } else if (s_present_idx >= 0 && s_rgb) {
             /* A finished frame, published by the flip. Copied into s_rgb so

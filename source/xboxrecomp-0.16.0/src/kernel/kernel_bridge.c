@@ -3838,7 +3838,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
      * fallback where there is none. Wine needs nothing. */
     {
         typedef unsigned (WINAPI *tbp_fn)(unsigned);
-        HMODULE winmm = LoadLibraryA("winmm.dll");
+        HMODULE winmm = LoadLibraryExA("winmm.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         tbp_fn tbp = winmm ? (tbp_fn)(void *)GetProcAddress(winmm,
                                                            "timeBeginPeriod")
                            : NULL;

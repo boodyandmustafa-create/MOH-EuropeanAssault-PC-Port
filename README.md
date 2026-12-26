@@ -13,6 +13,25 @@ game's own code runs as native x86‑64.
 
 **[⬇️ Download the latest release](../../releases/latest)** — see [Install](#install) below. · [العربية](#بالعربية)
 
+## Online multiplayer
+
+The port includes **internet and LAN multiplayer**. Each player gets a full-screen view on their own device. Online play is experimental. Use the same online build on every device and dedicated server, and install your own USA Xbox game files.
+
+| Connection | Host | Join |
+| --- | --- | --- |
+| LAN (2–4 players) | **Online → LAN → Host → Host Game** | **Online → LAN → Join**, then select the host or enter their LAN IPv4 address. |
+| Dedicated (2–4 players) | **Online → Dedicated → Host → Start Server** | **Online → Dedicated → Join**, then enter the server’s public IPv4 address when connecting over the internet. |
+
+LAN hosting starts a server in the background. With two or three players connected, select **Host Game** again to start. At four, setup begins automatically. LAN play requires no internet connection or port forwarding.
+
+In-game Dedicated hosting opens four slots by default. Wait for friends or select **Start Server** again with two or three players to begin setup. A full lobby starts automatically. Use **Settings → Max players** to lower the limit. A standalone server still uses the Players setting in lan_server.ini.
+
+Automatic discovery only finds servers on your local network. For internet play, the dedicated server needs to be reachable on **UDP 27963** and **TCP 27962**.
+
+The host picks the map and rules. Each player chooses their own character. Press **Tab** or **Back/Select** on a controller to toggle the scoreboard. For local play on one PC, choose **Splitscreen**.
+
+See the [network guide](source/mygame/NETPLAY.md).
+
 ## What's new in 0.9.4-beta
 
 <!-- 0.9.4 en -->
@@ -363,8 +382,7 @@ Gains depend on your PC; the busiest scenes gain the most. What changed inside:
 - **Screen rain** default is now Off in the shipped settings.
 - **Split-screen pads (experimental, local multiplayer)** — with it on, the keyboard and mouse control player 1 alone and
   each gamepad drives the next player (game ports 2 to 4), so the game's own multiplayer menu can be used on one PC.
-  Not yet verified that every mode then shows a split view; there is no online or LAN play (the original has no
-  network code). Off by default; takes effect after a restart.
+  Off by default; takes effect after a restart.
 - **Keep corpses (experimental, off)** — bodies stay on the ground. Soldiers may freeze or respawn doubled with it on.
 
 ### In-game menu and files
@@ -410,7 +428,7 @@ None of these has a date, and some may turn out impossible:
 - Changing every setting while you play, without a restart.
 - Blood pools that run down over an edge.
 
-There is no online or LAN play and there are no bots: the original game has no network code.
+Online multiplayer supports human players only.
 
 ## Features
 
@@ -477,7 +495,7 @@ Every setting above, changeable without leaving the game.
   shipped but **experimental**. Enemy count (x2 to x5) is experimental and heavy: it can cost frames.
 - Sound replacement mods are shipped but **untested end‑to‑end**.
 - The **Map editor** is still experimental and off by default. The weapons of other missions were tested with the USA version only.
-- Two players can play the campaign together on one PC. There is no online or LAN play.
+- Two players can play the campaign together on one PC. Campaign co-op is local only.
 - The Arabic translation is partial; some mission subtitles stay in English or can clip in narrow boxes.
 - Full list: [KNOWN_ISSUES.txt](KNOWN_ISSUES.txt).
 
@@ -888,7 +906,7 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
 - **مطر الشاشة** صار مطفأً افتراضياً في الإعدادات المشحونة.
 - **أذرع اللعب المنفصلة (تجريبي، لعب محلي لأكثر من لاعب)** — عند تشغيله تتحكم لوحة المفاتيح والفأرة باللاعب الأول وحده،
   وكل ذراع تتحكم باللاعب التالي (المنافذ 2 إلى 4)، فتعمل قائمة اللعب الجماعي الأصلية على جهاز واحد. لم يُتحقق بعد أن كل
-  الأوضاع تعرض شاشة مقسومة؛ ولا يوجد لعب عبر الشبكة أو الإنترنت (اللعبة الأصلية بلا كود شبكة). مطفأ افتراضياً ويسري
+  الأوضاع تعرض شاشة مقسومة. مطفأ افتراضياً ويسري
   بعد إعادة التشغيل.
 - **إبقاء الجثث (تجريبي، مطفأ)** — تبقى الجثث على الأرض. قد يتجمد الجنود أو يظهرون مضاعفين عند تشغيله.
 
@@ -934,7 +952,7 @@ F1 > Effects > **Blood stains** (Off / Low / Normal / High) و**Stain limit**.
 - تغيير كل الإعدادات أثناء اللعب دون إعادة تشغيل.
 - برك دم تسيل عند حافة السطح.
 
-لا يوجد لعب أونلاين ولا LAN ولا بوتات: اللعبة الأصلية بلا كود شبكة.
+[دليل اللعب عبر الشبكة المحلية أو الإنترنت](source/mygame/NETPLAY.md)
 
 ## الميزات
 

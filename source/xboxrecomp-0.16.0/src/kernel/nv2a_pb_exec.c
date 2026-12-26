@@ -4100,23 +4100,25 @@ static void hud_probe(const Nv2aGpuState *st, const Nv2aGpuProgram *pg)
 /* CO-OP split HUD (g_nv_coop_hud from the stream markers): the same batches are also squeezed to half size, x around the centre with
  * the edge anchoring below and y into the player's half (*ys, *yo for the shader's hud.y / hud.z), so each player's HUD sits in his
  * own half with the game's proportions. */
-static float hud_batch_k(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, float *shift, float *ys, float *yo)
+static float hud_batch_k(const Nv2aGpuState *st, Nv2aGpuProgram *pg, float *shift, float *ys, float *yo)
 {
     uint64_t h = 0xCBF29CE484222325ull;
     uint32_t j, ph;
     float k;
     int coop = g_nv_coop_hud;
     *shift = 0.0f;
-    *ys = *yo = 0.0f;
+    pg->hud_anchor_x=0;
+    pg->scope_mask=0;
     if ((pg->nins != 9 && pg->nins != 3) || !pg->prog || !s_vin_n)
         return 0.0f;
     k = recomp_wide_hud_k();
-    if (k <= 0.0f && !coop)
+    if (k == 0.0f && coop) k = 1.0f;
+    if (k == 0.0f)
         return 0.0f;
-    if (k <= 0.0f)
-        k = 1.0f;
-    if (s_gpu.clip_w / (s_gpu.aa_sx > 1.0f ? s_gpu.aa_sx : 1.0f) != 640.0f
-        || s_gpu.clip_h / (s_gpu.aa_sy > 1.0f ? s_gpu.aa_sy : 1.0f) != 480.0f)
+    float height = s_gpu.clip_h / (s_gpu.aa_sy > 1.0f ? s_gpu.aa_sy : 1.0f);
+    float width=s_gpu.clip_w / (s_gpu.aa_sx > 1.0f ? s_gpu.aa_sx : 1.0f);
+    int quarter=k<0 && width>=318 && width<=322;
+    if ((!quarter && width!=640) || (k<0 ? (height<236 || height>242) : height!=480))
         return 0.0f;
     for (j = 0; j < pg->nins * 4u; j++)
         h = (h ^ ((const uint32_t *)pg->prog)[j]) * 0x100000001B3ull;
@@ -4131,6 +4133,51 @@ static float hud_batch_k(const Nv2aGpuState *st, const Nv2aGpuProgram *pg, float
         }
     } else if (ph != 0xb4ff95b4u) {
         return 0.0f;
+    }
+    if (k < 0.0f) {
+        /* The viewport expands by two after the vertex shader. Restore
+         * the original 640x480 pixel spacing and the campaign safe area
+         * (48,36) on all four sides, keeping each batch rigid. */
+        float l=1e30f,r=-1e30f,t=1e30f,b=-1e30f;
+        for (j=0;j<s_vin_n;j++) {
+            const float *p=s_vin[(size_t)j*s_vin_nused+s_vin_slot[0]];
+            if (p[0]<l) l=p[0];
+            if (p[0]>r) r=p[0];
+            if (p[1]<t) t=p[1];
+            if (p[1]>b) b=p[1];
+        }
+        float base=s_gpu.clip_y>120 ? 240.f : 0.f;
+        float side=s_gpu.clip_x>160 ? 320.f : 0.f;
+        int absolute=ph==0xb4ff95b4u;
+        float y=(t+b)*.5f-(absolute ? base : 0);
+        float x=(l+r)*.5f-(absolute ? side : 0);
+        /* The scope may be submitted as separate quadrants. Give all
+         * tiles a common optical centre in campaign 640x480 space. The
+         * ordinary HUD path anchors each tile separately, and the full
+         * screen exclusion previously stretched the tall ones. */
+        extern volatile int g_mkb_scoped;
+        if (g_mkb_scoped && r-l>=width*.2f && b-t>=60.f &&
+            fabsf(x-width*.5f)<=(r-l)*.5f+2.f && fabsf(y-120.f)<=(b-t)*.5f+2.f) {
+            pg->scope_mask=1;
+            pg->hud_anchor_x=side+width*.5f;
+            *shift=base+120.f;
+            /* Quarter views expand equally on both axes. Half views
+             * double only Y. Retain the same 16:10 adjustment as SP. */
+            return quarter ? 2.f*k : k;
+        }
+        if (b-t>160 || r-l>width-4) return 0;
+        /* A tall centered reticle is not the lower corner compass.
+         * Keep it fixed on both axes for every viewport. */
+        int reticle=fabsf(x-width*.5f)<40.f && fabsf(y-120.f)<22.f;
+        int dial=!reticle && b-t>55 && y>118;
+        *shift=base+(y<80 ? (base ? 36.f : 0.f) :
+                     y>142 || dial ? (base ? 240.f : 204.f) : 120.f);
+        if (quarter) {
+            int center=reticle || (y>=80 && y<=142 && !dial && x>120 && x<200);
+            pg->hud_anchor_x=side+(center ? 160.f :
+                x<(side ? 136.f : 184.f) ? (side ? 48.f : 0.f) : (side ? 320.f : 272.f));
+        }
+        return k;
     }
     if (coop) {
         k *= 0.5f;

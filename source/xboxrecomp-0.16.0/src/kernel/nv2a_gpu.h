@@ -103,7 +103,9 @@ typedef struct {
     int fog_enable;
     uint32_t fog_mode;
     float fog_param[2];
-    float hud_k;                /* ultrawide HUD batch: x around the picture's centre times this (0 = off) */
+    float hud_k;                /* HUD scale: positive for ultrawide X, negative for netplay Y, 0 = off */
+    int scope_mask;             /* preserve the viewport edges of a scoped HUD */
+    float hud_anchor_x;         /* quarter viewport campaign-space origin */
     float hud_shift;            /* ... and moved by this fraction of the picture width (edge anchoring, per batch) */
     float hud_ys, hud_yo;       /* CO-OP split HUD: y times hud_ys plus hud_yo of the picture height (0 = off) */
     int hand;                   /* with weapon: the player's hands / arms (texture hash), which get no weapon light or reflection */

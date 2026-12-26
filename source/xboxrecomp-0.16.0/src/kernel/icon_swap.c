@@ -2021,7 +2021,7 @@ static uint32_t *tm_load_dds(const char *path, uint32_t *out_w, uint32_t *out_h)
 
     tm_lock();                                       /* the texmod workers load pictures too */
     if (!ole) {
-        HMODULE m = LoadLibraryA("ole32.dll");
+        HMODULE m = LoadLibraryExA("ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (m) {
             co_init = (init_fn)GetProcAddress(m, "CoInitializeEx");
             co_create = (create_fn)GetProcAddress(m, "CoCreateInstance");
@@ -2111,7 +2111,7 @@ static uint32_t *tm_load_picture(const char *path, uint32_t *out_w, uint32_t *ou
     }
     tm_lock();                                       /* set-up once, whichever thread comes first */
     if (!gp) {
-        HMODULE m = LoadLibraryA("gdiplus.dll");
+        HMODULE m = LoadLibraryExA("gdiplus.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (m) {
             startup  = (startup_fn)GetProcAddress(m, "GdiplusStartup");
             fromfile = (fromfile_fn)GetProcAddress(m, "GdipCreateBitmapFromFile");
